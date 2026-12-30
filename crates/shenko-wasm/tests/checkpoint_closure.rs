@@ -409,3 +409,49 @@ fn head_journal_and_ownership_are_strict() -> Result<()> {
     fs::remove_dir_all(&root).ok();
     Ok(())
 }
+
+/// A start must not read a large home again. Whatever really changed is still
+/// recorded, including two directories that swapped names: their files keep
+/// their size and change time.
+#[cfg(unix)]
+#[test]
+fn unchanged_files_are_not_read_again_and_swapped_directories_are() -> Result<()> {
+    let root = temp_dir("seen");
+    let home = root.join("home");
+    fs::create_dir_all(home.join("a"))?;
+    fs::create_dir_all(home.join("b"))?;
+    fs::create_dir_all(root.join("memory"))?;
+    fs::write(home.join("a/note"), b"first")?;
+    fs::write(home.join("b/note"), b"other")?;
+    fs::write(home.join("edited"), b"before")?;
+    // A stamp from the last two seconds is not trusted.
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    let cas = ContentStore::new(root.join("cas")).expect("cas");
+    let store = store_for(&cas, &root, EntityId::new());
+    let first = store.capture("first")?;
+    let entries = |manifest: &shenko_wasm::checkpoint::CheckpointManifest| manifest.mounts[HOME_GUEST_PATH].entries.clone();
+    let before = entries(&first.manifest);
+
+    // Only a capture that opens the file would notice the missing copy.
+    let copy = cas.verified_object_path(&shenko_types::object::ObjectRef {
+        digest: before["a/note"].digest.clone(), bytes: 5, media_type: String::new(),
+        store_namespace: String::new(), locator: String::new(),
+        codec: shenko_types::object::SchemaRef { name: String::new(), major: 1, digest: before["a/note"].digest.clone() },
+    })?;
+    fs::remove_file(copy)?;
+    let second = store.capture("second")?;
+    ensure!(!second.published && second.objects_sealed == 0, "an unchanged file was read again");
+
+    fs::write(home.join("edited"), b"after!")?;
+    fs::rename(home.join("a"), home.join("c"))?;
+    fs::rename(home.join("b"), home.join("a"))?;
+    fs::rename(home.join("c"), home.join("b"))?;
+    let third = store.capture("third")?;
+    let after = entries(&third.manifest);
+    ensure!(third.published && after["edited"].digest != before["edited"].digest, "an edit was missed");
+    ensure!(after["a/note"].digest == before["b/note"].digest && after["b/note"].digest == before["a/note"].digest,
+        "swapped directories kept the old contents");
+    store.verify(&third.manifest)?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

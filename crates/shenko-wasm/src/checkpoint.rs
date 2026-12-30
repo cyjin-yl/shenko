@@ -50,6 +50,9 @@ pub const RESTORE_INTENT_FORMAT: &str = "shenko-home-restore-intent/1";
 pub const CHECKPOINT_DIR: &str = "home-checkpoints";
 pub const HEAD_FILE: &str = "head";
 pub const JOURNAL_FILE: &str = "journal.jsonl";
+/// Which file on disk each entry of the head was read from. A cache: without
+/// it, or when it names another head, every file is read again.
+const SEEN_FILE: &str = "seen-files.json";
 pub const INTENT_FILE: &str = "restore-intent.json";
 /// Append-only record of completed restores. It is a root for reclamation:
 /// the closure a restore replaced (its `safety`) stays readable instead of
@@ -537,7 +540,10 @@ impl<'a> HomeCheckpointStore<'a> {
     /// published head does not already hold, and publish the closure unless
     /// the captured view equals that head. An unchanged view writes nothing.
     pub fn capture(&self, reason: &str) -> Result<CaptureOutcome> {
+        let started_unix_ms = now_unix_ms();
         let parent = self.head()?;
+        let known_seen = parent.as_ref().and_then(|head| self.seen_files(head)).unwrap_or_default();
+        let mut seen = SeenFiles::new();
         let previous = parent.as_ref().map(|head| self.manifest(head)).transpose()?;
         let custom_excludes = load_custom_secret_excludes(self.data_dir)?;
         let mut mounts = BTreeMap::new();
@@ -570,6 +576,9 @@ impl<'a> HomeCheckpointStore<'a> {
             let mut ctx = CaptureContext {
                 cas: self.cas,
                 known,
+                known_seen: known_seen.get(guest),
+                seen: seen.entry(guest.clone()).or_default(),
+                started_unix_ms,
                 exclude_secrets,
                 custom_excludes: &custom_excludes,
                 entries: &mut entries,
@@ -601,6 +610,7 @@ impl<'a> HomeCheckpointStore<'a> {
         if let (Some(head), Some(previous)) = (&parent, previous)
             && previous.mounts == manifest.mounts
         {
+            if seen != known_seen { self.remember_seen(head, seen); }
             return Ok(CaptureOutcome {
                 manifest: previous,
                 id: head.clone(),
@@ -631,6 +641,7 @@ impl<'a> HomeCheckpointStore<'a> {
         append_durable(&journal, &line)
             .with_context(|| format!("publish checkpoint journal {}", journal.display()))?;
         self.publish_head(&id, parent.as_ref())?;
+        self.remember_seen(&id, seen);
 
         Ok(CaptureOutcome {
             manifest,
@@ -639,6 +650,22 @@ impl<'a> HomeCheckpointStore<'a> {
             objects_sealed: stats.objects,
             bytes: stats.bytes,
         })
+    }
+
+    fn seen_files(&self, head: &Digest) -> Option<SeenFiles> {
+        let bytes = std::fs::read(self.record_dir().join(SEEN_FILE)).ok()?;
+        let seen: SeenHead = serde_json::from_slice(&bytes).ok()?;
+        (seen.head == *head).then_some(seen.files)
+    }
+
+    fn remember_seen(&self, head: &Digest, files: SeenFiles) {
+        let path = self.record_dir().join(SEEN_FILE);
+        let written = serde_json::to_vec(&SeenHead { head: head.clone(), files })
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| write_atomic(&path, &bytes));
+        if let Err(error) = written {
+            tracing::warn!(error=%format!("{error:#}"), "the next checkpoint will read every file again");
+        }
     }
 
     fn publish_head(&self, id: &Digest, expected_old: Option<&Digest>) -> Result<()> {
@@ -950,9 +977,21 @@ struct CaptureStats {
     bytes: u64,
 }
 
+/// Guest path to file path to `(inode, change time in ns)`.
+type SeenFiles = BTreeMap<String, BTreeMap<String, (u64, i64)>>;
+
+#[derive(Serialize, Deserialize)]
+struct SeenHead {
+    head: Digest,
+    files: SeenFiles,
+}
+
 struct CaptureContext<'a> {
     cas: &'a ContentStore,
     known: Option<&'a MountTree>,
+    known_seen: Option<&'a BTreeMap<String, (u64, i64)>>,
+    seen: &'a mut BTreeMap<String, (u64, i64)>,
+    started_unix_ms: u64,
     exclude_secrets: bool,
     custom_excludes: &'a [String],
     entries: &'a mut BTreeMap<String, CheckpointEntry>,
@@ -1019,6 +1058,22 @@ fn capture_dir(
             let child = Dir::from_std_file(child);
             capture_dir(ctx, &child, &rel, depth + 1)?;
         } else if file_type.is_file() {
+            let known_file = ctx
+                .known
+                .and_then(|tree| tree.entries.get(&rel))
+                .filter(|entry| entry.kind == CheckpointEntryKind::File && entry.bytes == metadata.len());
+            // Most files are the ones the last checkpoint read. The kernel
+            // stamps the change time at every write, rename and mode change.
+            let stamp = settled_stamp(&metadata, ctx.started_unix_ms);
+            if let Some(stamp) = stamp { ctx.seen.insert(rel.clone(), stamp); }
+            if let Some(entry) = known_file
+                && stamp.is_some()
+                && ctx.known_seen.and_then(|seen| seen.get(&rel)).copied() == stamp
+            {
+                let entry = entry.clone();
+                ctx.entries.insert(rel, entry);
+                continue;
+            }
             // The file is read through the admitted handle. A file whose
             // identity changes underneath the capture makes the view unstable,
             // and that is refused instead of published.
@@ -1036,10 +1091,6 @@ fn capture_dir(
                 digest: Digest::blake3(b""),
                 target: None,
             };
-            let known_file = ctx
-                .known
-                .and_then(|tree| tree.entries.get(&rel))
-                .filter(|entry| entry.kind == CheckpointEntryKind::File && entry.bytes == recorded.bytes);
             let unchanged = match known_file {
                 Some(entry) => {
                     let mut hash = blake3::Hasher::new();
@@ -1100,6 +1151,23 @@ fn file_identity(metadata: &Metadata) -> (u64, Option<i128>, u64) {
     #[cfg(not(unix))]
     {
         (metadata.len(), modified, 0)
+    }
+}
+
+/// Identity of the file behind an entry. `None` when it changed so recently
+/// that a coarse clock could give a later write the same stamp.
+fn settled_stamp(metadata: &Metadata, now_unix_ms: u64) -> Option<(u64, i64)> {
+    #[cfg(unix)]
+    {
+        const COARSE_CLOCK_MS: i64 = 2_000;
+        let changed = metadata.ctime().checked_mul(1_000_000_000)?.checked_add(metadata.ctime_nsec())?;
+        let settled = i64::try_from(now_unix_ms).ok()?.checked_sub(COARSE_CLOCK_MS)?;
+        (changed / 1_000_000 < settled).then_some((metadata.ino(), changed))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (metadata, now_unix_ms);
+        None
     }
 }
 
