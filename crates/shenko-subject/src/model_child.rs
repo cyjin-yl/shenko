@@ -1930,14 +1930,22 @@ impl ModelChildHandler {
                 vec![]
             };
             let mut messages = Self::transcript(&contract, &history, &tool_results, &sends, &dialogue);
+            for turn in &dialogue {
+                messages.push(InferenceMessage::text("user", dialogue_turn_text(turn)));
+            }
+            // The budget note is the NEWEST message of the request, never a
+            // message between the finished history and the turns that just
+            // arrived: the next step rebuilds this same transcript from the
+            // durable records and appends to it, so every byte before this
+            // note is a byte the next request repeats. A note written before
+            // the arrived turns would vanish in the next step and move the
+            // whole remainder, and a long discussion could never reuse one
+            // prefix.
             messages.push(InferenceMessage::text("user", format!(
                 "[remaining_budget] output_tokens={}, tool_calls={}. Zero tool calls still permits a final text response.",
                 contract.budget.max_total_tokens.saturating_sub(history.reserved_tokens),
                 contract.budget.max_tool_calls.saturating_sub(history.reserved_tool_calls),
             )));
-            for turn in &dialogue {
-                messages.push(InferenceMessage::text("user", dialogue_turn_text(turn)));
-            }
             let payload = InferencePayload {
                 system_prompt: Self::system_prompt(
                     &contract,
@@ -4190,6 +4198,99 @@ mod grant_account_tests {
         assert!(read_step(&store, &bad_v5_ref).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The transcript window is bounded, deterministic and never lossy: the
+    /// oldest exchange leaves the request first, the opening goal never does,
+    /// the same ledger always rebuilds the same request, and every exchange
+    /// that left the window is still a durable record of the task.
+    #[test]
+    fn a_bounded_transcript_drops_the_oldest_exchange_and_keeps_it_durable() -> Result<()> {
+        let frozen = contract(spec("qq:9", None), CONTRACT_SCHEMA)?;
+        let mut history = ChildHistory::default();
+        let filler = "x".repeat(64 * 1024);
+        for step_index in 0..10u32 {
+            history.records.push(ModelChildStepRecord {
+                schema_version: 1,
+                task_id: frozen.task_id,
+                step_index,
+                request_id: EntityId::new(),
+                provider_binding: frozen.provider_binding.clone(),
+                stop_reason: "stop".into(),
+                text: format!("step-{step_index}:{filler}"),
+                text_truncated: false,
+                reasoning: None,
+                output_ref: None,
+                usage: None,
+                complete: true,
+                calls: vec![],
+                tool_calls: vec![],
+                reply: None,
+                question: None,
+                tells: vec![],
+                subject_turns: vec![],
+                wait: None,
+                wait_from: None,
+                dialogue: vec![],
+                protocol_errors: vec![],
+            });
+        }
+        let text_of = |messages: &[InferenceMessage]| -> String {
+            messages
+                .iter()
+                .flat_map(|message| &message.parts)
+                .filter_map(|part| match part {
+                    InferencePart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let bytes_of = |messages: &[InferenceMessage]| -> usize {
+            messages
+                .iter()
+                .flat_map(|message| &message.parts)
+                .map(|part| match part {
+                    InferencePart::Text { text } | InferencePart::Thinking { text } => text.len(),
+                    _ => 0,
+                })
+                .sum()
+        };
+
+        let window = ModelChildHandler::transcript(&frozen, &history, &[], &[], &[]);
+        let again = ModelChildHandler::transcript(&frozen, &history, &[], &[], &[]);
+        assert!(
+            bytes_of(&window) <= MAX_TRANSCRIPT_BYTES,
+            "the request stayed unbounded: {} bytes",
+            bytes_of(&window)
+        );
+        assert_eq!(
+            text_of(&window),
+            text_of(&again),
+            "the same durable history must rebuild the same request"
+        );
+        assert!(
+            text_of(&window).contains(&frozen.spec.goal),
+            "the opening goal is never dropped"
+        );
+        let rendered = text_of(&window);
+        assert!(
+            !rendered.contains("step-0:"),
+            "the oldest exchange must leave the request first"
+        );
+        assert!(
+            rendered.contains("step-9:"),
+            "the newest exchange must stay in the request"
+        );
+        // Nothing was lost: the exchange that left the window is still a
+        // durable record, so a continuation can rebuild it.
+        assert_eq!(history.records.len(), 10);
+        assert!(
+            history.records[0].text.starts_with("step-0:")
+                && history.records[0].text.len() == "step-0:".len() + filler.len(),
+            "the trimmed exchange is still readable from the ledger"
+        );
         Ok(())
     }
 }
