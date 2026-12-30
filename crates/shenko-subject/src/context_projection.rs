@@ -2201,7 +2201,6 @@ pub(super) struct StableProjection {
     /// Execution-clock revision captured before projection; the admission
     /// watermark sealed into SubjectContextRef.
     execution_revision: u64,
-    execution_bindings: std::collections::BTreeSet<String>,
     payload_layout: FrozenPayloadLayout,
 }
 
@@ -2240,12 +2239,12 @@ pub(super) fn project_payload_stable(
             reason: "execution facts changed during projection".into(),
         });
     }
+    store.remember_history_bindings(scope, history.leaf, execution_bindings);
     Ok(StableProjection {
         payload,
         unfinished_call_ids,
         source_commit_seq,
         execution_revision,
-        execution_bindings,
         payload_layout,
     })
 }
@@ -3459,10 +3458,10 @@ fn prepare_context_inner(
     drop(setup);
     let (payload, estimated_input_tokens, selected_budget_input_tokens,
         budget_provenance, unfinished_call_ids, source_commit_seq, execution_revision,
-        execution_bindings, payload_layout) = loop {
+        payload_layout) = loop {
         let projection = shenko_store::timing::Phase::new("subject.project_and_budget");
         let StableProjection { mut payload, unfinished_call_ids,
-            source_commit_seq, execution_revision, execution_bindings, mut payload_layout } = project_payload_stable(
+            source_commit_seq, execution_revision, mut payload_layout } = project_payload_stable(
             &state.store, scope_id, (&window, registry.ledger()), &history, stable.text.clone(), &input_raw_event_ids,
             PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning, native_history_tools: true, max_fresh_input_tokens },
         )?;
@@ -3579,7 +3578,7 @@ fn prepare_context_inner(
         let mut sections = stable.sections;
         sections.append(&mut payload_layout.system_sections);
         payload_layout.system_sections = sections;
-        break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, execution_revision, execution_bindings, payload_layout);
+        break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, execution_revision, payload_layout);
     };
     Ok(Some(PreparedContextInput {
         offered_tools,
@@ -3593,7 +3592,7 @@ fn prepare_context_inner(
             source: SubjectContextRef { scope_id, source_commit_seq,
                 leaf_seq: history.leaf, input_raw_event_ids,
                 window_id: window.id, window_generation: window.generation, model_generation,
-                execution_revision: Some(execution_revision), execution_bindings: Some(execution_bindings) },
+                execution_revision: Some(execution_revision), execution_bindings: None },
             obligation_frontier_digest: Some(obligation_frontier_digest),
             profile_digest, capabilities: state.context_model_capabilities().clone(),
             observed_input_tokens,

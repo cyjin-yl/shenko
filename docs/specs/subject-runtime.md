@@ -166,7 +166,7 @@ path, so all of them see the same facts.
 | `obligations` | the complete bodies of this step's bounded working frontier; other retained commitments remain queryable. |
 | `attention` | the subject's own do-not-disturb decision in force. |
 
-S0 在读取投影前记录 `context.source.execution_revision`，并封存 `execution_bindings`。绑定取自分支截至该叶子的调用和结果，包含继承的历史、压缩后可能恢复的调用以及执行证据尚未出现的调用。`intent_id` 同时是任务键，只有缺少它时才按 `operation_id` 取证。投影完成和 S0 事务准入时均从原水位线检查变更，命中绑定才因执行写入重投影。时钟回退仍拒绝准入，历史追加、暂存输入和窗口变化各自独立校验。旧计划缺少绑定集合时仍严格比较全局执行时钟，连水位线也缺少时仍比较全局提交序号。
+S0 在读取投影前记录并封存 `context.source.execution_revision`。执行绑定取自分支截至该叶子的调用和结果，包含继承的历史、压缩后可能恢复的调用以及执行证据尚未出现的调用。`intent_id` 同时是任务键，只有缺少它时才按 `operation_id` 取证。投影完成和 S0 事务准入时均从原水位线检查变更，命中绑定才因执行写入重投影。时钟回退仍拒绝准入，历史追加、暂存输入和窗口变化各自独立校验。这段历史不可变，绑定只由 `scope_id` 和 `leaf_seq` 决定，所以不写进计划：它会随历史无限增长，每一步都重复落盘。投影时由当前 Store 句柄记住，准入时按这两个坐标取用；句柄没有投影过这段历史（例如刚重启）就严格比较全局执行时钟。已封存 `execution_bindings` 的旧计划按自带的集合核对，连水位线也缺少时仍比较全局提交序号。
 
 Readers of this schema: `shenko-store/src/store.rs`
 (`validate_subject_context`, `commit_step_and_advance_head`),
