@@ -1619,7 +1619,21 @@ fn input_actor(event: &Value) -> Option<StepInputActor> {
         if let Some(name) = label.strip_prefix("群「").and_then(|rest| rest.strip_suffix('」')) {
             return non_empty(Some(name));
         }
-        (target.kind == "group" || label.starts_with("群 ")).then(|| non_empty(Some(label))).flatten()
+        // Unresolved channel placeholder labels ("群 <id>", "单聊 <id>", "话题 <id>",
+        // "频道 <id>", "会话 <id>", or bare target.id) are not real group names;
+        // omit the actor badge and keep the sealed model_text verbatim.
+        let target_id = target.id.trim();
+        if label.is_empty()
+            || (!target_id.is_empty() && label == target_id)
+            || label.starts_with("群 ")
+            || label.starts_with("单聊 ")
+            || label.starts_with("话题 ")
+            || label.starts_with("频道 ")
+            || label.starts_with("会话 ")
+        {
+            return None;
+        }
+        (target.kind == "group").then(|| non_empty(Some(label))).flatten()
     });
     (display_name.is_some() || group_alias.is_some() || group_name.is_some() || platform_id.is_some())
         .then_some(StepInputActor { display_name, group_alias, group_name, platform_id })
@@ -2323,5 +2337,78 @@ mod tests {
             map.get(&fresh_id).map(String::as_str),
             Some(format!("[event {fresh_id}] [发言者 阿青（群名片 青）· 蓝群] 看看这张图").as_str())
         );
+    }
+
+    #[test]
+    fn inspect_actor_omits_unresolved_group_id_placeholder_labels() -> Result<()> {
+        let qq_id = EntityId::new();
+        let feishu_id = EntityId::new();
+        let qq_staged = format!(
+            "[event {qq_id}] [发言者 小绿（群名片 绿）· 蓝群] 帮我看看这条"
+        );
+        let feishu_staged = format!(
+            "[event {feishu_id}] [发言者 阿青 · 群 oc_group_1] 飞书消息"
+        );
+        let source = serde_json::to_string(&json!({
+            "schema_version": 19,
+            "events": [
+                {
+                    "event_id": qq_id,
+                    "kind": "message",
+                    "source": "qq-official",
+                    "created_at": "2026-12-30T08:00:00Z",
+                    "payload": {
+                        "schema_version": 1,
+                        "provider": "qq-official",
+                        "account": "qq:app-1",
+                        "transport_identity_domain": "qq-official",
+                        "message_id": "msg-qq-1",
+                        "occurred_at": "2026-12-30T08:00:00Z",
+                        "received_at": "2026-12-30T08:00:00Z",
+                        "actor": {"platform_id": "U1", "display_name": "小绿", "alias": "绿"},
+                        "content": {"text": "帮我看看这条"},
+                        "reply_target": {"kind": "qqo-group", "id": "G1", "label": "群 G1", "account": "qq:app-1"}
+                    }
+                },
+                {
+                    "event_id": feishu_id,
+                    "kind": "message",
+                    "source": "feishu",
+                    "created_at": "2026-12-30T08:01:00Z",
+                    "payload": {
+                        "schema_version": 1,
+                        "provider": "feishu",
+                        "account": "feishu:app-1",
+                        "transport_identity_domain": "feishu",
+                        "message_id": "msg-fs-1",
+                        "occurred_at": "2026-12-30T08:01:00Z",
+                        "received_at": "2026-12-30T08:01:00Z",
+                        "actor": {"platform_id": "ou_1", "display_name": "阿青"},
+                        "content": {"text": "飞书消息"},
+                        "reply_target": {"kind": "feishu-chat", "id": "oc_group_1", "label": "群 oc_group_1", "account": "feishu:app-1"}
+                    }
+                }
+            ],
+            "payload": {
+                "system_prompt": "sys",
+                "messages": [
+                    {"role": "user", "parts": [{"type": "text", "text": qq_staged}]},
+                    {"role": "user", "parts": [{"type": "text", "text": feishu_staged}]}
+                ]
+            }
+        }))?;
+        let frozen: InspectInput<'_> = serde_json::from_str(&source)?;
+        let (inputs, _) = extract_step_s0_facts(frozen)?;
+        assert_eq!(inputs.len(), 2);
+        let qq_actor = inputs[0].actor.as_ref().context("qq actor")?;
+        assert_eq!(qq_actor.display_name.as_deref(), Some("小绿"));
+        assert_eq!(qq_actor.group_alias.as_deref(), Some("绿"));
+        assert!(qq_actor.group_name.is_none(), "unresolved qqo-group placeholder label must not become group_name");
+        assert_eq!(inputs[0].model_text.as_deref(), Some(qq_staged.as_str()));
+        let fs_actor = inputs[1].actor.as_ref().context("feishu actor")?;
+        assert_eq!(fs_actor.display_name.as_deref(), Some("阿青"));
+        assert!(fs_actor.group_name.is_none(), "unresolved feishu-chat placeholder label must not become group_name");
+        assert_eq!(inputs[1].model_text.as_deref(), Some(feishu_staged.as_str()));
+        Ok(())
     }
 }
