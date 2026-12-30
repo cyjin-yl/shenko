@@ -2811,13 +2811,20 @@ const GENERATION_YIELD_TASKS_SQL: &str = "SELECT data FROM tasks
       AND json_extract(data,'$.memos.native_generation_yield') IS NOT NULL
     ORDER BY updated_commit_seq DESC, task_id DESC LIMIT ?2";
 
-const QUEUED_MODEL_CHILD_SQL: &str = "SELECT data, created_at FROM tasks
-         WHERE json_extract(data,'$.kind')=?1
+const QUEUED_MODEL_CHILD_FIRST_SQL: &str = "SELECT data, created_at FROM tasks
+         WHERE json_extract(data,'$.kind')='model.child'
            AND json_extract(data,'$.memos.cognition_imported') IS NULL
            AND json_extract(data,'$.state.status') IN ('pending','running')
            AND json_extract(data,'$.memos.native_generation_yield') IS NULL
-           AND (?2='' OR created_at>?2 OR (created_at=?2 AND task_id>?3))
-         ORDER BY created_at,task_id LIMIT ?4";
+         ORDER BY created_at,task_id LIMIT ?1";
+
+const QUEUED_MODEL_CHILD_AFTER_SQL: &str = "SELECT data, created_at FROM tasks
+         WHERE json_extract(data,'$.kind')='model.child'
+           AND json_extract(data,'$.memos.cognition_imported') IS NULL
+           AND json_extract(data,'$.state.status') IN ('pending','running')
+           AND json_extract(data,'$.memos.native_generation_yield') IS NULL
+           AND (created_at, task_id) > (?1, ?2)
+         ORDER BY created_at,task_id LIMIT ?3";
 
 fn is_yield_conflict(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ShenkoError>().is_some_and(|e| matches!(e, ShenkoError::Conflict(_)))
@@ -2846,17 +2853,27 @@ fn read_active_model_children_tx(
     after: Option<(&str, EntityId)>,
     limit: usize,
 ) -> Result<ActiveModelChildPage> {
+    debug_assert_eq!(crate::external::MODEL_CHILD_KIND, "model.child");
     let fetch = limit.min(256);
-    let (created_after, id_after) = after
-        .map(|(created, id)| (created.to_string(), id.to_string()))
-        .unwrap_or_default();
-    let mut query = conn.prepare_cached(QUEUED_MODEL_CHILD_SQL)?;
-    let rows = query
-        .query_map(
-            rusqlite::params![crate::external::MODEL_CHILD_KIND, created_after, id_after, fetch as i64],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = match after {
+        None => {
+            let mut query = conn.prepare_cached(QUEUED_MODEL_CHILD_FIRST_SQL)?;
+            query
+                .query_map(rusqlite::params![fetch as i64], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        Some((created_after, id_after)) => {
+            let mut query = conn.prepare_cached(QUEUED_MODEL_CHILD_AFTER_SQL)?;
+            query
+                .query_map(
+                    rusqlite::params![created_after, id_after.to_string(), fetch as i64],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+    };
     let count = rows.len();
     let mut last_cursor = None;
     let mut ids = Vec::new();
@@ -3256,6 +3273,22 @@ mod dispatch_index_tests {
             assert!(plan.iter().any(|detail| detail.contains("tasks_dispatchable")), "{plan:?}");
             assert!(!plan.iter().any(|detail| detail.contains("TEMP B-TREE")), "{plan:?}");
         }
+        let first_plan = plan(&conn, super::QUEUED_MODEL_CHILD_FIRST_SQL, params![32]);
+        assert!(
+            first_plan.iter().any(|detail| detail.contains("tasks_active_model_child")),
+            "{first_plan:?}"
+        );
+        assert!(!first_plan.iter().any(|detail| detail.contains("TEMP B-TREE")), "{first_plan:?}");
+        let after_plan = plan(
+            &conn,
+            super::QUEUED_MODEL_CHILD_AFTER_SQL,
+            params!["2026-01-01T00:00:00Z", "00000000-0000-0000-0000-000000000000", 32],
+        );
+        assert!(
+            after_plan.iter().any(|detail| detail.contains("tasks_active_model_child")),
+            "{after_plan:?}"
+        );
+        assert!(!after_plan.iter().any(|detail| detail.contains("TEMP B-TREE")), "{after_plan:?}");
         let child = plan(&conn, super::UNFINISHED_CHILDREN_SQL, params!["t"]);
         assert!(child.iter().any(|detail| detail.contains("tasks_owner_task")), "{child:?}");
         // The ready-result page seeks native results from its floor in rowid
@@ -3266,5 +3299,45 @@ mod dispatch_index_tests {
             assert!(ready.first().is_some_and(|detail|
                 detail.starts_with("SEARCH i USING INDEX inbox_native_results (agent_id=? AND rowid>?)")), "{ready:?}");
         }
+    }
+
+    #[test]
+    fn active_model_child_index_upgrades_in_place_and_bounds_scan_over_task_history() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        conn.execute_batch("DROP INDEX tasks_active_model_child").unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO tasks(task_id, data, created_at, updated_commit_seq)
+             SELECT printf('hist-%04d', i),
+                    json_object('task_id', printf('hist-%04d', i), 'kind', 'native.bash',
+                                'state', json_object('status', 'completed'), 'memos', json_object()),
+                    printf('2026-01-01T00:%02d:%02dZ', (i/60)%60, i%60), i
+               FROM n;",
+        )
+        .unwrap();
+        conn.execute(
+            r#"INSERT INTO tasks(task_id, data, created_at, updated_commit_seq)
+             VALUES('mc-1', '{"task_id":"mc-1","kind":"model.child","state":{"status":"pending"},"memos":{}}',
+                    '2026-01-02T00:00:00Z', 5000)"#,
+            [],
+        )
+        .unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        let details = plan(&conn, super::QUEUED_MODEL_CHILD_FIRST_SQL, params![32]);
+        assert!(details.iter().any(|line| line.contains("tasks_active_model_child")), "{details:?}");
+        assert!(!details.iter().any(|line| line.contains("TEMP B-TREE")), "{details:?}");
+        // Scanning all 4096 historical rows cannot finish within 2000 VM ops.
+        conn.progress_handler(2000, Some(|| true));
+        let found: Vec<String> = conn
+            .prepare(super::QUEUED_MODEL_CHILD_FIRST_SQL)
+            .unwrap()
+            .query_map(params![32], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        conn.progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(found.len(), 1);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&found[0]).unwrap()["task_id"], "mc-1");
     }
 }

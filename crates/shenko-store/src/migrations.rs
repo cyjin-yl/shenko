@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 // Only these exact, non-unique access paths are local to the reader. SQLite
 // removes IF NOT EXISTS when it records their SQL in sqlite_schema.
-pub(crate) const LOCAL_SEEKS: [&str; 4] = [
+pub(crate) const LOCAL_SEEKS: [&str; 5] = [
     "inbox_authority_bound ON inbox_events(agent_id,event_id)
         WHERE source IS 'commit-authority' AND json_extract(data,'$.payload.kind') IS 'authority.bound'",
     "operations_unresolved ON operations(json_extract(data,'$.contract_ref.plugin_id'),
@@ -16,6 +16,13 @@ pub(crate) const LOCAL_SEEKS: [&str; 4] = [
     // The step-end interrupt policy needs recent yields even from terminal tasks.
     "tasks_generation_yield ON tasks(json_extract(data,'$.agent_id'), updated_commit_seq DESC, task_id DESC)
         WHERE json_extract(data,'$.memos.native_generation_yield') IS NOT NULL",
+    // Interactive ingress yields only active unyielded model children; indexing
+    // that exact slice keeps pre-step scans O(log N + page) regardless of history.
+    "tasks_active_model_child ON tasks(created_at, task_id)
+        WHERE json_extract(data,'$.kind')='model.child'
+          AND json_extract(data,'$.memos.cognition_imported') IS NULL
+          AND json_extract(data,'$.state.status') IN ('pending','running')
+          AND json_extract(data,'$.memos.native_generation_yield') IS NULL",
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {
