@@ -146,9 +146,43 @@ pub(super) fn operations() -> Vec<ChannelOperation> {
     params["then"] = json!({"properties":{"stream":{"properties":{"state":{"const":20}}}}});
     ops.push(ChannelOperation{name:"send_stream_message",audience:AUDIENCE,id_param:"user_openid",params,
         description:"单聊流式分片。msg_type 0 文本、2 Markdown。stream.index 从 0 递增，续片带上一片返回的 id，state 1 生成中、10 结束、11 建议中、20 完成。"});
-    ops.push(ChannelOperation{name:"retract_message",audience:AUDIENCE,id_param:"target_id",
-        description:"按平台消息 ID 撤回群、单聊或子频道消息。hidetip 仅用于子频道。",
-        params:object(json!({"scope":{"type":"string","enum":["group","private","channel"]},"target_id":id(),"message_id":id(),"hidetip":{"type":"boolean"}}), &["scope","target_id","message_id"])});
+    let mut retract_params = object(
+        json!({
+            "scope": {"type": "string", "enum": ["group", "private", "channel"]},
+            "target_id": id(),
+            "message_id": id(),
+            "operation_id": id(),
+            "intent_id": id(),
+            "message_hash": id(),
+            "hidetip": {"type": "boolean"}
+        }),
+        &[],
+    );
+    retract_params["oneOf"] = json!([
+        {
+            "required": ["scope", "target_id", "message_id"],
+            "not": {"anyOf": [{"required": ["operation_id"]}, {"required": ["intent_id"]}, {"required": ["message_hash"]}]}
+        },
+        {
+            "required": ["operation_id"],
+            "not": {"anyOf": [{"required": ["message_id"]}, {"required": ["intent_id"]}, {"required": ["message_hash"]}]}
+        },
+        {
+            "required": ["intent_id"],
+            "not": {"anyOf": [{"required": ["message_id"]}, {"required": ["operation_id"]}, {"required": ["message_hash"]}]}
+        },
+        {
+            "required": ["message_hash"],
+            "not": {"anyOf": [{"required": ["message_id"]}, {"required": ["operation_id"]}, {"required": ["intent_id"]}]}
+        }
+    ]);
+    ops.push(ChannelOperation {
+        name: "retract_message",
+        audience: AUDIENCE,
+        id_param: "",
+        description: "撤回群、单聊或子频道消息。撤回自己刚发的消息可直接传 operation_id（或 intent_id、message_hash，支持完整 UUID 或唯一前缀），运行时会自动从已确认回执补全真实平台消息 ID 与目标；也可显式传 scope + target_id + message_id（须为完整未截断的 provider_message_id）。hidetip 仅用于子频道。",
+        params: retract_params,
+    });
     ops.push(ChannelOperation {
         name: "media_image_upload",
         audience: AUDIENCE,

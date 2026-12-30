@@ -604,7 +604,7 @@ fn verify_checkout_http_signature(
             ),
         "checkout content digest does not cover the final body"
     );
-    let agent = format!("\"{}\"", operator.config.jwks_uri);
+    let agent = format!("\"{}\";type=jwks_uri", operator.config.jwks_uri);
     ensure!(
         header("signature-agent")? == format!("poppy={agent}"),
         "checkout verification key location changed"
@@ -863,6 +863,7 @@ fn report(handler: Value) -> DiscoveryReport {
             protected_resource_metadata: None,
             authorization_server: None,
         },
+        ucp_discovery_source: None,
         ucp: Some(DiscoveredDocument {
             source: DiscoverySource {
                 requested_url: "https://merchant.example/.well-known/ucp".into(),

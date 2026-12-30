@@ -27,8 +27,8 @@ fn unanswered(call: &HistoryItem, fact: &NativeToolFact) -> String {
         CallStatus::Executed { ok: true } => ("已经执行完", "结果正文还没有出现在这里；再调用一次就会再做一遍。"),
         CallStatus::Executed { ok: false } => ("没有成功", "详细的结果没有出现在这里。"),
         CallStatus::Cancelled => ("已经取消", "它没有做完，也不会再有结果。"),
-        CallStatus::Unknown | CallStatus::AcknowledgedUnknown => ("没有等到结果",
-            "当时运行中断了，它做到了哪一步不清楚，多半不会再有结果。仍然需要的话，先看看现在的情况再决定要不要重做。"),
+        CallStatus::Unknown | CallStatus::AcknowledgedUnknown => ("外部结果未知",
+            "没拿到确定的成功或失败回执（可能是超时、连接中断、远端返回不明确或运行中断），实际是否生效还不清楚。先查看待确认事项里的收据诊断或外部现状，再决定后续处理，不要盲目用相同参数重试。"),
     };
     format!("[你自己的工具调用，{title}] {}（{}），参数是 {}。{state}", fact.name, fact.provider_id, call.text)
 }

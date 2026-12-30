@@ -5,6 +5,7 @@ pub mod agent;
 pub mod authority;
 pub mod activation;
 pub mod capabilities;
+pub mod capability_contract;
 pub mod channel;
 pub mod cognitive_root;
 pub mod content_root;

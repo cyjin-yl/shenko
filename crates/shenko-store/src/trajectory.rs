@@ -116,6 +116,7 @@ struct RecentStepRow {
 /// ledger rows and CAS objects (zero fabrication; reasoning kept separate from prose).
 #[derive(Debug, Clone, Serialize)]
 pub struct StepInspect {
+    pub input_plan_pruned: bool,
     #[serde(flatten)]
     pub origin: crate::output_parts::OutputOrigin,
     pub step_id: String,
@@ -1219,7 +1220,8 @@ impl Store {
         };
 
         // 3. Frozen S0 input -> external perturbations & system-injected prompts.
-        let (inputs, system_prompts) = match &step.input_plan_ref {
+        let input_plan_pruned = self.input_plan_pruned(&step)?;
+        let (inputs, system_prompts) = match step.input_plan_ref.as_ref().filter(|_| !input_plan_pruned) {
             Some(reference) => {
                 let bytes = self.obligation_object_bytes(reference)?;
                 extract_step_s0_facts(serde_json::from_slice(&bytes)?)?
@@ -1247,6 +1249,7 @@ impl Store {
         };
 
         Ok(StepInspect {
+            input_plan_pruned,
             origin: self.step_output_origin(agent_id, &step)?,
             step_id: step.step_id.to_string(),
             branch_id,

@@ -8400,3 +8400,89 @@ fn direct_native_tool_results_do_not_wake_quiet_and_legacy_auto_deferred_are_fil
     assert!(!store.is_direct_native_tool_result(&dialogue));
     Ok(())
 }
+
+/// Keep the actual S1 seal open while a heartbeat and two kinds of writer
+/// enter. #810 allowed the heartbeat's try_lock but wedged when it reentered
+/// the selected Store's own connection on resume. An observation-only probe
+/// would miss a stale commit coordinate and both same- and cross-handle races.
+#[cfg(feature = "test-support")]
+#[test]
+fn s1_prepare_releases_the_installation_permit_across_cas_sealing() -> Result<()> {
+    use shenko_types::installation::InstallationDomain;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = s1_attention_fixture()?;
+    let agent = fixture.head.agent_id;
+    let store = fixture.store.clone();
+    let dir = fixture.dir.clone();
+    let (completed, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let seals = Arc::new(AtomicUsize::new(0));
+        let n = seals.clone();
+        let writer = store.clone();
+        let db = dir.join("shenko.db");
+        let domain = InstallationDomain::for_store(&db, &dir.join("cas")).unwrap().unwrap();
+        shenko_store::test_support::set_cas_seal_hook(Some(Arc::new(move |codec| {
+            if codec != "store-s1-transition" { return; }
+            let ordinal = n.fetch_add(1, Ordering::SeqCst);
+            // Drop the independent observation before allowing a normal writer.
+            assert!(domain.try_acquire().unwrap().is_some(), "renewal starved at S1 seal");
+            match ordinal {
+                0 => { writer.commit(WriteBatch::new()).expect("ordinary writer blocked"); },
+                1 => assert!(try_insert_inbox_bound_row(&db, agent, "racing-external-seal-writer")),
+                _ => {}
+            }
+        })));
+        let outcome = store.commit_step_and_advance_head(&fixture.step, &fixture.head, fixture.next)
+            .map(|_| seals.load(Ordering::SeqCst));
+        shenko_store::test_support::set_cas_seal_hook(None);
+        let _ = completed.send(outcome);
+    });
+    let seals = result.recv_timeout(Duration::from_secs(15))
+        .context("S1 did not complete after the seal: installation/Store lock order")??;
+    assert_eq!(seals, 3, "both racing writers must invalidate the frozen transition");
+    assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
+    let reopened = Store::open(fixture.dir.join("shenko.db"), fixture.dir.join("cas"))?;
+    assert_eq!(reopened.load_subject(agent)?.0.committed_step_no, 1);
+    Ok(())
+}
+
+/// Taking the Store out of the selected slot during a seal must not publish
+/// the speculative plan nor poison the surviving writer after the route is
+/// restored. Use only a temporary fixture; never open a production path.
+#[cfg(feature = "test-support")]
+#[test]
+fn s1_rechecks_the_selected_installation_after_the_unlocked_seal() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = s1_attention_fixture()?;
+    let agent = fixture.head.agent_id;
+    let slot = fixture.dir.join("current-slot");
+    assert!(!slot.exists());
+    let db = rusqlite::Connection::open(fixture.dir.join("shenko.db"))?;
+    let before: u64 = db.query_row("SELECT count(*) FROM control_prepared_transitions", [], |r| r.get(0))?;
+    let old = fixture.dir.join("versions").join("other-slot");
+    std::fs::create_dir_all(&old)?;
+    let flag = Arc::new(AtomicBool::new(false));
+    let hit = flag.clone();
+    let pointer = slot.clone();
+    shenko_store::test_support::set_cas_seal_hook(Some(Arc::new(move |codec| {
+        if codec == "store-s1-transition" && !hit.swap(true, Ordering::SeqCst) {
+            std::fs::write(&pointer, serde_json::to_vec(&serde_json::json!({
+                "schema_version":1, "slot_dir":old,
+            })).unwrap()).unwrap();
+        }
+    })));
+    let result = fixture.store.commit_step_and_advance_head(&fixture.step, &fixture.head, fixture.next);
+    shenko_store::test_support::set_cas_seal_hook(None);
+    assert!(flag.load(Ordering::SeqCst));
+    assert!(result.is_err(), "a retired writer cannot publish an S1 plan");
+    let count: u64 = db.query_row("SELECT count(*) FROM control_prepared_transitions",
+        [], |row| row.get(0))?;
+    assert_eq!(count, before);
+    std::fs::remove_file(slot)?;
+    fixture.store.commit_step_and_advance_head(&fixture.step, &fixture.head, fixture.next)?;
+    assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
+    Ok(())
+}

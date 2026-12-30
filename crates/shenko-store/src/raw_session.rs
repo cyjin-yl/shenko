@@ -1338,7 +1338,7 @@ impl Store {
                     reason: "S0 attention decision changed during projection".into(),
                 });
             }
-            let current_docket = Self::open_reconciliation_docket_conn(
+            let current_docket = self.open_reconciliation_docket_conn(
                 tx, head.agent_id, crate::reconcile::RECONCILIATION_DOCKET_ITEMS,
             )?;
             if serde_json::to_value(&current_docket)? != input["reconciliation_docket"] {

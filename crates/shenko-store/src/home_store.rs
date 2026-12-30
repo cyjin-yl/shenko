@@ -241,9 +241,8 @@ impl HomeDb {
         }
         let conn = Connection::open(&path)
             .with_context(|| format!("open home db {}", path.display()))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        crate::store::enable_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "busy_timeout", 5000_i64)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         init_schema(&conn)?;
         Ok(Self { path, conn })
