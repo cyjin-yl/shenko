@@ -877,7 +877,7 @@ pub(crate) fn yield_model_children_for_interactive_events(
 /// A pause that names no source covers every source. A pause whose review
 /// time has passed is over, and the held facts are released into the next
 /// step.
-fn hold_paused_sources(
+pub(crate) fn hold_paused_sources(
     state: &mut SubjectLoopState,
     events: Vec<InboxEvent>,
 ) -> Result<Vec<InboxEvent>, ShenkoError> {
@@ -1780,10 +1780,6 @@ async fn run_subject_loop_owned(
             Ok(events) => events.into_iter().flatten().collect(),
             Err(error) => break Err(error),
         };
-        let native = state.plugin_context.try_service::<crate::NativeChildService>().ok();
-        if let Err(error) = yield_model_children_for_interactive_events(native.as_ref(), &events) {
-            break Err(error);
-        }
         // The subject's own attention decision holds a source out of this
         // window. The facts are not lost: they are held durably and come back
         // when the pause ends (AW14). The harness does not decide
@@ -1792,6 +1788,15 @@ async fn run_subject_loop_owned(
             Ok(events) => events,
             Err(error) => break Err(error),
         };
+        // Only an input that actually enters this window may interrupt the
+        // subject's background work. A source the subject itself paused is
+        // held out above, so it must not yield a running child either: the
+        // interruption is a scheduling decision about THIS window, not a
+        // side effect of a message the subject chose not to look at.
+        let native = state.plugin_context.try_service::<crate::NativeChildService>().ok();
+        if let Err(error) = yield_model_children_for_interactive_events(native.as_ref(), &events) {
+            break Err(error);
+        }
         // 活动步骤可以在恢复时读回原终局，或自行核对后开启新推理。
         if state.step.state == SubjectStepState::RetryPending {
             match retry_continuation(&mut state, None, false, &cancel) {

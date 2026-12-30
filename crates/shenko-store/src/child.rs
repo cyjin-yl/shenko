@@ -1087,6 +1087,32 @@ impl Store {
         read_candidates_tx(&conn, after, limit)
     }
 
+    /// Model children that are armed or queued but have no live worker yet.
+    /// Their budget reservation is durable, so an interactive step that must
+    /// run ahead of background self-modification has to reach them too: a
+    /// yield that only walks in-flight workers leaves these parked in front of
+    /// the interactive request. Queries eligible pending unyielded model
+    /// children directly in SQL and caps total inspected rows so unrelated
+    /// task backlogs cannot stall interactive turns.
+    pub fn queued_model_child_ids(&self, limit: usize) -> Result<Vec<EntityId>> {
+        self.active_model_child_ids_after(None, limit).map(|(ids, _)| ids)
+    }
+
+    /// Bounded scan over active (`pending` or `running`) unyielded model
+    /// children, inspecting at most `limit.min(256)` rows per call and
+    /// returning a continuation cursor when more matching rows may remain.
+    /// Covering `running` closes the claim-to-worker-registration gap, while
+    /// checking owner/abort/eligibility excludes inactive or revoked tasks.
+    pub fn active_model_child_ids_after(
+        &self,
+        after: Option<(&str, EntityId)>,
+        limit: usize,
+    ) -> Result<ActiveModelChildPage> {
+        if limit == 0 { return Ok((Vec::new(), None)); }
+        let conn = self.ledger.conn.lock();
+        read_active_model_children_tx(&conn, after, limit)
+    }
+
     /// Last dispatchable candidate in scan order. A dispatcher records it when
     /// a round starts so continuously arriving later work cannot postpone the
     /// wrap past older tasks that become eligible meanwhile.
@@ -1877,62 +1903,84 @@ impl Store {
         request_id: EntityId,
         reason: &str,
     ) -> Result<bool> {
-        {
-            let conn = self.ledger.conn.lock();
-            let Some(task) = read_task(&conn, task_id)? else { return Ok(false); };
-            let head = read_head(&conn, task.agent_id)?;
-            if task.is_terminal()
-                || !task.is_running()
-                || task.memos.contains_key(NATIVE_GENERATION_YIELD)
-                || !task_in_current_branch(&conn, &task, &head)?
-            {
-                return Ok(false);
-            }
-        }
         let reason: String = reason.chars().take(600).collect();
-        let authority = self.reserve_task_control(task_id, "generation-yield", &serde_json::json!({
-            "kind":"native.generation_yield", "task_id":task_id,
-            "request_id":request_id, "reason":reason,
-        }))?;
-        authority.with_mutation(
-            &self.ledger,
-            || {
-                let mut conn = self.ledger.conn.lock();
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                authority.check(&tx, self.capabilities.incarnation, None)?;
-                self.check_dispatch_owner(&tx)?;
-                let Some(mut task) = read_task(&tx, task_id)? else { return Ok(false); };
-                let head = read_head(&tx, task.agent_id)?;
-                if task.is_terminal()
-                    || !task.is_running()
-                    || task.memos.contains_key(NATIVE_GENERATION_YIELD)
-                    || !task_in_current_branch(&tx, &task, &head)?
-                {
+        for attempt in 0..3 {
+            {
+                let conn = self.ledger.conn.lock();
+                let Some(task) = read_task(&conn, task_id)? else { return Ok(false); };
+                let head = read_head(&conn, task.agent_id)?;
+                if !yield_eligible_tx(&conn, &task, &head)? {
                     return Ok(false);
                 }
-                let seq = self.ledger.allocate_seq(&tx)?;
-                let commit = CommitRef::new(self.ledger.ledger_id(), seq);
-                let checkpoint = task.updated_commit;
-                task.record_revision = task.record_revision.next();
-                task.memos.insert(
-                    NATIVE_GENERATION_YIELD.into(),
-                    serde_json::json!({
-                        "request_id":request_id,
-                        "reason":reason,
-                        "checkpoint_commit":checkpoint,
-                        "requested_commit":commit,
-                    }),
-                );
-                task.updated_commit = commit;
-                write_task(&tx, &task)?;
-                authority.record_admission(&tx, commit)?;
-                child_log(&tx, self, commit, 1)?;
-                tx.commit()?;
-                authority.materialized();
-                Ok(true)
-            },
-            storage_failure,
-        )
+            }
+            let authority = match self.reserve_task_control(task_id, "generation-yield", &serde_json::json!({
+                "kind":"native.generation_yield", "task_id":task_id,
+                "request_id":request_id, "reason":reason,
+            })) {
+                Ok(authority) => authority,
+                Err(error) if matches!(error, ShenkoError::Conflict(_)) => {
+                    let conn = self.ledger.conn.lock();
+                    let Some(task) = read_task(&conn, task_id)? else { return Ok(false); };
+                    let head = read_head(&conn, task.agent_id)?;
+                    if !yield_eligible_tx(&conn, &task, &head)? {
+                        return Ok(false);
+                    }
+                    if attempt < 2 { continue; }
+                    return Err(error.into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let result = authority.with_mutation(
+                &self.ledger,
+                || {
+                    let mut conn = self.ledger.conn.lock();
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    authority.check(&tx, self.capabilities.incarnation, None)?;
+                    self.check_dispatch_owner(&tx)?;
+                    let Some(mut task) = read_task(&tx, task_id)? else { return Ok(false); };
+                    let head = read_head(&tx, task.agent_id)?;
+                    if !yield_eligible_tx(&tx, &task, &head)? {
+                        return Ok(false);
+                    }
+                    let seq = self.ledger.allocate_seq(&tx)?;
+                    let commit = CommitRef::new(self.ledger.ledger_id(), seq);
+                    let checkpoint = task.updated_commit;
+                    task.record_revision = task.record_revision.next();
+                    task.memos.insert(
+                        NATIVE_GENERATION_YIELD.into(),
+                        serde_json::json!({
+                            "request_id":request_id,
+                            "reason":reason,
+                            "checkpoint_commit":checkpoint,
+                            "requested_commit":commit,
+                        }),
+                    );
+                    task.updated_commit = commit;
+                    write_task(&tx, &task)?;
+                    authority.record_admission(&tx, commit)?;
+                    child_log(&tx, self, commit, 1)?;
+                    tx.commit()?;
+                    authority.materialized();
+                    Ok(true)
+                },
+                storage_failure,
+            );
+            match result {
+                Ok(changed) => return Ok(changed),
+                Err(error) if is_yield_conflict(&error) => {
+                    let conn = self.ledger.conn.lock();
+                    let Some(task) = read_task(&conn, task_id)? else { return Ok(false); };
+                    let head = read_head(&conn, task.agent_id)?;
+                    if !yield_eligible_tx(&conn, &task, &head)? {
+                        return Ok(false);
+                    }
+                    if attempt < 2 { continue; }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
     }
 
     /// The first durable generation-yield request for this task, if any.
@@ -2763,6 +2811,84 @@ const GENERATION_YIELD_TASKS_SQL: &str = "SELECT data FROM tasks
       AND json_extract(data,'$.memos.native_generation_yield') IS NOT NULL
     ORDER BY updated_commit_seq DESC, task_id DESC LIMIT ?2";
 
+const QUEUED_MODEL_CHILD_FIRST_SQL: &str = "SELECT data, created_at FROM tasks
+         WHERE json_extract(data,'$.kind')='model.child'
+           AND json_extract(data,'$.memos.cognition_imported') IS NULL
+           AND json_extract(data,'$.state.status') IN ('pending','running')
+           AND json_extract(data,'$.memos.native_generation_yield') IS NULL
+         ORDER BY created_at,task_id LIMIT ?1";
+
+const QUEUED_MODEL_CHILD_AFTER_SQL: &str = "SELECT data, created_at FROM tasks
+         WHERE json_extract(data,'$.kind')='model.child'
+           AND json_extract(data,'$.memos.cognition_imported') IS NULL
+           AND json_extract(data,'$.state.status') IN ('pending','running')
+           AND json_extract(data,'$.memos.native_generation_yield') IS NULL
+           AND (created_at, task_id) > (?1, ?2)
+         ORDER BY created_at,task_id LIMIT ?3";
+
+fn is_yield_conflict(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ShenkoError>().is_some_and(|e| matches!(e, ShenkoError::Conflict(_)))
+}
+
+fn yield_eligible_tx(
+    conn: &rusqlite::Connection,
+    task: &TaskRecord,
+    head: &SubjectBranchHead,
+) -> Result<bool> {
+    Ok(!task.is_terminal()
+        && matches!(task.state, TaskState::Pending { .. } | TaskState::Running { .. })
+        && task.abort_request.is_none()
+        && matches!(task.dispatch_eligibility, DispatchEligibility::Ready)
+        && !task.memos.contains_key(NATIVE_GENERATION_YIELD)
+        && task_in_current_branch(conn, task, head)?
+        && task_owner_active(conn, task, head)?)
+}
+
+
+/// One bounded page of active model.child task IDs plus its next keyset cursor.
+pub type ActiveModelChildPage = (Vec<EntityId>, Option<(String, EntityId)>);
+
+fn read_active_model_children_tx(
+    conn: &rusqlite::Connection,
+    after: Option<(&str, EntityId)>,
+    limit: usize,
+) -> Result<ActiveModelChildPage> {
+    debug_assert_eq!(crate::external::MODEL_CHILD_KIND, "model.child");
+    let fetch = limit.min(256);
+    let rows = match after {
+        None => {
+            let mut query = conn.prepare_cached(QUEUED_MODEL_CHILD_FIRST_SQL)?;
+            query
+                .query_map(rusqlite::params![fetch as i64], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        Some((created_after, id_after)) => {
+            let mut query = conn.prepare_cached(QUEUED_MODEL_CHILD_AFTER_SQL)?;
+            query
+                .query_map(
+                    rusqlite::params![created_after, id_after.to_string(), fetch as i64],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+    };
+    let count = rows.len();
+    let mut last_cursor = None;
+    let mut ids = Vec::new();
+    for (data, created) in rows {
+        let task: TaskRecord = serde_json::from_str(&data)?;
+        last_cursor = Some((created, task.task_id));
+        let head = read_head(conn, task.agent_id)?;
+        if yield_eligible_tx(conn, &task, &head)? {
+            ids.push(task.task_id);
+        }
+    }
+    let next_cursor = if count == fetch { last_cursor } else { None };
+    Ok((ids, next_cursor))
+}
+
 const CANDIDATE_PAGE_SQL: &str = "SELECT data, created_at FROM tasks
          WHERE json_extract(data,'$.kind') NOT IN ('subject_publication','subject_root')
            AND json_extract(data,'$.memos.cognition_imported') IS NULL
@@ -3147,6 +3273,22 @@ mod dispatch_index_tests {
             assert!(plan.iter().any(|detail| detail.contains("tasks_dispatchable")), "{plan:?}");
             assert!(!plan.iter().any(|detail| detail.contains("TEMP B-TREE")), "{plan:?}");
         }
+        let first_plan = plan(&conn, super::QUEUED_MODEL_CHILD_FIRST_SQL, params![32]);
+        assert!(
+            first_plan.iter().any(|detail| detail.contains("tasks_active_model_child")),
+            "{first_plan:?}"
+        );
+        assert!(!first_plan.iter().any(|detail| detail.contains("TEMP B-TREE")), "{first_plan:?}");
+        let after_plan = plan(
+            &conn,
+            super::QUEUED_MODEL_CHILD_AFTER_SQL,
+            params!["2026-01-01T00:00:00Z", "00000000-0000-0000-0000-000000000000", 32],
+        );
+        assert!(
+            after_plan.iter().any(|detail| detail.contains("tasks_active_model_child")),
+            "{after_plan:?}"
+        );
+        assert!(!after_plan.iter().any(|detail| detail.contains("TEMP B-TREE")), "{after_plan:?}");
         let child = plan(&conn, super::UNFINISHED_CHILDREN_SQL, params!["t"]);
         assert!(child.iter().any(|detail| detail.contains("tasks_owner_task")), "{child:?}");
         // The ready-result page seeks native results from its floor in rowid
@@ -3157,5 +3299,43 @@ mod dispatch_index_tests {
             assert!(ready.first().is_some_and(|detail|
                 detail.starts_with("SEARCH i USING INDEX inbox_native_results (agent_id=? AND rowid>?)")), "{ready:?}");
         }
+        // In-place upgrade on an existing Store lacking tasks_active_model_child
+        // must add the partial index and keep reads bounded over 4,096 historical rows.
+        let conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        conn.execute_batch("DROP INDEX tasks_active_model_child").unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO tasks(task_id, data, created_at, updated_commit_seq)
+             SELECT printf('hist-%04d', i),
+                    json_object('task_id', printf('hist-%04d', i), 'kind', 'native.bash',
+                                'state', json_object('status', 'completed'), 'memos', json_object()),
+                    printf('2026-01-01T00:%02d:%02dZ', (i/60)%60, i%60), i
+               FROM n;",
+        )
+        .unwrap();
+        conn.execute(
+            r#"INSERT INTO tasks(task_id, data, created_at, updated_commit_seq)
+             VALUES('mc-1', '{"task_id":"mc-1","kind":"model.child","state":{"status":"pending"},"memos":{}}',
+                    '2026-01-02T00:00:00Z', 5000)"#,
+            [],
+        )
+        .unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        let details = plan(&conn, super::QUEUED_MODEL_CHILD_FIRST_SQL, params![32]);
+        assert!(details.iter().any(|line| line.contains("tasks_active_model_child")), "{details:?}");
+        assert!(!details.iter().any(|line| line.contains("TEMP B-TREE")), "{details:?}");
+        // Scanning all 4096 historical rows cannot finish within 2000 VM ops.
+        conn.progress_handler(2000, Some(|| true));
+        let found: Vec<String> = conn
+            .prepare(super::QUEUED_MODEL_CHILD_FIRST_SQL)
+            .unwrap()
+            .query_map(params![32], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        conn.progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(found.len(), 1);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&found[0]).unwrap()["task_id"], "mc-1");
     }
 }
