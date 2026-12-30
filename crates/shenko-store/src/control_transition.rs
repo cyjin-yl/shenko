@@ -2659,7 +2659,7 @@ mod tests {
         let store = Store::open(dir.path().join("upgrade.db"), dir.path().join("cas"))?;
         let conn = store.ledger.conn.lock();
         conn.execute_batch("DROP INDEX inbox_authority_bound; DROP INDEX operations_unresolved;
-            DROP INDEX tasks_generation_yield")?;
+            DROP INDEX tasks_generation_yield; DROP INDEX tasks_active_model_child")?;
         let agent = EntityId::new();
         conn.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
             INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
