@@ -103,10 +103,17 @@ export function parseMarkdown(text: string): MarkdownBlock[] {
 }
 
 const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:https?:\/\/|\/)[^)\s]+\))/g;
+const INLINE_WITH_RELATIVE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\s]+\))/g;
 
-/** Inline code, strong text and http(s)/same-origin links; everything else is literal. */
-export function inlineText(text: string): React.ReactNode[] {
-  return text.split(INLINE).filter(Boolean).map((part, index) => {
+export interface MarkdownLinkHandler {
+  resolve: (href: string) => string | null;
+  open: (target: string) => void;
+}
+
+/** Inline code, strong text and http(s)/same-origin links (plus safe document links when handled). */
+export function inlineText(text: string, linkHandler?: MarkdownLinkHandler): React.ReactNode[] {
+  const pattern = linkHandler ? INLINE_WITH_RELATIVE : INLINE;
+  return text.split(pattern).filter(Boolean).map((part, index) => {
     if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
       return <code className="md-code" key={index}>{part.slice(1, -1)}</code>;
     }
@@ -115,32 +122,42 @@ export function inlineText(text: string): React.ReactNode[] {
     }
     const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);
     if (link) {
-      return <a key={index} href={link[2]} target="_blank" rel="noreferrer noopener">{link[1]}</a>;
+      const [, label, href] = link;
+      if (/^(?:https?:\/\/|\/)/.test(href)) {
+        return <a key={index} href={href} target="_blank" rel="noreferrer noopener">{label}</a>;
+      }
+      if (linkHandler) {
+        const resolved = linkHandler.resolve(href);
+        if (resolved) {
+          return <button key={index} type="button" className="cog-doc-link" onClick={() => linkHandler.open(resolved)}>{label}</button>;
+        }
+      }
+      return <React.Fragment key={index}>{part}</React.Fragment>;
     }
     return <React.Fragment key={index}>{part}</React.Fragment>;
   });
 }
 
-export function Markdown({ text }: { text: string }) {
+export function Markdown({ text, linkHandler }: { text: string; linkHandler?: MarkdownLinkHandler }) {
   const blocks = React.useMemo(() => parseMarkdown(text), [text]);
   return <div className="md">{blocks.map((block) => {
     switch (block.kind) {
       case 'code':
         return <CodeBlock key={block.key} code={block.text} language={block.language} open={block.open === true} />;
       case 'ul':
-        return <ul key={block.key}>{block.items?.map((item, index) => <li key={index}>{inlineText(item)}</li>)}</ul>;
+        return <ul key={block.key}>{block.items?.map((item, index) => <li key={index}>{inlineText(item, linkHandler)}</li>)}</ul>;
       case 'ol':
         // The list keeps the number the text started it at, so "3." stays 3.
-        return <ol key={block.key} start={block.start}>{block.items?.map((item, index) => <li key={index}>{inlineText(item)}</li>)}</ol>;
+        return <ol key={block.key} start={block.start}>{block.items?.map((item, index) => <li key={index}>{inlineText(item, linkHandler)}</li>)}</ol>;
       case 'quote':
-        return <blockquote key={block.key}>{inlineText(block.text)}</blockquote>;
+        return <blockquote key={block.key}>{inlineText(block.text, linkHandler)}</blockquote>;
       case 'rule':
         return <hr key={block.key} />;
       case 'paragraph':
-        return <p key={block.key}>{inlineText(block.text)}</p>;
+        return <p key={block.key}>{inlineText(block.text, linkHandler)}</p>;
       default: {
         const level = Math.min(4, Number(block.kind.slice(1))) as 1 | 2 | 3 | 4;
-        return React.createElement(`h${level + 1}`, { key: block.key }, inlineText(block.text));
+        return React.createElement(`h${level + 1}`, { key: block.key }, inlineText(block.text, linkHandler));
       }
     }
   })}</div>;

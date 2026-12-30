@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 
 use shenko_store::store::Store;
 
+mod cognitive_documents;
+use crate::config_service::CognitiveDocumentViewProvider;
 use crate::playground::PlaygroundState;
 use crate::config_service::{ConfigApplyRequest, ConfigService, MemoryViewProvider, MemoryViewQuery};
 use crate::owner::{OwnerState, claim_installation};
@@ -103,6 +105,7 @@ pub struct ApiState {
     /// plugin (if any). `None` falls back to `config.memory_view()`, and if
     /// still absent reports `provider: null` honestly.
     pub memory_view: Option<Arc<dyn MemoryViewProvider>>,
+    pub cognitive_documents: Option<Arc<dyn CognitiveDocumentViewProvider>>,
     /// Pages of the running plugins; `None` when this host runs no plugins.
     pub lenses: Option<Arc<dyn shenko_types::lens::PluginLenses>>,
 }
@@ -167,6 +170,11 @@ impl ApiState {
         self
     }
 
+    pub fn with_cognitive_documents(mut self, provider: Arc<dyn CognitiveDocumentViewProvider>) -> Self {
+        self.cognitive_documents = Some(provider);
+        self
+    }
+
     pub fn with_memory_view(mut self, provider: Arc<dyn MemoryViewProvider>) -> Self {
         self.memory_view = Some(provider);
         self
@@ -182,6 +190,11 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/conversations", get(conversations_handler))
         .route("/api/submissions", get(submissions_handler))
         .route("/api/memory", get(memory_handler))
+        .route("/api/memory/documents", get(cognitive_documents::tree))
+        .route("/api/memory/documents/read", get(cognitive_documents::read))
+        .route("/api/memory/documents/search", get(cognitive_documents::search))
+        .route("/api/memory/documents/revisions", get(cognitive_documents::revisions))
+        .route("/api/memory/documents/diff", get(cognitive_documents::diff))
         .route("/api/steps", get(steps_handler))
         .route("/api/steps/{id}", get(step_detail_handler))
         .route("/api/config", get(config_handler))
