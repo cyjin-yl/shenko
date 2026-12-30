@@ -5,7 +5,7 @@
 //! a later one replaces is replaced where it stands; a forgotten note leaves
 //! its page. Text the subject has since rewritten on a page is its own and is
 //! never touched here.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
@@ -39,6 +39,8 @@ struct PageWork {
     remove: Vec<MemoryEntry>,
     /// Files of their own that the notes above lived in before.
     files: Vec<String>,
+    /// Other pages that hold a copy of a note to remove.
+    copies: BTreeSet<String>,
 }
 
 fn local_time(entry: &MemoryEntry) -> DateTime<Local> {
@@ -90,6 +92,12 @@ fn append(text: &mut String, note: &str) {
     text.push_str(note);
 }
 
+/// Where a note is now: the page its journal names while it is still there.
+fn home<'a>(places: &'a HashMap<EntityId, Vec<String>>, id: EntityId, held: Option<&str>) -> Option<&'a String> {
+    let pages = places.get(&id)?;
+    pages.iter().find(|page| Some(page.as_str()) == held).or_else(|| pages.first())
+}
+
 /// `people/小明.md` continues on `people/小明-2.md`.
 fn part_path(page: &str, part: usize) -> String {
     if part == 1 { page.to_owned() } else { format!("{}-{part}.md", page.trim_end_matches(".md")) }
@@ -123,7 +131,9 @@ impl MemoryDocumentStore {
         let mut outcome = PageOutcome::default();
         let mut pages: BTreeMap<String, PageWork> = BTreeMap::new();
         let mut placed: HashMap<EntityId, String> = HashMap::new();
-        for mut entry in self.store.entries_off_their_page(agent_id, due_at_ms, 4096)? {
+        let due = self.store.entries_off_their_page(agent_id, due_at_ms, 4096)?;
+        let places = self.places_of_old_notes(agent_id, &due)?;
+        for mut entry in due {
             let held = self.page_of(entry.entry_id)?.filter(|record| !record.retired);
             let own_file = held.as_ref().filter(|record| record.path.starts_with(ENTRY_FILE_PREFIX));
             // The subject rewrote it there: that text moves, not the first one,
@@ -141,12 +151,16 @@ impl MemoryDocumentStore {
             }
             if !rewritten && (entry.deleted || entry.superseded_by.is_some()) {
                 let page = match (&held, own_file) {
-                    (Some(record), None) => record.path.clone(),
                     (_, Some(_)) => String::new(),
+                    (Some(record), None) => home(&places, entry.entry_id, Some(&record.path)).unwrap_or(&record.path).clone(),
                     // A pass that stopped before its journal may have written it.
-                    (None, None) => self.page_for(&entry, &placed)?,
+                    (None, None) => match home(&places, entry.entry_id, None) {
+                        Some(page) => page.clone(),
+                        None => self.page_for(&entry, &placed, &places)?,
+                    },
                 };
                 let work = pages.entry(page).or_default();
+                work.copies.extend(places.get(&entry.entry_id).into_iter().flatten().cloned());
                 work.files.extend(own_file.map(|record| record.path.clone()));
                 work.remove.push(entry);
                 continue;
@@ -156,7 +170,7 @@ impl MemoryDocumentStore {
                 self.journal(&entry, "migrated", Some(record), None)?;
                 continue;
             }
-            let page = self.page_for(&entry, &placed)?;
+            let page = self.page_for(&entry, &placed, &places)?;
             placed.insert(entry.entry_id, page.clone());
             let work = pages.entry(page).or_default();
             work.files.extend(own_file.map(|record| record.path.clone()));
@@ -191,7 +205,12 @@ impl MemoryDocumentStore {
 
     /// The page an entry goes on: the one the subject named, the page of the
     /// note it replaces, or the page of its day.
-    fn page_for(&self, entry: &MemoryEntry, placed: &HashMap<EntityId, String>) -> Result<String> {
+    fn page_for(
+        &self,
+        entry: &MemoryEntry,
+        placed: &HashMap<EntityId, String>,
+        places: &HashMap<EntityId, Vec<String>>,
+    ) -> Result<String> {
         // Before pages, the same column named a generated file.
         if let Some(page) = entry.git_path.as_deref().and_then(shenko_store::memory_page_path) {
             return Ok(page);
@@ -202,7 +221,11 @@ impl MemoryDocumentStore {
             if let Some(page) = placed.get(&id) {
                 return Ok(page.clone());
             }
-            if let Some(record) = self.page_of(id)?
+            let held = self.page_of(id)?;
+            if let Some(page) = home(places, id, held.as_ref().map(|record| record.path.as_str())) {
+                return Ok(page.clone());
+            }
+            if let Some(record) = held
                 && !record.retired
                 && !record.path.starts_with(ENTRY_FILE_PREFIX)
             {
@@ -217,6 +240,42 @@ impl MemoryDocumentStore {
             seen += 1;
         }
         Ok(day_page(entry))
+    }
+
+    /// The pages that hold the notes that `due` replaces or removes. The subject
+    /// may have moved or copied them since. A page that can't be read is left
+    /// out: it must not hold the others back.
+    fn places_of_old_notes(&self, agent_id: EntityId, due: &[MemoryEntry]) -> Result<HashMap<EntityId, Vec<String>>> {
+        let mut old = Vec::new();
+        for entry in due {
+            if entry.deleted || entry.superseded_by.is_some() {
+                old.push(entry.clone());
+            } else if let Some(id) = entry.supersedes {
+                old.extend(self.store.memory_entry(id)?);
+            }
+        }
+        let mut places: HashMap<EntityId, Vec<String>> = HashMap::new();
+        if old.is_empty() {
+            return Ok(places);
+        }
+        old.sort_by_key(|entry| entry.entry_id);
+        old.dedup_by_key(|entry| entry.entry_id);
+        for record in self.store.memory_documents(agent_id, false)? {
+            if record.path.starts_with(ENTRY_FILE_PREFIX) {
+                continue;
+            }
+            let text = match self.page_text(agent_id, &record.path) {
+                Ok(text) => text.unwrap_or_default(),
+                Err(error) => {
+                    tracing::warn!(page = %record.path, %error, "a memory page can't be read and keeps what it holds");
+                    continue;
+                }
+            };
+            for entry in old.iter().filter(|entry| find_note(&text, entry).is_some()) {
+                places.entry(entry.entry_id).or_default().push(record.path.clone());
+            }
+        }
+        Ok(places)
     }
 
     fn page_text(&self, agent_id: EntityId, path: &str) -> Result<Option<String>> {
@@ -276,21 +335,15 @@ impl MemoryDocumentStore {
             append(texts.entry(path.clone()).or_insert_with(|| page_title(&path)), &note);
             homes.push(path);
         }
-        let mut all_read = page.is_empty();
-        for entry in &work.remove {
-            // The subject may have moved it to another page since.
-            if !all_read && !texts.values().any(|text| find_note(text, entry).is_some()) {
-                all_read = true;
-                for record in self.store.memory_documents(agent_id, false)? {
-                    if !texts.contains_key(&record.path)
-                        && !record.path.starts_with(ENTRY_FILE_PREFIX)
-                        && let Some(text) = self.page_text(agent_id, &record.path)?
-                    {
-                        before.insert(record.path.clone(), text.clone());
-                        texts.insert(record.path, text);
-                    }
-                }
+        for path in &work.copies {
+            if !texts.contains_key(path)
+                && let Some(text) = self.page_text(agent_id, path)?
+            {
+                before.insert(path.clone(), text.clone());
+                texts.insert(path.clone(), text);
             }
+        }
+        for entry in &work.remove {
             for text in texts.values_mut() {
                 if let Some(range) = find_note(text, entry) {
                     text.replace_range(range, "");

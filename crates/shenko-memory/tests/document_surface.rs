@@ -798,6 +798,42 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
     assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.failed, 0);
     assert!(fixture.search("阳台")?.iter().all(|hit| !hit.section.text.contains("风铃")));
 
+    // Replaced without naming a page, a moved note stays where it is now. A
+    // page that lost its bytes does not hold this back, and a copy goes too.
+    let mut cup = MemoryEntry::new(agent, "杯子是蓝的");
+    cup.git_path = Some("家/厨房.md".into());
+    fixture.store.insert_memory_entry(&cup)?;
+    fixture.documents.write_pages(agent, fixture.branch)?;
+    let text = page("家/厨房.md")?.context("the page of the cup")?;
+    let section = text[text.find("## ").context("its heading")?..].to_owned();
+    fixture.publish_change("create", vec![Fixture::content("家/柜子.md", &section)])?;
+    fixture.publish_change("revise", vec![Fixture::content("家/厨房.md", "# 厨房\n\n锅还在。\n")])?;
+    fixture.publish_change("create", vec![Fixture::content("坏页.md", "读不出来的一页")])?;
+    let broken = fixture.store.memory_document_at_path(agent, "坏页.md")?.context("the page to break")?;
+    let digest = shenko_types::object::Digest(broken.digest);
+    let lost = fixture.store.cas.verified_object_path(&shenko_types::object::ObjectRef {
+        bytes: fixture.store.cas.object_size(&digest).context("its size")?, digest: digest.clone(), media_type: String::new(),
+        store_namespace: String::new(), locator: String::new(),
+        codec: shenko_types::object::SchemaRef { name: String::new(), major: 1, digest },
+    })?;
+    let kept = std::fs::read(&lost)?;
+    std::fs::remove_file(&lost)?;
+    let mut red = MemoryEntry::new(agent, "杯子换成红的了");
+    red.supersedes = Some(cup.entry_id);
+    cup.superseded_by = Some(red.entry_id);
+    for entry in [&red, &cup] { fixture.store.insert_memory_entry(entry)?; }
+    let outcome = fixture.documents.write_pages(agent, fixture.branch)?;
+    assert_eq!((outcome.written, outcome.failed), (1, 0));
+    assert!(page("家/柜子.md")?.is_some_and(|text| text.contains("红的") && !text.contains("蓝的")));
+    assert!(page("家/厨房.md")?.is_some_and(|text| text.contains("锅还在") && !text.contains("杯子")));
+    std::fs::write(&lost, kept)?;
+    let text = page("家/柜子.md")?.context("the page of the red cup")?;
+    fixture.publish_change("create", vec![Fixture::content("家/抄本.md", &text[text.find("## ").context("its heading")?..])])?;
+    red.deleted = true;
+    fixture.store.insert_memory_entry(&red)?;
+    assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.failed, 0);
+    assert!(fixture.search("红的")?.iter().all(|hit| !hit.section.text.contains("红的")));
+
     // An unmanaged file blocks the page: the note waits, then gets there.
     fixture.write_worktree("UNMANAGED.md", "外部未纳管改动\n".as_bytes())?;
     let late = MemoryEntry::new(agent, "写不进去也不能丢");

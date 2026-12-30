@@ -233,7 +233,7 @@ fn related_snippet(text: &str, term: &str, limit: usize) -> String {
 
 /// Is the whole account in `text`, not as a part of a longer one?
 fn holds_account(text: &str, account: &str) -> bool {
-    let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
     text.match_indices(account)
         .any(|(at, _)| !part(text[..at].chars().next_back()) && !part(text[at + account.len()..].chars().next()))
 }
@@ -804,7 +804,7 @@ mod tests {
         assert!(handler.build_recall_text(&phrase, now_ms).unwrap().unwrap().contains("话题被带跑"));
 
         // Who speaks brings the note about them before one that mentions them.
-        for text in ["今天小木叶也在群里看比赛", "小木叶：喜欢机械键盘，账号 A460FAFF"] {
+        for text in ["今天小木叶也在群里看比赛", "小木叶：喜欢机械键盘，账号 A460FAFF，小号 abcde_2"] {
             let mut note = MemoryEntry::new(agent_id, format!("记一笔\n{text}"));
             if text.starts_with('小') { note.content = text.into(); }
             note.created_at_ms = now_ms - 9 * 86_400_000;
@@ -815,7 +815,7 @@ mod tests {
         phrase.selected_events[0].attached.clear();
         handler.config = MemoryRecallConfig::default();
         for (account, known) in [("A460FAFF", "小木叶（账号对得上）"), ("B7770000", "小木叶（只有名字一样）"),
-            ("460FAF", "小木叶（只有名字一样）")] {
+            ("460FAF", "小木叶（只有名字一样）"), ("abcde", "小木叶（只有名字一样）"), ("abcde_2", "小木叶（账号对得上）")] {
             phrase.selected_events[0].sender = sender(account);
             let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
             assert!(text.contains(known) && text.contains("喜欢机械键盘") && !text.contains("看比赛"), "{text}");
