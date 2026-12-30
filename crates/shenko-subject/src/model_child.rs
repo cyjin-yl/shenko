@@ -852,6 +852,8 @@ fn read_step(store: &Store, object: &ObjectRef) -> Result<FrozenModelChildStep> 
 }
 
 /// The durable history of one child run, rebuilt from the ledger.
+type InheritedTranscript = (Vec<ModelChildStepRecord>, Vec<String>, ModelChildBudget, u64, u32);
+
 #[derive(Default)]
 struct ChildHistory {
     /// The finished steps, in order. A continued run starts with the
@@ -1611,7 +1613,7 @@ impl ModelChildHandler {
     fn inherited_transcript(
         &self,
         contract: &FrozenModelChild,
-    ) -> Result<(Vec<ModelChildStepRecord>, Vec<String>, ModelChildBudget, u64, u32)> {
+    ) -> Result<InheritedTranscript> {
         let Some(previous_id) = contract.continued_from else {
             return Ok((vec![], vec![], contract.budget.clone(), 0, 0));
         };
