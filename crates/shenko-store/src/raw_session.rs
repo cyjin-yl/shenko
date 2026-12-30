@@ -2175,7 +2175,9 @@ impl Store {
                         let expired = reference
                             .as_deref()
                             .is_some_and(|r| r.starts_with("semantic-wait:expired:"));
-                        let effective_quiet = *quiet && !expired;
+                        // Going on without choosing: an earlier round may have chosen quiet for this wait.
+                        let goes_on = matches!(change, shenko_types::subject::SemanticWaitChange::Continue { .. }) && !*quiet;
+                        let effective_quiet = (expired || !goes_on).then_some(*quiet && !expired);
                         let filter = match change {
                             shenko_types::subject::SemanticWaitChange::Start { wake_filter, .. }
                             | shenko_types::subject::SemanticWaitChange::Continue { wake_filter, .. }
@@ -2188,6 +2190,8 @@ impl Store {
                             "quiet": effective_quiet,
                             "effective_wakeup_rule": if expired {
                                 "该语义等待已到时限自然结束，本轮不再保持静默；如需继续等待可用 action=\"start\" 开启新的等待。".to_owned()
+                            } else if goes_on {
+                                shenko_types::subject::CONTINUED_WAIT_NOTE.to_owned()
                             } else {
                                 shenko_types::subject::wakeup_rule_note(*quiet, filter)
                             },

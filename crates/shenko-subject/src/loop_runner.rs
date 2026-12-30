@@ -4490,7 +4490,7 @@ async fn execute_step_with_hooks(
             state.recent_rounds.record(now, crate::own_time::Round::of(&decision.output, &input.events));
             state.quiet_wait = crate::own_time::quiet_wait(state.quiet_wait, state.semantic_wait.as_ref(), &decision.output);
             state.quiet = state.semantic_wait.as_ref()
-                .filter(|wait| state.quiet_wait == Some(wait.wait_id) && crate::own_time::settles(&decision.output))
+                .filter(|wait| state.quiet_wait == Some(wait.wait_id) && crate::own_time::settles(&decision.output, &input.events))
                 .map(|wait| crate::own_time::Quiet::until(wait, input.context.source.leaf_seq, now));
 
             // Read our committed receipt, not latest profile. Its revision and

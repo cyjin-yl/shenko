@@ -149,9 +149,10 @@ pub(super) fn quiet_wait(
 }
 
 /// Whether the quiet begins (again) right after this round. A round that acted
-/// or had more on its mind is followed by another thought first.
-pub(super) fn settles(output: &ParsedOutput) -> bool {
-    chose_quiet(output) || only_waited(output) && output.text.chars().count() <= SHORT_CHARS
+/// (an answer on the web is in the text) or had more on its mind is followed by
+/// another thought first.
+pub(super) fn settles(output: &ParsedOutput, events: &[InboxEvent]) -> bool {
+    chose_quiet(output) || Round::of(output, events) != Round::Acted && output.text.chars().count() <= SHORT_CHARS
 }
 
 pub(super) fn wait_text(wait: &SemanticWait, now: DateTime<Utc>) -> String {

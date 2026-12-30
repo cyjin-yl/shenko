@@ -7073,7 +7073,7 @@ async fn a_chosen_quiet_lasts_until_something_happens() -> anyhow::Result<()> {
     assert!(read.contains("这里还有 2 轮，你都只写了继续等待"));
     assert!(stay_quiet(&mut subject).await?, "an input it put off is not news");
 
-    let chatter = message("今天好冷");
+    let chatter = channel_message_event("napcat", "group", "9001", vec![], "今天好冷");
     store.retain_inbox_event(agent, &chatter)?;
     assert!(!stay_quiet(&mut subject).await?, "a new message is news");
     // It reads the message at once, does nothing with it, and is quiet again
@@ -7083,6 +7083,12 @@ async fn a_chosen_quiet_lasts_until_something_happens() -> anyhow::Result<()> {
     commit_tools(&store, &mut subject, 6, std::slice::from_ref(&chatter), "看过了。", &[("dispose", read_it(&chatter))]).await;
     assert!(stay_quiet(&mut subject).await?, "reading does not undo the quiet");
     assert_eq!(subject.semantic_wait.as_ref().unwrap().deadline_at, deadline);
+
+    // An answer on the web is an action: another thought comes first.
+    let answer = recorded_decision_output(&store, &subject);
+    let mut web = chatter.clone();
+    web.source = "web_ui".into();
+    assert!(crate::own_time::settles(&answer, &[chatter]) && !crate::own_time::settles(&answer, &[web]));
 
     // Ending the wait ends the quiet, too.
     let call = message("噗噗在吗");

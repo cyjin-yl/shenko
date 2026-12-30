@@ -176,6 +176,9 @@ impl WakeFilter {
     }
 }
 
+/// The note for going on with a wait without choosing quiet again.
+pub const CONTINUED_WAIT_NOTE: &str = "这次等待照旧。这次等待里你已经选过安静的，读完消息、没有别的事就自动接着安静；没选过的，你会照常接着想，想安静就把 quiet 设为 true。condition 只是写给自己的备忘，不会自动匹配唤醒。";
+
 /// Honest model-visible note about which quiet wakeup rule actually applies.
 /// Natural-language `condition` text is a self-memo and is never auto-matched.
 pub fn wakeup_rule_note(quiet: bool, filter: Option<&WakeFilter>) -> String {
