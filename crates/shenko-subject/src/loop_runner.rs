@@ -1773,7 +1773,9 @@ async fn run_subject_loop_owned(
         // Execute one subject step (S0 → AwaitingModel → Committed)
         let retry_seal_at_entry = state.step.retry_reason_ref.clone();
         let executed_step_id = state.step.step_id;
-        let outcome = execute_step_with_hooks(seq, &events, &mut state, &cancel, hooks_ref.as_ref()).await;
+        let outcome = Box::pin(execute_step_with_hooks(
+            seq, &events, &mut state, &cancel, hooks_ref.as_ref(),
+        )).await;
         if !model_eligible() {
             break outcome.map(|_| ());
         }
@@ -4484,7 +4486,7 @@ pub(super) async fn execute_step(
         .clone()
         .or_else(|| state.plugin_context.try_service::<HookRegistry>().ok());
     let hooks = registry.as_ref().map(|registry| registry.snapshot());
-    execute_step_with_hooks(seq, events, state, cancel, hooks.as_ref()).await
+    Box::pin(execute_step_with_hooks(seq, events, state, cancel, hooks.as_ref())).await
 }
 
 /// A protocol rejection is conclusive, unlike an unknown provider outcome.
