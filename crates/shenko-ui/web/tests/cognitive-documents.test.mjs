@@ -6,7 +6,7 @@ const [docBundle, mdBundle] = await Promise.all([
   build({ entryPoints: ["src/cognitive-documents.tsx"], bundle: true, write: false, format: "esm", platform: "browser" }),
   build({ entryPoints: ["src/markdown.tsx"], bundle: true, write: false, format: "esm", platform: "browser" }),
 ]);
-const { directory, highlight, fetchDocuments, chooseCompareBase, resolveDocumentLink } = await import(
+const { directory, highlight, fetchDocuments, chooseCompareBase, resolveDocumentLink, mergeRevisionPages, createNavigationGuard } = await import(
   `data:text/javascript;base64,${Buffer.from(docBundle.outputFiles[0].text).toString("base64")}`
 );
 const { inlineText } = await import(
@@ -88,4 +88,24 @@ test("compare base avoids self-diff, relative links open published targets, and 
   assert.equal(direct.document.body, "# 201");
   assert.ok(urls[0].includes("offset=200"));
   assert.ok(urls[1].includes("/api/memory/documents/read?path=projects%2Fproto-ui.md"));
+
+  // Revision pagination merges older pages in ascending revision order without duplicates.
+  const merged = mergeRevisionPages(
+    [{ revision: 201 }, { revision: 202 }],
+    [{ revision: 1 }, { revision: 2 }, { revision: 201 }],
+  );
+  assert.deepEqual(merged.map(v => v.revision), [1, 2, 201, 202]);
+
+  // Newer navigation invalidates and aborts earlier in-flight path reads.
+  const guard = createNavigationGuard();
+  const first = guard.next();
+  assert.equal(guard.isCurrent(first.token), true);
+  assert.equal(first.signal.aborted, false);
+  const second = guard.next();
+  assert.equal(guard.isCurrent(first.token), false);
+  assert.equal(first.signal.aborted, true);
+  assert.equal(guard.isCurrent(second.token), true);
+  guard.cancel();
+  assert.equal(guard.isCurrent(second.token), false);
+  assert.equal(second.signal.aborted, true);
 });

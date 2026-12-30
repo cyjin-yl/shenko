@@ -6,7 +6,7 @@ use shenko_store::{
 };
 use shenko_types::ids::EntityId;
 use shenko_ui::config_service::{
-    CognitiveDocumentViewProvider, DocumentBody, DocumentEntry, DocumentKey, DocumentSearch,
+    CognitiveDocumentViewProvider, DocumentBody, DocumentEntry, DocumentKey, DocumentRevisions, DocumentSearch,
     DocumentTree, DocumentVersion, MatchExcerpt,
 };
 use std::{collections::HashMap, sync::Arc};
@@ -212,21 +212,27 @@ impl CognitiveDocumentViewProvider for StoreGitCognitiveDocumentViewProvider {
         &self,
         agent: EntityId,
         id: EntityId,
+        offset: usize,
         limit: usize,
-    ) -> Result<Option<Vec<DocumentVersion>>> {
+    ) -> Result<Option<DocumentRevisions>> {
         if !self.owned(agent, id)? {
             return Ok(None);
         }
         let mut rows = self.documents.revisions(id)?;
-        if rows.len() > limit {
-            let keep_from = rows.len() - limit;
-            rows.drain(..keep_from);
-        }
+        let total = rows.len();
+        let end = total.saturating_sub(offset);
+        let start = end.saturating_sub(limit);
+        let truncated = start > 0;
+        let slice = rows.drain(start..end);
         let mut intents = HashMap::new();
-        rows.into_iter()
+        let revisions = slice
             .map(|row| self.version_with_cache(agent, row, &mut intents))
-            .collect::<Result<_>>()
-            .map(Some)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(DocumentRevisions {
+            revisions,
+            total,
+            truncated,
+        }))
     }
 
     fn read_revision(

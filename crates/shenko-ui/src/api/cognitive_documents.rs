@@ -137,10 +137,15 @@ pub(super) async fn read(State(state): State<ApiState>, Query(query): Query<Read
 #[derive(Deserialize)]
 pub(super) struct History {
     document_id: EntityId,
+    offset: Option<usize>,
     limit: Option<usize>,
 }
 
 impl History {
+    fn offset(&self) -> usize {
+        self.offset.unwrap_or(0)
+    }
+
     fn limit(&self) -> usize {
         self.limit
             .unwrap_or(crate::config_namespaces::MAX_PAGE_LIMIT)
@@ -153,8 +158,8 @@ pub(super) async fn revisions(
     Query(query): Query<History>,
 ) -> Reply {
     project(state, move |p, agent| {
-        Ok(p.revisions(agent, query.document_id, query.limit())?
-            .map(|versions| json!({"revisions":versions})))
+        Ok(p.revisions(agent, query.document_id, query.offset(), query.limit())?
+            .map(|page| json!({"revisions": page.revisions, "total": page.total, "truncated": page.truncated})))
     })
     .await
 }
