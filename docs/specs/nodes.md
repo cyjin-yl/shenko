@@ -60,7 +60,7 @@ No OS, named model or local-LLM requirement is introduced.
 
 ## Durable prepare, acceptance and recovery
 
-The current additive Node storage schema is 12 and election wire schema is 3.
+The current additive Node storage schema is 13 and election wire schema is 3.
 A start upgrades an older node once it owns the installation and before anything
 reads it; the check before ownership recognizes any supported schema read-only,
 so a second program cannot upgrade the node under a running one.
@@ -146,7 +146,10 @@ first: it neither reads nor sends a subtree this Node has verified, so one
 action costs its own new objects, not the whole graph it refers to. A marker is stored at its
 object's arrival position, so marking new objects appends instead of touching one
 random page per object; markers written before storage schema 12 stay in their
-older table and still count. A future object collector must drop the markers of
+older table and still count. Since storage schema 13 a row holds an object of 1 KiB to
+32 MiB as one zstd frame when that saves at least an eighth of it. This is a storage form only: digests,
+lengths, transfers and references name the original bytes, and rows written before stay
+plain. A future object collector must drop the markers of
 whatever it removes. Cached prefix digests and
 ballot-run indexes avoid rereading the full control history for each admission.
 

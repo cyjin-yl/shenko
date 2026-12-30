@@ -150,7 +150,8 @@ mod tests {
             crate::set(&tx, "retired_identities", &Vec::<crate::Identity>::new()).unwrap();
             for package in [&target, &unique, &first, &second] {
                 let bytes = b64_decode(&package.artifact_base64).unwrap();
-                crate::seal(&tx, &bytes, "application/octet-stream", "unit-package").unwrap();
+                tx.execute("INSERT INTO objects(digest,bytes) VALUES(?1,?2)",
+                    params![package.unit.artifact_digest.0, bytes]).unwrap();
                 let stored = StoredVersion { unit: package.unit.clone(), remote_evidence: vec![json!({"historical": true})], imported_at: "old".into(), origin_node: Some("origin".into()) };
                 tx.execute("INSERT INTO unit_versions VALUES(?1,?2,?3,'old',?4)",
                     params![package.unit.unit_id, package.unit.revision, package.unit.artifact_digest.0, serde_json::to_string(&stored).unwrap()]).unwrap();

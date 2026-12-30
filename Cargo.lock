@@ -5406,6 +5406,7 @@ dependencies = [
  "shenko-types",
  "tempfile",
  "tracing",
+ "zstd",
 ]
 
 [[package]]

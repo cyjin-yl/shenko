@@ -2207,10 +2207,10 @@ fn missing_node_root_object_row_skips_historical_reopen_and_refuses_live_branch(
 
     // 删除 Node 根对象行（触发 QueryReturnedNoRows，而非字节损坏），先保留原行用于建立真实新分支。
     let node_conn = rusqlite::Connection::open(fixture.0.join("node").join("node.sqlite3"))?;
-    let original_bytes: Vec<u8> = node_conn.query_row(
-        "SELECT bytes FROM objects WHERE digest=?1",
+    let (original_bytes, compressed): (Vec<u8>, bool) = node_conn.query_row(
+        "SELECT bytes,compressed FROM objects WHERE digest=?1",
         [&digest],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     assert_eq!(node_conn.execute("DELETE FROM objects WHERE digest=?1", [&digest])?, 1);
 
@@ -2232,8 +2232,8 @@ fn missing_node_root_object_row_skips_historical_reopen_and_refuses_live_branch(
     // 2. 恢复原行让主节点完成真实可用性分叉，随后清除旧债务与进度并再次删除根对象行，
     //    使该准入成为历史分支且 Node 根对象缺行。
     node_conn.execute(
-        "INSERT INTO objects(digest,bytes) VALUES(?1,?2)",
-        rusqlite::params![&digest, &original_bytes],
+        "INSERT INTO objects(digest,bytes,compressed) VALUES(?1,?2,?3)",
+        rusqlite::params![&digest, &original_bytes, compressed],
     )?;
     let initial_debt_id = {
         let store = Arc::new(Store::open(fixture.0.join("shenko.db"), fixture.0.join("cas"))?);
