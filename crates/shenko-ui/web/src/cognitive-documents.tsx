@@ -24,7 +24,7 @@ interface Listing { entries: Entry[]; truncated: boolean; total?: number; tree_r
 type ReadResults = {
   tree: Listing;
   search: Listing;
-  revisions: { revisions: Version[] };
+  revisions: { revisions: Version[]; total?: number; truncated?: boolean };
   read: { document: Entry & { body: string } };
   diff: { diff: string };
 };
@@ -155,6 +155,34 @@ function RevisionPicker({ versions, value, change, label, exclude }: {
   </select></label>;
 }
 
+export function mergeRevisionPages<T extends { revision: number }>(existing: T[], incoming: T[]): T[] {
+  const byRev = new Map<number, T>();
+  for (const item of incoming) byRev.set(item.revision, item);
+  for (const item of existing) byRev.set(item.revision, item);
+  return [...byRev.values()].sort((a, b) => a.revision - b.revision);
+}
+
+export function createNavigationGuard() {
+  let token = 0;
+  let controller: AbortController | undefined;
+  return {
+    next() {
+      token += 1;
+      controller?.abort();
+      controller = new AbortController();
+      return { token, signal: controller.signal };
+    },
+    isCurrent(candidate: number) {
+      return candidate === token;
+    },
+    cancel() {
+      token += 1;
+      controller?.abort();
+      controller = undefined;
+    },
+  };
+}
+
 function Reader({ entry, close, openPath, navError }: {
   entry: Entry; close: () => void; openPath: (path: string) => void; navError?: string;
 }) {
@@ -162,8 +190,48 @@ function Reader({ entry, close, openPath, navError }: {
   const [from, setFrom] = React.useState<number>();
   const [mode, setMode] = React.useState<"markdown" | "raw" | "diff">("markdown");
   const id = new URLSearchParams({ document_id: entry.document_id }).toString();
-  const history = useRead("revisions", id);
-  const versions = history.data?.revisions ?? [];
+  const history = useRead("revisions", `${id}&limit=${PAGE_LIMIT}`);
+  const [older, setOlder] = React.useState<{ key: string; revisions: Version[]; truncated: boolean; error?: string; loading: boolean }>();
+  const revGuard = React.useMemo(createNavigationGuard, []);
+  React.useEffect(() => () => revGuard.cancel(), [revGuard]);
+  const activeOlder = older?.key === id ? older : undefined;
+  const versions = React.useMemo(
+    () => mergeRevisionPages(history.data?.revisions ?? [], activeOlder?.revisions ?? []),
+    [history.data?.revisions, activeOlder?.revisions],
+  );
+  const totalRevs = history.data?.total;
+  const hasOlderRevs = activeOlder ? activeOlder.truncated : Boolean(history.data?.truncated);
+  const loadOlderRevs = React.useCallback(() => {
+    if (!history.data || activeOlder?.loading || !hasOlderRevs) return;
+    const { token, signal } = revGuard.next();
+    setOlder(prev => ({
+      key: id,
+      revisions: prev?.key === id ? prev.revisions : [],
+      truncated: prev?.key === id ? prev.truncated : Boolean(history.data?.truncated),
+      loading: true,
+    }));
+    const offset = versions.length;
+    fetchDocuments("revisions", `${id}&limit=${PAGE_LIMIT}&offset=${offset}`, signal)
+      .then(next => {
+        if (!revGuard.isCurrent(token)) return;
+        setOlder(prev => ({
+          key: id,
+          revisions: mergeRevisionPages(prev?.key === id ? prev.revisions : [], next.revisions),
+          truncated: Boolean(next.truncated),
+          loading: false,
+        }));
+      })
+      .catch(err => {
+        if (!revGuard.isCurrent(token)) return;
+        setOlder(prev => ({
+          key: id,
+          revisions: prev?.key === id ? prev.revisions : [],
+          truncated: prev?.key === id ? prev.truncated : Boolean(history.data?.truncated),
+          error: String(err.message ?? err),
+          loading: false,
+        }));
+      });
+  }, [history.data, activeOlder?.loading, hasOlderRevs, id, revGuard, versions.length]);
   const base = chooseCompareBase(versions, to, from);
   const changeTo = (next: number) => {
     setTo(next);
@@ -181,11 +249,13 @@ function Reader({ entry, close, openPath, navError }: {
       <Button size="sm" variant="ghost" onClick={close}>{t("documents.back")}</Button>
       {versions.length > 0 && <RevisionPicker versions={versions} value={to} change={changeTo} label={t("documents.revision")} />}
       {mode === "diff" && base != null && <RevisionPicker versions={versions} value={base} change={setFrom} label={t("documents.compareFrom")} exclude={to} />}
+      {hasOlderRevs && <Button size="sm" variant="ghost" disabled={activeOlder?.loading} onClick={loadOlderRevs}>{t("documents.loadMore")}{totalRevs != null ? ` (${versions.length}/${totalRevs})` : ""}</Button>}
       {(["markdown", "raw", "diff"] as const).map(view => <Button key={view} size="sm" variant="ghost" disabled={mode === view || (view === "diff" && versions.length < 2)} onClick={() => setMode(view)}>{t(`documents.${view}`)}</Button>)}
     </header>
     <ScrollBox key={`${mode}:${base}:${to}`} className="cog-scroll" viewportClassName="cog-page">
       {navError && <p role="alert">{navError}</p>}
       {history.error && <p role="alert">{history.error}</p>}
+      {activeOlder?.error && <p role="alert">{activeOlder.error}</p>}
       {read.error ? <p role="alert">{read.error}</p> : !doc ? t("common.loading") : <>
         <h2>{doc.path}</h2>
         <div className="cog-badges">
@@ -260,27 +330,38 @@ export function CognitiveDocuments() {
     });
   }, [data, query, activeExtra?.loading, entries.length, listKey, retired]);
 
+  const navGuard = React.useMemo(createNavigationGuard, []);
+  React.useEffect(() => () => navGuard.cancel(), [navGuard]);
+  const navigate = React.useCallback((next: Entry | undefined) => {
+    navGuard.cancel();
+    setNavError(undefined);
+    select(next);
+  }, [navGuard]);
+
   const openByPath = React.useCallback((rawPath: string) => {
     const trimmed = rawPath.trim();
     if (!trimmed) return;
+    const { token, signal } = navGuard.next();
     setNavError(undefined);
-    fetchDocuments("read", new URLSearchParams({ path: trimmed }).toString())
+    fetchDocuments("read", new URLSearchParams({ path: trimmed }).toString(), signal)
       .then(result => {
+        if (!navGuard.isCurrent(token)) return;
         setNavError(undefined);
         select(result.document);
       })
       .catch(err => {
+        if (!navGuard.isCurrent(token)) return;
         const msg = String(err.message ?? err);
         setNavError(msg.includes("404") ? t("documents.linkNotFound", { path: trimmed }) : msg);
       });
-  }, []);
+  }, [navGuard]);
 
   return <section className="files-main cog-main" aria-label={t("documents.title")}>
     <div className="cog-tools">
       <strong><Icon name="lock" size={13} /> {t("documents.title")} · {t("files.mode.ro")}</strong>
-      <form role="search" onSubmit={event => { event.preventDefault(); setNavError(undefined); select(undefined); setQuery(input.trim()); reload(); }}>
+      <form role="search" onSubmit={event => { event.preventDefault(); navigate(undefined); setQuery(input.trim()); reload(); }}>
         <input className="inspector-search" type="search" aria-label={t("documents.search")} placeholder={t("documents.search")} value={input}
-          onChange={event => { setInput(event.currentTarget.value); if (!event.currentTarget.value) { setQuery(""); select(undefined); } }} />
+          onChange={event => { setInput(event.currentTarget.value); if (!event.currentTarget.value) { setQuery(""); navigate(undefined); } }} />
         <button className="files-crumb" type="submit" aria-label={t("documents.search")}><Icon name="search" size={15} /></button>
       </form>
       <form onSubmit={event => { event.preventDefault(); openByPath(pathInput); }}>
@@ -288,8 +369,8 @@ export function CognitiveDocuments() {
           onChange={event => setPathInput(event.currentTarget.value)} />
         <button className="files-crumb" type="submit">{t("documents.open")}</button>
       </form>
-      <label><input type="checkbox" checked={retired} onChange={event => { setRetired(event.currentTarget.checked); setNavError(undefined); select(undefined); }} /> {t("documents.includeRetired")}</label>
-      <Button size="sm" variant="ghost" onClick={() => { setNavError(undefined); select(undefined); reload(); }}>{t("endpoint.refresh")}</Button>
+      <label><input type="checkbox" checked={retired} onChange={event => { setRetired(event.currentTarget.checked); navigate(undefined); }} /> {t("documents.includeRetired")}</label>
+      <Button size="sm" variant="ghost" onClick={() => { navigate(undefined); reload(); }}>{t("endpoint.refresh")}</Button>
     </div>
     {error ? <p role="alert">{error}</p> : !data ? <p>{t("common.loading")}</p> : <>
       {navError && !selected && <p role="alert">{navError}</p>}
@@ -302,11 +383,11 @@ export function CognitiveDocuments() {
         <ScrollBox className="cog-scroll cog-list" viewportClassName="cog-directory">
           {query && <p>{t("documents.results", { query })}</p>}
           {entries.length === 0 ? <p>{t("common.empty")}</p> : <>
-            <DocumentList entries={entries} query={query} selected={selected?.document_id} choose={entry => { setNavError(undefined); select(entry); }} />
+            <DocumentList entries={entries} query={query} selected={selected?.document_id} choose={entry => navigate(entry)} />
             {hasMore && <div className="cog-load-more"><Button size="sm" variant="ghost" disabled={activeExtra?.loading} onClick={loadMore}>{t("documents.loadMore")}</Button></div>}
           </>}
         </ScrollBox>
-        {selected ? <Reader key={selected.document_id} entry={selected} close={() => { setNavError(undefined); select(undefined); }} openPath={openByPath} navError={navError} /> : <p className="cog-placeholder">{t("documents.choose")}</p>}
+        {selected ? <Reader key={selected.document_id} entry={selected} close={() => navigate(undefined)} openPath={openByPath} navError={navError} /> : <p className="cog-placeholder">{t("documents.choose")}</p>}
       </div>
     </>}
   </section>;

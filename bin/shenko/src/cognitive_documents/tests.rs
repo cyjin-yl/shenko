@@ -233,6 +233,18 @@ async fn cognitive_documents_through_owner_router() -> Result<()> {
         .await?;
         assert_eq!(capped_revs["revisions"].as_array().unwrap().len(), 1);
         assert_eq!(capped_revs["revisions"][0]["revision"], 2);
+        assert_eq!(capped_revs["total"], 2);
+        assert_eq!(capped_revs["truncated"], true);
+        let older_revs = get(
+            &app,
+            &format!("/revisions?document_id={id}&limit=1&offset=1"),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(older_revs["revisions"].as_array().unwrap().len(), 1);
+        assert_eq!(older_revs["revisions"][0]["revision"], 1);
+        assert_eq!(older_revs["total"], 2);
+        assert_eq!(older_revs["truncated"], false);
         {
             use std::time::Duration;
             assert!(store.capabilities.wal_mode);
@@ -276,7 +288,7 @@ async fn cognitive_documents_through_owner_router() -> Result<()> {
                 .read_current(other, DocumentKey::Id(id.parse()?))?
                 .is_none()
         );
-        assert!(provider.revisions(other, id.parse()?, 50)?.is_none());
+        assert!(provider.revisions(other, id.parse()?, 0, 50)?.is_none());
         assert!(provider.diff(other, id.parse()?, 1, 2)?.is_none());
         let before = documents.tree_state()?;
         for paused in [false, true] {

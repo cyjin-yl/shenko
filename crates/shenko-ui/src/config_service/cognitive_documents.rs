@@ -53,6 +53,13 @@ pub struct DocumentSearch {
 }
 
 #[derive(Serialize)]
+pub struct DocumentRevisions {
+    pub revisions: Vec<DocumentVersion>,
+    pub total: usize,
+    pub truncated: bool,
+}
+
+#[derive(Serialize)]
 pub struct DocumentBody {
     #[serde(flatten)]
     pub entry: DocumentEntry,
@@ -77,8 +84,9 @@ pub trait CognitiveDocumentViewProvider: Send + Sync {
         &self,
         agent_id: EntityId,
         document_id: EntityId,
+        offset: usize,
         limit: usize,
-    ) -> Result<Option<Vec<DocumentVersion>>>;
+    ) -> Result<Option<DocumentRevisions>>;
     fn read_revision(
         &self,
         agent_id: EntityId,

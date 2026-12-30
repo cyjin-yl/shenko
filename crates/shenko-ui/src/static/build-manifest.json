@@ -346,15 +346,15 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/tmp/shenko-swarm/wt/sw3b/crates/shenko-ui/web",
-  "built_at": "2026-12-30T08:31:10.915Z",
+  "built_at": "2026-12-30T09:48:56.925Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 846573,
-      "sha256": "917da09b2365f8da62f7c85997d6f348340de3424ec389d095df6f9506f6c8e7"
+      "bytes": 848100,
+      "sha256": "be5c499e001bd2340b26ee03d47f562e7a1cce616228e4e6340d8d92da92daa1"
     },
     "chunks/chunk-CDQYNJCZ.js": {
       "bytes": 87043,
