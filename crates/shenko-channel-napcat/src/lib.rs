@@ -34,4 +34,6 @@ pub use spool::*;
 #[cfg(test)]
 mod capability_tests;
 #[cfg(test)]
+mod contract_tests;
+#[cfg(test)]
 mod notice_tests;

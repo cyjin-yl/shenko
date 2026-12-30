@@ -107,6 +107,49 @@ class Fingerprints(unittest.TestCase):
         fp = "SHA256:AbCdEf0123456789+/testFingerprintValue"
         self.assertEqual(mod._fingerprint_of(f"ssh-ed25519 {fp}"), fp)
 
+    def test_known_hosts_miss_never_requests_remote_command_or_auth(self):
+        """Both remote_fingerprints and page() must never pass a remote command on known_hosts miss."""
+        stub_ssh = r"""#!/usr/bin/python3
+import json, sys
+args = sys.argv[1:]
+# Record argv to the file pointed at by ARGV_LOG
+import os
+with open(os.environ["ARGV_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\n")
+if "-E" in args:
+    log_path = args[args.index("-E") + 1]
+    with open(log_path, "w", encoding="utf-8") as lh:
+        lh.write("debug1: Server host key: ssh-ed25519 SHA256:fallbackKeyFp\n")
+sys.exit(255)
+"""
+        miss_keygen = """#!/usr/bin/python3
+import sys
+sys.exit(1)
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "ssh").write_text(stub_ssh)
+            (Path(folder) / "ssh").chmod(0o755)
+            (Path(folder) / "ssh-keygen").write_text(miss_keygen)
+            (Path(folder) / "ssh-keygen").chmod(0o755)
+            config = Path(folder) / "ssh_config"
+            config.write_text(CONFIG)
+            argv_log = Path(folder) / "argv.jsonl"
+            env = {"PATH": f"{folder}:{os.environ['PATH']}", "ARGV_LOG": str(argv_log)}
+            with mock.patch.object(server, "CONFIG", config), mock.patch.dict(os.environ, env):
+                ans = server.remote_fingerprints({"host": "box"})
+                self.assertEqual(ans["hosts"][0]["fingerprints"], ["SHA256:fallbackKeyFp"])
+                lens = server.page({"locale": "en"})["nodes"][0]["children"][0]["props"]
+                self.assertEqual(lens["rows"], [["box", "the owner's machine", "SHA256:fallbackKeyFp"]])
+            invocations = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(invocations), 2)
+            for args in invocations:
+                self.assertIn("-N", args)
+                self.assertIn("PreferredAuthentications=none", args)
+                self.assertIn("PubkeyAuthentication=no", args)
+                self.assertNotIn("true", args)
+                sep = args.index("--")
+                self.assertEqual(args[sep + 1:], ["box"], f"unexpected remote command args after host: {args[sep + 1:]}")
+
 
 KEYGEN = """#!/usr/bin/python3
 import sys

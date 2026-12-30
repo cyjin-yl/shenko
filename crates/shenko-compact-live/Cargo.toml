@@ -3,7 +3,7 @@ name = "shenko-compact-live"
 version = "0.1.0"
 edition.workspace = true
 authors.workspace = true
-license = "MIT OR Apache-2.0"
+license = "MIT AND Apache-2.0"
 
 [dependencies]
 cordis-core.workspace = true
