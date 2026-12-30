@@ -35,6 +35,7 @@ from network import NetworkError, VirtualNetworkManager
 from probe import probe_host
 from pty_sessions import PtyError, PtySessionManager
 from storage import StorageError, VMStorage
+from workspace import CommitLoop, WorkspaceError, Workspaces
 
 ANSWER_BYTES = 14000
 KEPT = 6000
@@ -154,6 +155,7 @@ class MicroVmManager:
             qemu_img_bin=self._probe_cache.get("binaries", {}).get("qemu-img"),
         )
         self.network = VirtualNetworkManager(self.config)
+        self.workspaces = Workspaces(self.data_dir, self.config.layerfs)
         self.pty = PtySessionManager()
         self.recent: deque[tuple[float, str, str, str]] = deque(maxlen=30)
         self._children: dict[str, subprocess.Popen] = {}
@@ -164,6 +166,7 @@ class MicroVmManager:
             target=self._home_sync_loop, name="microvm-home-db-sync", daemon=True
         )
         self._home_sync_thread.start()
+        self._work_commits = CommitLoop(self.workspaces, self._running_vms)
 
     def _subject_home_bridge(self) -> tuple[dict[str, Any], HomeDbBridge]:
         info = resolve_subject_home(self.config)
@@ -184,6 +187,10 @@ class MicroVmManager:
                 if any(self._reconcile_vm_state(vm).get("state") == "running"
                        for vm in state["vms"].values()):
                     self.sync_subject_home()
+
+    def _running_vms(self) -> list[str]:
+        return [name for name, vm in self._load_vms()["vms"].items()
+                if vm.get("state") == "running" and _pid_alive(vm.get("pid"))]
 
     def _record_activity(self, vm_name: str, action: str, outcome: str) -> None:
         self.recent.appendleft((time.time(), vm_name, action, outcome))
@@ -284,10 +291,8 @@ class MicroVmManager:
 
     def _effective_rollback(self, vm: dict[str, Any], storage_meta: dict[str, Any]) -> tuple[bool, str]:
         """Compute honest VM-level root disk rollback capability from both storage and backend."""
-        if not storage_meta.get("dag_rollback_supported"):
+        if not storage_meta["rollback_supported"]:
             return False, "none"
-        if not storage_meta.get("root_disk_rollback_supported"):
-            return False, storage_meta.get("rollback_scope", "overlay_tree_only")
         driver = DRIVER_BY_NAME.get(vm.get("backend") or "")
         if driver is not None and not driver.supports_qcow2_disk(self._probe_cache):
             return False, "backend_raw_disk_only"
@@ -331,11 +336,10 @@ class MicroVmManager:
                     "quota": vm["quota"],
                     "storage_mode": storage_meta["storage_mode"],
                     "rollback_supported": rb_ok,
-                    "root_disk_rollback_supported": rb_ok,
-                    "layerfs_dag_supported": bool(storage_meta.get("dag_rollback_supported")),
                     "rollback_scope": rb_scope,
                     "cow_mechanism": storage_meta["cow_mechanism"],
                     "active_snapshot": storage_meta.get("active_head"),
+                    "work": self.workspaces.status(vm_name),
                     "snapshot_count": len(storage_meta.get("nodes", {})),
                     "network_mode": vm["network"]["mode"],
                     "bridge": vm["network"].get("bridge"),
@@ -361,6 +365,7 @@ class MicroVmManager:
             "recommended_quota": quota,
             "subject_home": subject_home,
             "shared_transfer_dir": shared,
+            "workspaces": self.workspaces.status(),
             "images": imgs,
             "vms": vms_out,
             "pty_sessions": self.pty.list(vm_name=name)["sessions"],
@@ -369,6 +374,8 @@ class MicroVmManager:
     def create(self, arguments: dict[str, Any]) -> dict[str, Any]:
         vm_name = validate_vm_name(str(arguments.get("name") or ""))
         storage_mode = str(arguments.get("storage_mode") or self.config.default_storage_mode)
+        if not arguments.get("storage_mode") and storage_mode == "snapshot" and not self.storage.qemu_img:
+            storage_mode = "persistent"  # nothing here makes disk layers; the answer shows the mode
         network_mode = str(arguments.get("network_mode") or self.config.network.default_mode)
         requested_backend = str(arguments.get("backend") or self.config.default_backend)
         bridge = arguments.get("bridge")
@@ -524,6 +531,15 @@ class MicroVmManager:
                 if seed_iso and not seed_iso.is_file():
                     raise MicroVmError("missing NoCloud seed")
 
+                # Only the QEMU backends share it. A failure here must not
+                # keep the VM from starting; the status tells it.
+                work_dir = None
+                if driver.name.startswith("qemu") and self.workspaces.installed():
+                    try:
+                        work_dir = self.workspaces.attach(vm_name)
+                    except (WorkspaceError, OSError) as error:
+                        self.workspaces.errors[vm_name] = str(error)[:400]
+
                 spec = driver.build_launch_spec(
                     vm=vm,
                     probe=self._probe_cache,
@@ -534,6 +550,7 @@ class MicroVmManager:
                     subject_home_dir=Path(subject_home["host_path"]),
                     runtime_dir=runtime_dir,
                     network_plan=vm["network"],
+                    **({"work_dir": work_dir} if work_dir else {}),
                 )
                 for cfg_path, content in spec.config_files.items():
                     Path(cfg_path).write_text(content, encoding="utf-8")
@@ -635,6 +652,10 @@ class MicroVmManager:
             self.sync_subject_home()
         if still_alive:
             raise MicroVmError(f"VM {vm_name!r} (pid {pid}) did not terminate")
+        try:
+            self.workspaces.detach(vm_name)
+        except (WorkspaceError, OSError) as error:
+            self.workspaces.errors[vm_name] = str(error)[:400]
         return {"outcome": "stopped", "vm": vm_name}
 
     def destroy(self, vm_name: str) -> dict[str, Any]:
@@ -654,7 +675,8 @@ class MicroVmManager:
         if rt.exists():
             shutil.rmtree(rt, ignore_errors=True)
         self._record_activity(vm_name, "destroy", "destroyed")
-        return {"outcome": "destroyed", "vm": vm_name}
+        kept = self.workspaces.status(vm_name)["versioned"]
+        return {"outcome": "destroyed", "vm": vm_name, "work_kept": kept}
 
     def snapshot(self, vm_name: str, label: str = "") -> dict[str, Any]:
         vm_name = validate_vm_name(vm_name)
@@ -665,7 +687,7 @@ class MicroVmManager:
                 raise MicroVmError(f"VM {vm_name!r} does not exist")
             if vm.get("state") == "running" and _pid_alive(vm.get("pid")):
                 raise MicroVmError(
-                    f"stop VM {vm_name!r} before taking a cold LayerFS snapshot to guarantee disk consistency"
+                    f"stop VM {vm_name!r} before taking a disk snapshot, so that the disk is consistent"
                 )
         result = self.storage.snapshot(vm_name, label=label)
         self._record_activity(vm_name, "snapshot", result["snapshot"]["id"])
@@ -681,7 +703,7 @@ class MicroVmManager:
             if vm is None:
                 raise MicroVmError(f"VM {vm_name!r} does not exist")
             if vm.get("state") == "running" and _pid_alive(vm.get("pid")):
-                raise MicroVmError(f"stop VM {vm_name!r} before rolling back its storage DAG")
+                raise MicroVmError(f"stop VM {vm_name!r} before rolling back its disk")
         result = self.storage.rollback(vm_name, snapshot_id)
         self._record_activity(vm_name, "rollback", f"-> {snapshot_id}")
         return result
@@ -906,9 +928,30 @@ class MicroVmManager:
 
     def shutdown(self) -> None:
         self._home_sync_stop.set()
+        self._work_commits.stop()
+        self._work_commits.once()
         self.pty.shutdown()
         with contextlib.suppress(Exception):
             self.sync_subject_home()
+
+    def _work_action(self, action: str, vm_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        commit = str(arguments.get("commit") or "")
+        if action == "work_commit":
+            res = self.workspaces.commit(vm_name, str(arguments.get("label") or ""))
+        elif action == "work_history":
+            return self.workspaces.history(vm_name)
+        elif action == "work_changes" and commit:
+            return self.workspaces.changes(vm_name, commit)
+        elif action == "work_rollback" and commit:
+            res = self.workspaces.rollback(vm_name, commit)
+        elif action == "work_delete":
+            res = self.workspaces.delete(vm_name)
+        elif action in ("work_changes", "work_rollback"):
+            raise MicroVmError(f"{action} needs commit, as work_history lists it")
+        else:
+            raise MicroVmError(f"unknown action {action!r}")
+        self._record_activity(vm_name, action, str(res.get("commit") or res.get("outcome"))[:14])
+        return res
 
     def manage(self, arguments: dict[str, Any]) -> dict[str, Any]:
         action = str(arguments.get("action") or "")
@@ -934,6 +977,12 @@ class MicroVmManager:
             return self.rollback(str(name or ""), snapshot_id=str(arguments.get("snapshot_id") or ""))
         if action == "snapshots":
             return self.snapshots(str(name or ""))
+        if action == "work_install":
+            res = self.workspaces.begin_install()
+            self._record_activity("-", "work_install", res["outcome"])
+            return res
+        if action.startswith("work_"):
+            return self._work_action(action, validate_vm_name(str(name or "")), arguments)
         if action == "images":
             return self.images.list_images()
         if action == "image_pull":

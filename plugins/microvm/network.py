@@ -224,6 +224,16 @@ def _build_cloud_init_user_data(
         )
     else:
         mount_script += 'mkdir -p /shared\nmount_share shenko_shared /shared\n'
+    # The tag exists once the workspace engine is installed, maybe only at a
+    # later start: the line stays in fstab and a missing tag stops nothing.
+    mount_script += (
+        'mkdir -p /mnt/shenko-work\n'
+        'opts=trans=virtio,version=9p2000.L,cache=none,msize=262144,nofail\n'
+        'sed -i "/^shenko_work[[:space:]]/d" /etc/fstab\n'
+        'echo "shenko_work /mnt/shenko-work 9p $opts 0 0" >> /etc/fstab\n'
+        'mount /mnt/shenko-work 2>/dev/null || true\n'
+        'ln -sfn /mnt/shenko-work/tree /work\n'
+    )
     indented_mount = "\n".join(f"      {line}" for line in mount_script.splitlines())
     return (
         "#cloud-config\n"
