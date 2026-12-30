@@ -661,6 +661,9 @@ impl HistoryHandler {
             None => through,
         };
 
+        let mut pinned_event_id: Option<EntityId> = event_id;
+        let mut discovery_capped = false;
+        let mut discovery_next_cursor = Value::Null;
         let target = if let Some(eid) = event_id {
             let Some(event) = self.store.resolve_branch_history_event(branch, eid)? else {
                 return Ok((
@@ -776,6 +779,18 @@ impl HistoryHandler {
                     }
                     match candidates.len() {
                         0 => {
+                            let cursor = if disc_capped {
+                                disc_last_examined
+                                    .filter(|seq| *seq > 0)
+                                    .map(|seq| {
+                                        build_conversation_cursor(
+                                            seq, cid, audience, account, None,
+                                        )
+                                    })
+                                    .unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
+                            };
                             return Ok((
                                 json!({
                                     "schema_version": 1,
@@ -792,20 +807,39 @@ impl HistoryHandler {
                                     "items": [],
                                     "rows_scanned": disc_scanned,
                                     "scan_capped": disc_capped,
-                                    "next_cursor": if disc_capped {
-                                        disc_last_examined
-                                            .filter(|seq| *seq > 0)
-                                            .map(|seq| json!({ "before_seq": seq }))
-                                            .unwrap_or(Value::Null)
-                                    } else {
-                                        Value::Null
-                                    },
+                                    "discovery_capped": disc_capped,
+                                    "discovery_next_cursor": cursor.clone(),
+                                    "next_cursor": cursor,
                                 }),
                                 OperationOutcome::Succeeded,
                             ));
                         }
-                        1 => candidates.remove(0).0,
+                        1 => {
+                            let (cand, sample_eid) = candidates.remove(0);
+                            pinned_event_id = Some(sample_eid);
+                            discovery_capped = disc_capped;
+                            if disc_capped
+                                && let Some(seq) = disc_last_examined.filter(|seq| *seq > 0)
+                            {
+                                discovery_next_cursor = build_conversation_cursor(
+                                    seq, cid, audience, account, None,
+                                );
+                            }
+                            cand
+                        }
                         _ => {
+                            let disc_cursor = if disc_capped {
+                                disc_last_examined
+                                    .filter(|seq| *seq > 0)
+                                    .map(|seq| {
+                                        build_conversation_cursor(
+                                            seq, cid, audience, account, None,
+                                        )
+                                    })
+                                    .unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
+                            };
                             return Ok((
                                 json!({
                                     "schema_version": 1,
@@ -814,6 +848,8 @@ impl HistoryHandler {
                                     "error": {
                                         "code": "ambiguous_conversation",
                                         "message": "同一 conversation_id 在保留历史中对应多个不同账号或受众的会话，请改传 event_id，或同时指定 account / audience 消歧",
+                                        "discovery_capped": disc_capped,
+                                        "discovery_next_cursor": disc_cursor,
                                         "conversations": candidates.iter().map(|(c, sample_id)| json!({
                                             "conversation_id": c.conversation_id,
                                             "audience": c.audience,
@@ -926,15 +962,13 @@ impl HistoryHandler {
 
         // Reverse to chronological order (oldest -> newest).
         matched.reverse();
-        let next_cursor = if matched.len() == limit {
+        let next_before_seq = if matched.len() == limit {
             matched
                 .first()
                 .filter(|(ev, _)| ev.seq > 0)
-                .map(|(ev, _)| json!({ "before_seq": ev.seq }))
+                .map(|(ev, _)| ev.seq)
         } else if scan_capped {
-            last_examined
-                .filter(|seq| *seq > 0)
-                .map(|seq| json!({ "before_seq": seq }))
+            last_examined.filter(|seq| *seq > 0)
         } else {
             None
         };
@@ -1102,6 +1136,32 @@ impl HistoryHandler {
             }
         }
 
+        let effective_pinned_event_id = if is_web_ui {
+            None
+        } else {
+            pinned_event_id.or_else(|| {
+                matched.iter().rev().find_map(|(ev, val)| {
+                    let resolved = match ev.event_type.as_str() {
+                        "user" => origin_conversation_from_value(val),
+                        "tool_call" => origin_conversation_from_outbound(&self.store, val),
+                        _ => None,
+                    };
+                    resolved
+                        .filter(|c| c.conversation_key.is_some())
+                        .map(|_| ev.event_id)
+                })
+            })
+        };
+        let next_cursor = next_before_seq.map(|seq| {
+            build_conversation_cursor(
+                seq,
+                &target.conversation_id,
+                resolved_audience.as_deref(),
+                resolved_account.as_deref(),
+                effective_pinned_event_id,
+            )
+        });
+
         Ok((
             json!({
                 "schema_version": 1,
@@ -1118,6 +1178,8 @@ impl HistoryHandler {
                 "items": items,
                 "rows_scanned": rows_scanned,
                 "scan_capped": scan_capped,
+                "discovery_capped": discovery_capped,
+                "discovery_next_cursor": discovery_next_cursor,
                 "next_cursor": next_cursor,
             }),
             OperationOutcome::Succeeded,
@@ -1515,6 +1577,45 @@ fn origin_conversation_from_value(value: &Value) -> Option<OriginConversation> {
     None
 }
 
+fn build_conversation_cursor(
+    before_seq: i64,
+    conversation_id: &str,
+    audience: Option<&str>,
+    account: Option<&str>,
+    event_id: Option<EntityId>,
+) -> Value {
+    let mut cursor = serde_json::Map::new();
+    cursor.insert("before_seq".into(), json!(before_seq));
+    cursor.insert("conversation_id".into(), json!(conversation_id));
+    if let Some(aud) = audience {
+        cursor.insert("audience".into(), json!(aud));
+    }
+    if let Some(acct) = account {
+        cursor.insert("account".into(), json!(acct));
+    }
+    if let Some(eid) = event_id {
+        cursor.insert("event_id".into(), json!(eid));
+    }
+    Value::Object(cursor)
+}
+
+fn is_non_message_send_audience(audience: &str) -> bool {
+    let lower = audience.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "qqo-retract"
+            | "qqo-edit"
+            | "qqo-group-admin"
+            | "qqo-user-admin"
+            | "qqo-strategy-admin"
+            | "feishu-edit"
+            | "feishu-recall"
+    ) || lower.ends_with("-retract")
+        || lower.ends_with("-recall")
+        || lower.ends_with("-edit")
+        || lower.ends_with("-admin")
+}
+
 fn origin_conversation_from_outbound(store: &Store, value: &Value) -> Option<OriginConversation> {
     let tool = value["tool"].as_str()?;
     if tool.starts_with("send_") {
@@ -1529,6 +1630,9 @@ fn origin_conversation_from_outbound(store: &Store, value: &Value) -> Option<Ori
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        if audience.as_deref().is_some_and(is_non_message_send_audience) {
+            return None;
+        }
         let key = shenko_context_policy::conversation_key_for_send_call(tool, args_text);
         let account = value
             .get("intent_id")
@@ -1942,6 +2046,9 @@ fn resolve_channel_op_outbound(store: &Store, value: &Value) -> Option<ChannelOp
         && let Ok(pub_intent) = store.subject_publication(intent_id)
     {
         let pub_target = pub_intent.target;
+        if is_non_message_send_audience(&pub_target.kind) {
+            return None;
+        }
         let send_tool =
             shenko_types::tool::channel_send_tool_name(&pub_target.channel, &pub_target.account);
         let conversation_key = format!("{send_tool}:{}:{}", pub_target.kind, pub_target.id);
@@ -2006,6 +2113,12 @@ fn matches_conversation_outbound(store: &Store, value: &Value, target: &OriginCo
         let Ok(args) = serde_json::from_str::<Value>(args_text) else {
             return false;
         };
+        if args["audience"]
+            .as_str()
+            .is_some_and(is_non_message_send_audience)
+        {
+            return false;
+        }
         if args["id"].as_str() != Some(target.conversation_id.as_str()) {
             return false;
         }
@@ -4414,9 +4527,103 @@ mod tests {
         assert_eq!(by_ev_res["items"].as_array().unwrap().len(), 2);
         assert_eq!(by_ev_res["items"][0]["text"], "新账号收到的提问");
 
-        // 5) Capped conversation discovery emits next_cursor and honors before_seq to reach older retained conversations.
+        // 4b) Non-message send_* actions (e.g. qqo-retract) must not split a unique conversation
+        // into ambiguous_conversation during discovery or leak into outbound messages.
+        let qqo_inbox_id = EntityId::new();
+        let qqo_in_id = EntityId::new();
+        let qqo_send_tool = shenko_types::tool::channel_send_tool_name("qq-official", "qq:99001");
+        store.append_subject_raw_fact(
+            &head,
+            qqo_in_id,
+            "user",
+            &json!({
+                "v": 1,
+                "text": format!("[event {qqo_inbox_id}] [小青] 官方群原始消息"),
+                "inbox_event": {
+                    "event_id": qqo_inbox_id,
+                    "kind": "message",
+                    "source": "qq-official",
+                    "created_at": "2026-12-29T14:00:01Z",
+                    "payload": {
+                        "schema_version": 1,
+                        "provider": "qq-official",
+                        "account": "qq:99001",
+                        "transport_identity_domain": "qq_official_gateway_v2",
+                        "conversation": "GROUP_QQO_RETRACT",
+                        "message_id": "qqo-m-1",
+                        "occurred_at": "2026-12-29T14:00:00Z",
+                        "received_at": "2026-12-29T14:00:01Z",
+                        "actor": { "platform_id": "OPENID_U1", "display_name": "小青", "own_account": false },
+                        "content": { "text": "官方群原始消息" },
+                        "reply_target": {
+                            "kind": "qqo-group",
+                            "id": "GROUP_QQO_RETRACT",
+                            "label": "官方测试群",
+                            "account": "qq:99001",
+                            "conversation": "GROUP_QQO_RETRACT",
+                            "shape": "group"
+                        }
+                    }
+                }
+            }),
+        )?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &json!({
+                "v": 1,
+                "call_id": EntityId::new(),
+                "tool": qqo_send_tool,
+                "text": json!({ "audience": "qqo-group", "id": "GROUP_QQO_RETRACT", "text": "官方群回复" }).to_string(),
+            }),
+        )?;
+        let qqo_retract_eid = EntityId::new();
+        store.append_subject_raw_fact(
+            &head,
+            qqo_retract_eid,
+            "tool_call",
+            &json!({
+                "v": 1,
+                "call_id": EntityId::new(),
+                "tool": qqo_send_tool,
+                "text": json!({ "audience": "qqo-retract", "id": "GROUP_QQO_RETRACT", "text": "msg-to-retract" }).to_string(),
+            }),
+        )?;
+        let qqo_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_QQO_RETRACT", "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (qqo_res, qqo_outcome) = handler.query(&qqo_frozen)?;
+        assert_eq!(qqo_outcome, OperationOutcome::Succeeded, "{qqo_res}");
+        assert_eq!(qqo_res["conversation"]["audience"], "qqo-group");
+        assert_eq!(qqo_res["conversation"]["account"], "qq:99001");
+        let qqo_items = qqo_res["items"].as_array().unwrap();
+        assert_eq!(qqo_items.len(), 2, "{qqo_res}");
+        assert_eq!(qqo_items[0]["text"], "官方群原始消息");
+        assert_eq!(qqo_items[1]["text"], "官方群回复");
+        let retract_ev_frozen = handler.freeze(
+            json!({ "op": "conversation", "event_id": qqo_retract_eid, "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (retract_ev_res, retract_ev_outcome) = handler.query(&retract_ev_frozen)?;
+        assert_eq!(retract_ev_outcome, OperationOutcome::Failed, "{retract_ev_res}");
+        assert_eq!(retract_ev_res["error"]["code"], "event_not_in_conversation");
+
+        // 5) Capped conversation discovery emits next_cursor and honors before_seq to reach older retained conversations,
+        // and when discovery hits the 4,000-row cap with 1 recent candidate it preserves discovery_capped and emits a
+        // scope-retaining next_cursor so pagination never flips to ambiguity or mixes an older account.
         let old_group_in = append_napcat_in("qq:55555", "GROUP_OLD_CAPPED", "U5", "古早成员", "4000条之前的旧消息")?;
         let _ = old_group_in;
+        let _older_acct_b_in = append_napcat_in(
+            "qq:66662",
+            "GROUP_CAPPED_SPLIT",
+            "UB",
+            "旧号成员",
+            "旧账号B在4000条之前的消息",
+        )?;
         for i in 0..4_005 {
             let fid = EntityId::new();
             store.append_subject_raw_fact(
@@ -4426,6 +4633,11 @@ mod tests {
                 &json!({ "v": 1, "text": format!("filler-{i}") }),
             )?;
         }
+        let _acct_a_1 = append_napcat_in("qq:66661", "GROUP_CAPPED_SPLIT", "UA", "新号成员", "新账号A消息1")?;
+        let _acct_a_2 = append_napcat_in("qq:66661", "GROUP_CAPPED_SPLIT", "UA", "新号成员", "新账号A消息2")?;
+        let _acct_a_3 = append_napcat_in("qq:66661", "GROUP_CAPPED_SPLIT", "UA", "新号成员", "新账号A消息3")?;
+
+        // 5a) 0-candidate capped discovery still pages to older retained conversation.
         let capped_frozen = handler.freeze(
             json!({
                 "op": "conversation",
@@ -4440,6 +4652,7 @@ mod tests {
         assert_eq!(capped_outcome, OperationOutcome::Succeeded, "{capped_res}");
         assert_eq!(capped_res["items"].as_array().unwrap().len(), 0);
         assert_eq!(capped_res["scan_capped"], true, "{capped_res}");
+        assert_eq!(capped_res["discovery_capped"], true, "{capped_res}");
         let next_before = capped_res["next_cursor"]["before_seq"]
             .as_i64()
             .expect("capped discovery must emit next_cursor.before_seq");
@@ -4460,6 +4673,112 @@ mod tests {
         let resumed_items = resumed_res["items"].as_array().unwrap();
         assert_eq!(resumed_items.len(), 1, "{resumed_res}");
         assert_eq!(resumed_items[0]["text"], "4000条之前的旧消息");
+
+        // 5b) 1-candidate capped discovery (scan_capped=false after hitting limit=2) preserves discovery_capped=true
+        // and returns a scope-retaining next_cursor so subsequent pages stay pinned to account A even after entering account B's window.
+        let split_p1_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": "GROUP_CAPPED_SPLIT",
+                "limit": 2
+            }),
+            branch,
+            agent,
+        )?;
+        let (split_p1, split_p1_out) = handler.query(&split_p1_frozen)?;
+        assert_eq!(split_p1_out, OperationOutcome::Succeeded, "{split_p1}");
+        assert_eq!(split_p1["conversation"]["account"], "qq:66661", "{split_p1}");
+        assert_eq!(split_p1["scan_capped"], false, "{split_p1}");
+        assert_eq!(split_p1["discovery_capped"], true, "{split_p1}");
+        let disc_next_before = split_p1["discovery_next_cursor"]["before_seq"]
+            .as_i64()
+            .expect("capped single-candidate discovery must expose discovery_next_cursor.before_seq");
+        assert!(disc_next_before > 0);
+        let p1_cursor = &split_p1["next_cursor"];
+        assert_eq!(p1_cursor["conversation_id"], "GROUP_CAPPED_SPLIT", "{split_p1}");
+        assert_eq!(p1_cursor["audience"], "group", "{split_p1}");
+        assert_eq!(p1_cursor["account"], "qq:66661", "{split_p1}");
+        assert!(p1_cursor["event_id"].as_str().is_some(), "{split_p1}");
+        let p1_items = split_p1["items"].as_array().unwrap();
+        assert_eq!(p1_items.len(), 2, "{split_p1}");
+        assert_eq!(p1_items[0]["text"], "新账号A消息2");
+        assert_eq!(p1_items[1]["text"], "新账号A消息3");
+
+        // Follow page 1 cursor verbatim (retaining event_id/account/audience) -> page 2 gets msg1 + scan_capped=true.
+        let split_p2_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": p1_cursor["conversation_id"],
+                "audience": p1_cursor["audience"],
+                "account": p1_cursor["account"],
+                "event_id": p1_cursor["event_id"],
+                "before_seq": p1_cursor["before_seq"],
+                "limit": 2
+            }),
+            branch,
+            agent,
+        )?;
+        let (split_p2, split_p2_out) = handler.query(&split_p2_frozen)?;
+        assert_eq!(split_p2_out, OperationOutcome::Succeeded, "{split_p2}");
+        assert_eq!(split_p2["conversation"]["account"], "qq:66661", "{split_p2}");
+        assert_eq!(split_p2["items"].as_array().unwrap().len(), 1, "{split_p2}");
+        assert_eq!(split_p2["items"][0]["text"], "新账号A消息1");
+        assert_eq!(split_p2["scan_capped"], true, "{split_p2}");
+        let p2_cursor = &split_p2["next_cursor"];
+        assert_eq!(p2_cursor["account"], "qq:66661", "{split_p2}");
+        assert!(p2_cursor["event_id"].as_str().is_some(), "{split_p2}");
+
+        // Follow page 2 cursor straight into account B's seq region: must stay scoped to account A (0 items, no ambiguity, no leak).
+        let split_p3_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": p2_cursor["conversation_id"],
+                "audience": p2_cursor["audience"],
+                "account": p2_cursor["account"],
+                "event_id": p2_cursor["event_id"],
+                "before_seq": p2_cursor["before_seq"],
+                "limit": 2
+            }),
+            branch,
+            agent,
+        )?;
+        let (split_p3, split_p3_out) = handler.query(&split_p3_frozen)?;
+        assert_eq!(split_p3_out, OperationOutcome::Succeeded, "{split_p3}");
+        assert_eq!(split_p3["items"].as_array().unwrap().len(), 0, "{split_p3}");
+
+        // Also following page 2 cursor via conversation_id + audience + account + before_seq (without event_id) must never leak account B.
+        let split_p3_acct_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": p2_cursor["conversation_id"],
+                "audience": p2_cursor["audience"],
+                "account": p2_cursor["account"],
+                "before_seq": p2_cursor["before_seq"],
+                "limit": 2
+            }),
+            branch,
+            agent,
+        )?;
+        let (split_p3_acct, split_p3_acct_out) = handler.query(&split_p3_acct_frozen)?;
+        assert_eq!(split_p3_acct_out, OperationOutcome::Succeeded, "{split_p3_acct}");
+        assert_eq!(split_p3_acct["items"].as_array().unwrap().len(), 0, "{split_p3_acct}");
+
+        // Following discovery_next_cursor without account/event_id reaches older account B cleanly.
+        let disc_older_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": "GROUP_CAPPED_SPLIT",
+                "before_seq": disc_next_before,
+                "limit": 10
+            }),
+            branch,
+            agent,
+        )?;
+        let (disc_older, disc_older_out) = handler.query(&disc_older_frozen)?;
+        assert_eq!(disc_older_out, OperationOutcome::Succeeded, "{disc_older}");
+        assert_eq!(disc_older["conversation"]["account"], "qq:66662", "{disc_older}");
+        assert_eq!(disc_older["items"].as_array().unwrap().len(), 1, "{disc_older}");
+        assert_eq!(disc_older["items"][0]["text"], "旧账号B在4000条之前的消息");
 
         let _ = std::fs::remove_dir_all(dir);
         history_conversation_includes_channel_op_sends_and_excludes_admin_ops()?;
