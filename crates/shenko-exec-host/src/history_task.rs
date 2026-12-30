@@ -1229,14 +1229,14 @@ impl HistoryHandler {
             });
         }
         if let FrozenQuery::Conversation {
-            conversation_id,
             event_id,
+            account,
             through,
             origin_conversations,
             ..
         } = &mut frozen.query
-            && conversation_id.is_none()
             && event_id.is_none()
+            && account.is_none()
         {
             let data = self
                 .store
@@ -4161,31 +4161,100 @@ mod tests {
         assert_eq!(scoped_items[0]["text"], "新账号收到的提问");
         assert_eq!(scoped_items[1]["text"], "新账号的回复");
 
-        // 3) Explicit conversation_id resolves via active turn's origin_conversations account key without mixing.
-        let mut origin_scoped = handler.freeze(
-            json!({ "op": "conversation", "conversation_id": "GROUP_SHARED", "limit": 20 }),
-            branch,
-            agent,
+        // 3) Explicit conversation_id resolves via real handler.execute() populating origin_conversations from staged turn input.
+        let (_, cur_step) = store.load_subject(agent)?;
+        let staged_inbox_id = EntityId::new();
+        let staged_inbox = shenko_types::inbox::InboxEvent {
+            event_id: staged_inbox_id,
+            kind: shenko_types::inbox::InboxEventKind::Message,
+            source: "napcat".into(),
+            created_at: chrono::Utc::now(),
+            payload: json!({
+                "schema_version": 1,
+                "provider": "qq",
+                "account": "qq:11111",
+                "transport_identity_domain": "onebot_v11",
+                "conversation": "GROUP_SHARED",
+                "message_id": format!("m-{staged_inbox_id}"),
+                "actor": { "platform_id": "U1", "display_name": "旧号群友", "own_account": false },
+                "content": { "text": "旧账号本轮追问" },
+                "reply_target": {
+                    "kind": "group",
+                    "id": "GROUP_SHARED",
+                    "label": "群 GROUP_SHARED",
+                    "account": "qq:11111",
+                    "conversation": "GROUP_SHARED",
+                    "shape": "group"
+                }
+            }),
+        };
+        store.stage_subject_inputs(
+            &head,
+            &cur_step,
+            &[shenko_store::SubjectHistoryInput {
+                event_id: staged_inbox_id,
+                event_type: "user".into(),
+                data: json!({ "v": 1, "text": "旧账号本轮追问", "inbox_event": staged_inbox }),
+            }],
         )?;
-        let key_acct1 = format!(
-            "{}:group:GROUP_SHARED",
-            shenko_types::tool::channel_send_tool_name("qq", "qq:11111")
-        );
-        if let FrozenQuery::Conversation { origin_conversations, .. } = &mut origin_scoped.query {
-            origin_conversations.push(OriginConversation {
-                conversation_key: Some(key_acct1),
-                conversation_id: "GROUP_SHARED".into(),
-                audience: Some("group".into()),
-                account: Some("qq:11111".into()),
-                label: Some("群 GROUP_SHARED".into()),
-            });
-        }
-        let (acct1_res, acct1_outcome) = handler.query(&origin_scoped)?;
-        assert_eq!(acct1_outcome, OperationOutcome::Succeeded, "{acct1_res}");
-        let acct1_items = acct1_res["items"].as_array().unwrap();
-        assert_eq!(acct1_items.len(), 2, "{acct1_res}");
+        let exec_res = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let descriptor = handler.descriptor()?;
+                let task_id_run = EntityId::new();
+                let invocation_id = EntityId::new();
+                let epoch = ControllerEpoch(1);
+                let zero = CommitRef::new(store.ledger.ledger_id(), LedgerSeq::ZERO);
+                let input = json!({ "op": "conversation", "conversation_id": "GROUP_SHARED", "limit": 20 });
+                let task = TaskRecord {
+                    record_schema_version: 1, task_id: task_id_run, task_revision: TaskRevision(0),
+                    record_revision: RecordRevision(0), agent_id: agent, conversation_id: agent,
+                    owner: TaskOwner::Task { id: EntityId::new() }, background: false,
+                    kind: descriptor.kind.clone(), definition_version: 1,
+                    implementation_ref: descriptor.implementation_ref.clone(),
+                    input_ref: handler.seal(&input, "fixture-input")?,
+                    state: TaskState::Running { checkpoint_ref: None, invocation_id, mode: RunMode::Run, epoch },
+                    abort_request: None, memos: serde_json::Map::new(), residual_case_ids: vec![],
+                    created_by_step_id: Some(cur_step.step_id), dispatch_eligibility: DispatchEligibility::Ready,
+                    no_progress_crashes: 0, first_run_at: None, terminal_at: None,
+                    created_commit: zero, updated_commit: zero,
+                };
+                let mut batch = WriteBatch::new();
+                batch.task_upserts.push(task.clone());
+                store.commit(batch)?;
+                let task_invocation = TaskInvocation {
+                    task_id: task_id_run, task_revision: TaskRevision(0), record_revision: RecordRevision(0),
+                    invocation_id, epoch, software_generation: RuntimeGeneration::default(),
+                    worker_id: EntityId::new(), node_id: EntityId::new(),
+                };
+                let mut context = CallContext::new_system(RuntimeGeneration::default());
+                context.task_id = Some(task_id_run);
+                context.invocation_id = Some(invocation_id);
+                context.controller_epoch = epoch;
+                let inv = NativeTaskInvocation {
+                    context, task_invocation, task, operation_id: EntityId::new(),
+                    authority: AuthorityRef {
+                        delegation_id: task_id_run, delegation_revision: RecordRevision(0),
+                        decision_ref: EntityId::new(),
+                    },
+                    input, child_tools: None, cancellation: Default::default(),
+                };
+                let outcome = handler.execute(inv).await?;
+                assert_eq!(outcome.outcome, Some(OperationOutcome::Succeeded), "{outcome:?}");
+                let ev = store.external_operation_evidence(outcome.operation_id)?;
+                let val: Value = serde_json::from_slice(
+                    &store.cas.read_object(&ev[0].normalized_ref.as_ref().unwrap().digest)?,
+                )?;
+                Ok::<Value, anyhow::Error>(val)
+            })?;
+        assert_eq!(exec_res["status"], "ok", "{exec_res}");
+        assert_eq!(exec_res["conversation"]["account"], "qq:11111", "{exec_res}");
+        let acct1_items = exec_res["items"].as_array().unwrap();
+        assert_eq!(acct1_items.len(), 3, "{exec_res}");
         assert_eq!(acct1_items[0]["text"], "旧账号收到的提问");
         assert_eq!(acct1_items[1]["text"], "旧账号的回复");
+        assert_eq!(acct1_items[2]["text"], "旧账号本轮追问");
 
         // 4) Single-account explicit conversation_id and event_id both resolve cleanly to canonical key.
         let unique_frozen = handler.freeze(
