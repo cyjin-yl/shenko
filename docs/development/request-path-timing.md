@@ -87,6 +87,7 @@ estimated:
 | `subject.context_projection` | 同步构建上下文，包含 `subject.context_setup`、每轮 `subject.project_and_budget` 与必要时的 `subject.context_select`。 |
 | `subject.adopt_commit`, `subject.publish`, `subject.post_effect` | S1 成功后装入后继和回执、发布已提交输出、等待提交后钩子。 |
 | `subject.task_cancellations`, `subject.resource_policies`, `subject.interrupt_policy` | 步末分别处理取消、资源策略和中断观察。 |
+| `authority.closure` | 收集并核对节点还没有的对象。节点已核实的整棵子树不再读取。 |
 | `authority.held`, `authority.propose` | 查询节点已持有的摘要，然后提议控制值，必要时等待复制。 |
 | `native.claim`, `native.arm`, `native.dispatch_commit`, `native.t2` | The corresponding canonical Store call, including its nested preparation, admission and application. Native arm may atomically record its original dispatch marker. |
 | `canonical.prepare`, `subject.prepare_s1` | Frozen transition preparation, including predecessor capture. Existing prepared plans can return earlier. |

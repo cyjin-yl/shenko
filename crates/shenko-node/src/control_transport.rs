@@ -153,6 +153,10 @@ impl ControlObjectMemory {
     }
 }
 
+fn is_json_reference(reference: &ObjectRef) -> bool {
+    reference.media_type == "application/json" || reference.media_type.ends_with("+json")
+}
+
 impl Node {
     /// Share what earlier connections to this same database already saw.
     pub fn share_object_memory(&mut self, seen: std::sync::Arc<ControlObjectMemory>) {
@@ -438,7 +442,7 @@ impl Node {
         let mut verified = BTreeMap::new();
         let mut expanded = BTreeSet::new();
         while let Some(reference) = pending.pop() {
-            let is_json = reference.media_type == "application/json" || reference.media_type.ends_with("+json");
+            let is_json = is_json_reference(&reference);
             let expand = is_json && expanded.insert(reference.digest.clone());
             let previous = verified.insert(reference.digest.clone(), reference.bytes);
             if let Some(length) = previous {
@@ -484,6 +488,22 @@ impl Node {
         }
         self.seen.remember_held(found.iter().cloned());
         held.extend(found);
+        Ok(held)
+    }
+
+    /// Whether the Node CAS holds this object and everything below it. A
+    /// sender need not read such a subtree again to order another action.
+    pub fn admission_subtree_held(&self, reference: &ObjectRef) -> Result<bool> {
+        if self.seen.closure_seen(reference)? { return Ok(true); }
+        // Bytes that are not JSON have nothing below them.
+        let held = if is_json_reference(reference) {
+            self.control_closure_present(reference)?
+        } else {
+            self.conn.prepare_cached("SELECT length(bytes) FROM objects WHERE digest=?1")?
+                .query_row([&reference.digest.0], |row| row.get::<_, u64>(0)).optional()?
+                == Some(reference.bytes)
+        };
+        if held { self.seen.remember_closures(vec![reference.clone()]); }
         Ok(held)
     }
 
@@ -624,8 +644,7 @@ impl Node {
                 "invalid control admission object"
             );
             let mut children = Vec::new();
-            if reference.media_type == "application/json" || reference.media_type.ends_with("+json")
-            {
+            if is_json_reference(&reference) {
                 collect_admission_references(&serde_json::from_slice(&bytes)?, &mut children);
             }
             pending.push((reference, Some(object)));
@@ -1547,6 +1566,10 @@ mod admission_object_tests {
         let batch = |start: usize, count: usize| -> Vec<ObjectRef> {
             (start..start + count).map(|n| ObjectRef { digest: Digest(n.to_string()), ..leaf.clone() }).collect()
         };
+        drop(tx);
+        // A sender may skip a verified subtree, but not one whose root alone arrived.
+        assert!(node.admission_subtree_held(&first).unwrap() && node.admission_subtree_held(&leaf).unwrap());
+        assert!(!node.admission_subtree_held(&second).unwrap());
         for references in [batch(0, MAX_SEEN_OBJECTS + 1), batch(MAX_SEEN_OBJECTS + 1, 2)] {
             node.seen.remember_closures(references);
             let seen = node.seen.seen();
