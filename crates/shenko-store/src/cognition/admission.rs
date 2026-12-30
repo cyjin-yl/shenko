@@ -248,11 +248,23 @@ pub(super) fn migrate_legacy_rows(manifest: &mut CognitionManifest) -> Vec<Cogni
         };
         let mut values: Vec<(String, Option<String>)> = Vec::with_capacity(spec.columns.len());
         for column in spec.columns {
-            let incoming = row
+            let mut incoming = row
                 .values
                 .iter()
                 .find(|(name, _)| name == column)
                 .and_then(|(_, value)| value.clone());
+            if spec.name == "subject_intents" && *column == "dispatch_attempted" && incoming.is_none() {
+                let state = row.value("state").unwrap_or_default();
+                let inferred = if state == "blocked" {
+                    crate::intents::IntentDispatchEvidence::from_legacy_blocked(
+                        row.value("contract").unwrap_or_default(),
+                        row.value("result_ref"),
+                    )
+                } else {
+                    crate::intents::IntentDispatchEvidence::Unbound
+                };
+                incoming = Some(inferred.as_archive_str().into());
+            }
             values.push((column.to_string(), incoming));
         }
         let dropped: Vec<String> = row
@@ -276,6 +288,18 @@ pub(super) fn migrate_legacy_rows(manifest: &mut CognitionManifest) -> Vec<Cogni
         row.values = values;
     }
     gaps
+}
+
+/// Upgrade schema < 18 `subject_intents` rows that predate `dispatch_attempted`.
+/// Only rows matching the exact 12-column legacy layout are extended with the
+/// historical default `"0"`; malformed layouts remain untouched so the row
+/// layout gate still rejects them fail-closed.
+pub(super) fn migrate_dispatch_evidence_rows(manifest: &mut CognitionManifest) {
+    for row in &mut manifest.rows {
+        if row.table == "subject_intents" {
+            super::rows::normalize_legacy_subject_intent_values(&mut row.values);
+        }
+    }
 }
 
 /// `insert_row` uses positional values while admission and recovery use
@@ -302,8 +326,16 @@ pub(crate) fn validate_cognition_row_layouts(manifest: &CognitionManifest) -> Re
     for row in &manifest.rows {
         let spec = spec_for(&row.table)
             .ok_or_else(|| anyhow!("unsupported cognition fact table {}", row.table))?;
-        ensure!(row.values.len() == spec.columns.len()
-            && row.values.iter().zip(spec.columns).all(|((name, _), expected)| name.as_str() == *expected),
+        let expected_columns: &[&str] = if row.table == "subject_intents"
+            && manifest.schema < crate::cognition_archive::DISPATCH_EVIDENCE_SCHEMA
+            && row.values.len() == spec.columns.len() - 1
+        {
+            &spec.columns[..spec.columns.len() - 1]
+        } else {
+            spec.columns
+        };
+        ensure!(row.values.len() == expected_columns.len()
+            && row.values.iter().zip(expected_columns).all(|((name, _), expected)| name.as_str() == *expected),
             "invalid cognition column layout for {}", row.table);
 
         // Use the same encoding as read_table, without allocating another

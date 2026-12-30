@@ -2441,7 +2441,8 @@ pub(super) fn append_step_context(
         );
         for intent in &unbound {
             prompt.text.push_str(&format!(
-                "- {} / {}：{}\n",
+                "- [intent {}] {} / {}：{}\n",
+                intent.intent_id,
                 intent.kind,
                 intent.contract,
                 intent.result_ref.as_deref().unwrap_or("capability not installed")
@@ -2450,6 +2451,64 @@ pub(super) fn append_step_context(
     }
 
     prompt.finish_section("未绑定意图", "Store · unbound_subject_intents");
+
+    // #248: separate three distinct blocked facts on the current branch:
+    // unbound/missing capability (above), pre-dispatch validation or stale
+    // revision rejection (installed tool refused before any external write),
+    // and dispatched refusal (broker/executor attempted and refused).
+    let pre_dispatch_refused = state
+        .store
+        .pre_dispatch_refused_subject_intents(state.agent_id, &state.head.branch_id, 8)
+        .unwrap_or_default();
+    if !pre_dispatch_refused.is_empty() {
+        prompt.text.push_str(
+            "\n\n先前提出过、对应工具在动手前校验未通过的请求（工具已装好，没有提交实际修改；请先核对最新版本号或参数再决定是否重提）：\n",
+        );
+        for intent in &pre_dispatch_refused {
+            prompt.text.push_str(&format!(
+                "- [intent {}] {} / {}：{}\n",
+                intent.intent_id,
+                intent.kind,
+                intent.contract,
+                intent
+                    .result_ref
+                    .as_deref()
+                    .unwrap_or("派发前校验未通过，未记录具体原因")
+            ));
+        }
+    }
+
+    prompt.finish_section(
+        "派发前未通过",
+        "Store · pre_dispatch_refused_subject_intents",
+    );
+
+    let attempted = state
+        .store
+        .attempted_but_blocked_subject_intents(state.agent_id, &state.head.branch_id, 8)
+        .unwrap_or_default();
+    if !attempted.is_empty() {
+        prompt.text.push_str(
+            "\n\n先前已经派发给执行器、但没能生效的请求（附当时记录的具体原因）：\n",
+        );
+        for intent in &attempted {
+            prompt.text.push_str(&format!(
+                "- [intent {}] {} / {}：{}\n",
+                intent.intent_id,
+                intent.kind,
+                intent.contract,
+                intent
+                    .result_ref
+                    .as_deref()
+                    .unwrap_or("已派发，但未记下具体原因")
+            ));
+        }
+    }
+
+    prompt.finish_section(
+        "已派发未生效",
+        "Store · attempted_but_blocked_subject_intents",
+    );
 
     if let Some(snapshot) = state.broker.as_ref().map(|broker| broker.kv_allocation_snapshot())
         .filter(|snapshot| snapshot.applicable)
