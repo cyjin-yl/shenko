@@ -33,6 +33,21 @@ struct Round {
     gain: u32,
 }
 
+// 检查点只由宿主写入的事件推进保护边界。工具正文、用户消息和模型输出都能
+// 携带这些前缀，按正文判定会让任意内容伪造边界；账本记录的事件种类才是可信元数据。
+fn is_checkpoint(item: &HistoryItem) -> bool {
+    let host_authored = match &item.kind {
+        ItemKind::System => true,
+        ItemKind::Other { role, .. } => role == "system",
+        _ => false,
+    };
+    host_authored
+        && (item.text.starts_with("[较早对话的摘录]")
+            || item.text.starts_with("Spine extract.")
+            || item.text.starts_with("[live-compact:pointer")
+            || item.text.starts_with("[history seq "))
+}
+
 // units() 会解开跨 Pending 的外层已结算调用。这里在选切点之前先补齐更严格的
 // balancedBefore/After 边界。每个调用只存两个位置，交错区间用最远右端点合并。
 fn rounds(items: &[HistoryItem], cfg: &LiveCompactConfig) -> Vec<Round> {
@@ -40,11 +55,7 @@ fn rounds(items: &[HistoryItem], cfg: &LiveCompactConfig) -> Vec<Round> {
     let mut last_user = None;
     let mut floor = 0;
     for (i, item) in items.iter().enumerate() {
-        if item.text.starts_with("[较早对话的摘录]")
-            || item.text.starts_with("Spine extract.")
-            || item.text.starts_with("[live-compact:pointer")
-            || item.text.starts_with("[history seq ")
-        {
+        if is_checkpoint(item) {
             floor = i;
         }
         match &item.kind {

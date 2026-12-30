@@ -6,6 +6,7 @@ Shenko product, and it never claims that a requirement is satisfied.
 """
 from pathlib import Path
 from collections import Counter, defaultdict
+from functools import cache
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ from check_ledger_acceptance import binding_report
 from doc_refs import (ContractDocument, ReferenceError, ReferenceResolver,
                       citation_fingerprint, citation_migration_digest, citation_site_id,
                       contract_citation_counts, contract_citation_ranges,
-                      contract_citation_references, markdown_link_targets,
+                      contract_citation_references, explicit_anchors, markdown_link_targets,
                       outside_fences, relocated_citation_locations)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -569,11 +570,12 @@ for item in guidance:
           f"Original expanded development guidance changed: {item['reference']}")
 
 # --- current local links and retired-root references ----------------------------
-def anchors(text):
+@cache
+def anchors(path):
     result = set()
     occurrences = {}
-    for _, line in outside_fences(text):
-        result.update(re.findall(r'<(?:a|span)\s+(?:id|name)=["\']([^"\']+)["\']', line))
+    for _, line in outside_fences(path.read_text()):
+        result.update(explicit_anchors(line))
         heading = re.match(r'^#{1,6}\s+(.+?)(?:\s+#+)?$', line)
         if heading:
             value = re.sub(r'<[^>]+>', '', heading.group(1))
@@ -585,11 +587,9 @@ def anchors(text):
             result.add(slug if count == 0 else f'{slug}-{count}')
     return result
 
-anchor_cache = {}
 for chunk in migration['chunks']:
     path = ROOT / chunk['path']
-    known = anchor_cache.setdefault(path, anchors(path.read_text()))
-    check(chunk['anchor'] in known, f"Migration target anchor missing: {chunk['id']}")
+    check(chunk['anchor'] in anchors(path), f"Migration target anchor missing: {chunk['id']}")
 
 def authored_markdown():
     # Local installs belong to their package owners, like the source-comment
@@ -630,8 +630,7 @@ for path in authored_markdown():
             if resolved in (ROOT / 'SPEC.md', ROOT / 'WHY.md') and fragment:
                 check(False, f'Obsolete root content link in {rel}: {target}')
             if fragment and resolved.is_file() and resolved.suffix == '.md':
-                known = anchor_cache.setdefault(resolved, anchors(resolved.read_text()))
-                check(unquote(fragment) in known, f'Broken local anchor in {rel}: {target}')
+                check(unquote(fragment) in anchors(resolved), f'Broken local anchor in {rel}: {target}')
 
 result = {
     'kind': 'documentation_integrity_only',
