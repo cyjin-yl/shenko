@@ -126,9 +126,6 @@ pub mod desktop_macos;
 #[cfg(target_os = "macos")]
 pub use desktop_macos::*;
 
-pub mod layerfs;
-pub use layerfs::*;
-
 #[cfg(target_os = "linux")]
 pub mod takeover_proof;
 

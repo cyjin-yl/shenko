@@ -4,7 +4,7 @@ End-to-end unit and integration tests for the self-contained `plugins/microvm/` 
 - Real stdio MCP JSON-RPC protocol & read-only WebUI lens (#689)
 - Pluggable local backends (Linux KVM, macOS HVF/vfkit, Android AVF/crosvm, QEMU-TCG fallback)
   and low-quota defaults for constrained hosts
-- Dual storage: non-rollbackable persistent disk vs self-contained LayerFS CoW DAG rollback
+- Persistent disks and disk snapshots; the versioned /work folder kept by LayerFS
 - Self-managed images with HTTP Range resume, SHA-256 verification, and rollback
 - WASM <-> MicroVM virtual network, user-mode NAT, runtime-configured host bridge,
   host-LAN isolation rules, and isolated per-VM SSH provisioning
@@ -12,14 +12,19 @@ End-to-end unit and integration tests for the self-contained `plugins/microvm/` 
 - Truthful VM process lifecycle and SSH command execution receipts
 """
 
+import errno
 import hashlib
 import http.server
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -35,6 +40,7 @@ import network
 import probe
 import server
 import storage
+import workspace
 
 KNOWN_NODE_KINDS = {
     "section", "text", "markdown", "code", "table",
@@ -284,53 +290,172 @@ class MicroVmPluginTests(unittest.TestCase):
         self.assertEqual(drv.name, "qemu-tcg")
         self.assertEqual(sel["acceleration"], "software_tcg")
 
-    def test_storage_persistent_vs_layerfs_dag_rollback(self):
+    @unittest.skipUnless(shutil.which("qemu-img"), "needs qemu-img")
+    def test_disk_modes_and_snapshots(self):
         _, plugin_data = self._make_shenko_tree()
-        # Force portable overlay_tree (qemu_img_bin="") so the test verifies CoW file deltas & whiteouts directly.
-        store = storage.VMStorage(plugin_data / "storage", qemu_img_bin="")
-        store.qemu_img = None
+        store = storage.VMStorage(plugin_data / "storage")
 
-        # 1) Non-rollbackable persistent mode.
-        p_meta = store.provision("persist-vm", storage_mode="persistent", disk_mib=256)
-        self.assertFalse(p_meta["rollback_supported"])
-        self.assertEqual(p_meta["storage_mode"], "persistent")
-        with self.assertRaises(storage.StorageError):
-            store.snapshot("persist-vm", label="nope")
-        with self.assertRaises(storage.StorageError):
-            store.rollback("persist-vm", "snap-base")
-        self.assertFalse(store.list_snapshots("persist-vm")["rollback_supported"])
+        plain = store.provision("plain", storage_mode="persistent", disk_mib=256)
+        self.assertFalse(plain["rollback_supported"])
+        for refused in (lambda: store.snapshot("plain"), lambda: store.rollback("plain", "snap-base")):
+            with self.assertRaises(storage.StorageError):
+                refused()
 
-        # 2) Self-contained LayerFS CoW DAG (overlay_tree fallback without qemu-img).
-        # Must honestly report root_disk_rollback_supported=False / rollback_scope='overlay_tree_only'
-        # while still supporting CoW DAG snapshots and pointer-switch rollback on overlay files.
-        l_meta = store.provision("layer-vm", storage_mode="layerfs", disk_mib=256)
-        self.assertTrue(l_meta["dag_rollback_supported"])
-        self.assertFalse(l_meta["root_disk_rollback_supported"])
-        self.assertFalse(l_meta["rollback_supported"])
-        self.assertEqual(l_meta["rollback_scope"], "overlay_tree_only")
-        self.assertEqual(l_meta["cow_mechanism"], "overlay_tree")
+        def put(text):
+            disk = store.inspect("layers")["disk_path"]
+            subprocess.run(["qemu-io", "-c", f"write -P {text} 0 4k", disk], check=True, capture_output=True)
 
-        store.write_overlay_file("layer-vm", "etc/app.conf", b"v1")
-        store.write_overlay_file("layer-vm", "var/keep.txt", b"hello")
-        s1 = store.snapshot("layer-vm", label="v1-clean")["snapshot"]["id"]
+        def holds(text):
+            disk = store.inspect("layers")["disk_path"]
+            said = subprocess.run(["qemu-io", "-c", f"read -P {text} 0 4k", disk], capture_output=True, text=True)
+            return "Pattern verification failed" not in said.stdout
 
-        store.write_overlay_file("layer-vm", "etc/app.conf", b"v2-broken")
-        store.delete_overlay_file("layer-vm", "var/keep.txt")
-        self.assertEqual(store.read_overlay_tree("layer-vm"), {"etc/app.conf": b"v2-broken"})
-        s2 = store.snapshot("layer-vm", label="v2-broken")["snapshot"]["id"]
+        # A small image gets the disk size that was asked for.
+        image = plugin_data / "small.raw"
+        image.write_bytes(b"\0" * (1 << 20))
+        base = {"path": str(image), "sha256": "a" * 64, "format": "raw", "id": "small"}
+        store.provision("layers", storage_mode="snapshot", disk_mib=256, base_image=base)
+        def size():
+            disk = store.inspect("layers")["disk_path"]
+            info = subprocess.run(["qemu-img", "info", "--output=json", disk], check=True, capture_output=True)
+            return json.loads(info.stdout)["virtual-size"]
 
-        # Uncommitted dirty write discarded on rollback.
-        store.write_overlay_file("layer-vm", "tmp/dirty", b"scratch")
-        rb = store.rollback("layer-vm", s1)
-        self.assertEqual(rb["active_head"], s1)
-        self.assertEqual(rb["rolled_back_from"], s2)
-        self.assertEqual(store.read_overlay_tree("layer-vm"), {"etc/app.conf": b"v1", "var/keep.txt": b"hello"})
+        self.assertEqual(size(), 256 << 20)
 
-        # Prior branch s2 is preserved in the DAG (never silently erased) and can be switched back to!
-        dag = store.list_snapshots("layer-vm")
-        self.assertIn(s2, dag["branches"].values())
-        store.rollback("layer-vm", s2)
-        self.assertEqual(store.read_overlay_tree("layer-vm"), {"etc/app.conf": b"v2-broken"})
+        put(1)
+        first = store.snapshot("layers", "one")["snapshot"]["id"]
+        put(2)
+        second = store.snapshot("layers", "two")["snapshot"]["id"]
+        put(3)
+        self.assertEqual(store.rollback("layers", first)["rolled_back_from"], second)
+        self.assertTrue(holds(1))
+        # What came later stays reachable.
+        store.rollback("layers", second)
+        self.assertTrue(holds(2))
+        store.rollback("layers", "snap-base")
+        self.assertEqual(size(), 256 << 20)
+        # A disk made when these layers had another name.
+        path = store._meta_path("layers")
+        path.write_text(path.read_text().replace('"snapshot"', '"layerfs"'))
+        self.assertEqual(store.list_snapshots("layers")["storage_mode"], "snapshot")
+        self.assertEqual(store.inspect("layers")["storage_mode"], "snapshot")
+
+    def test_work_engine_is_installed_only_with_the_pinned_digest(self):
+        _, plugin_data = self._make_shenko_tree()
+        served = plugin_data / "served"
+        served.mkdir()
+
+        def pack(name, files):
+            with tarfile.open(served / name, "w:gz") as archive:
+                for path, data in files.items():
+                    entry = tarfile.TarInfo(path)
+                    entry.size, entry.mode = len(data), 0o755
+                    archive.addfile(entry, io.BytesIO(data))
+            return hashlib.sha256((served / name).read_bytes()).hexdigest()
+
+        arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(os.uname().machine, os.uname().machine)
+        program, bundle = f"layerfs-v9-linux-{arch}.tar.gz", f"layerfs-v9-bundle-linux-{arch}.tar.gz"
+        digests = {
+            program: pack(program, {"bin/layerfs": b"#!/bin/sh\necho 9\n"}),
+            bundle: pack(bundle, {"bundle/worker": b"w", f"bundle/{workspace.LEFT_OUT}": b"big"}),
+        }
+        release = {"version": "9", "url": served.as_uri(), "sha256": {**digests, bundle: "0" * 64}}
+        with mock.patch.object(workspace.Workspaces, "unsupported", return_value=None):
+            works = workspace.Workspaces(plugin_data, release)
+            with self.assertRaisesRegex(workspace.WorkspaceError, "pinned SHA-256"):
+                works.begin_install()
+            self.assertFalse(works.installed())
+            self.assertIn("pinned SHA-256", works.status()["last_error"])
+            release["sha256"] = digests
+            self.assertEqual(works.begin_install()["outcome"], "installed")
+            self.assertEqual(works.install()["outcome"], "already_installed")
+        self.assertEqual([p.name for p in (works.engines / "9" / "bundle").iterdir()], ["worker"])
+
+    @unittest.skipUnless(os.environ.get("SHENKO_TEST_LAYERFS"), "SHENKO_TEST_LAYERFS names an unpacked release")
+    def test_work_folder_versions_with_the_real_engine(self):
+        # A path as long as the subject's own, because sockets go below it.
+        base = Path(tempfile.mkdtemp(prefix="w", dir=Path.home()))
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        works = workspace.Workspaces(base / ".local/share/shenko-pupu/plugins/microvm/data")
+        works.engines.mkdir(parents=True)
+        (works.engines / works.release["version"]).symlink_to(os.environ["SHENKO_TEST_LAYERFS"])
+        tree = works.attach("box") / "tree"
+        self.addCleanup(lambda: works._mounted("box") and works._run("workspace", "unmount", works._mount_name("box"), "--discard"))
+        self.assertEqual(works.attach("box") / "tree", tree)
+        (tree / "a").write_text("one")
+        first = works.commit("box", "first")
+        self.assertTrue(first["changed"])
+        self.assertFalse(works.commit("box")["changed"])
+        (tree / "a").write_text("two")
+        (tree / "b").write_text("new")
+        self.assertEqual(len(works.changes("box", first["commit"])["changes"]), 2)
+
+        # An open file keeps the folder where it is, and nothing is lost.
+        with open(tree / "a", encoding="utf-8"):
+            with self.assertRaisesRegex(workspace.WorkspaceError, "still open"):
+                works.rollback("box", first["commit"])
+            self.assertEqual((tree / "a").read_text(), "two")
+        back = works.rollback("box", first["commit"])
+        self.assertEqual(sorted(p.name for p in tree.iterdir()), ["a"])
+        self.assertEqual((tree / "a").read_text(), "one")
+        # What was there before the rollback is still in the history.
+        works.rollback("box", back["before"])
+        self.assertEqual((tree / "a").read_text(), "two")
+
+        # The engine's process ends under a running VM: the next save brings it back.
+        subprocess.run(["pkill", "-9", "-f", str(works.root)], check=False)
+        time.sleep(1)
+        works.commit_regular("box", True)
+        self.assertEqual(works.status("box")["last_error"], None)
+        self.assertEqual((tree / "a").read_text(), "two")
+        # A rollback whose mount fails leaves the content where it was.
+        mount = works._mount
+
+        def broken(vm, branch):
+            if branch != "b1" and branch != works._known(vm)["branch"]:
+                raise workspace.WorkspaceError("no mount today")
+            mount(vm, branch)
+
+        with mock.patch.object(works, "_mount", broken), self.assertRaisesRegex(workspace.WorkspaceError, "as it was"):
+            works.rollback("box", first["commit"])
+        works.commit_regular("box", True)
+        self.assertEqual((tree / "a").read_text(), "two")
+
+        works.detach("box")
+        works.commit_regular("box", True)  # an old look at the VM does not bring it back after a stop
+        self.assertFalse(works._mounted("box"))
+        # The VM starts without the folder: a later save must not hide that.
+        with mock.patch.object(works, "_mount", side_effect=workspace.WorkspaceError("no mount")):
+            with self.assertRaises(workspace.WorkspaceError):
+                works.attach("box")
+        works.commit_regular("box", True)
+        self.assertFalse(works._mounted("box"))
+        self.assertFalse(works.status("box")["attached"])
+        works.attach("box")
+        self.assertEqual((tree / "b").read_text(), "new")
+
+        # The VM ends by itself: its last changes are saved, and old saves stay in reach.
+        (tree / "a").write_text("good")
+        works.commit_regular("box", True)
+        self.assertFalse(works.commit("box", "named")["changed"])  # the label is kept all the same
+        with mock.patch.object(workspace, "HISTORY_ROWS", 2):
+            for text in "xyz":
+                (tree / "a").write_text(text)
+                works.commit_regular("box", False)
+            now = next(b for b in works.history("box")["branches"] if b["current"])
+            self.assertEqual(len(now["commits"]), 2)
+            self.assertEqual([item["label"] for item in now["older_labelled"]], ["named"])
+            older = works.history("box", now["older"])["branches"]
+            self.assertEqual([branch["branch"] for branch in older], [now["branch"]])
+            self.assertEqual(older[0]["commits"][0]["commit"], now["older"])
+        # A mount that can't be cleared is one VM's error, and the loop goes on.
+        with mock.patch.object(workspace.os, "statvfs", side_effect=OSError(errno.ENOTCONN, "gone")), \
+                mock.patch.object(workspace.subprocess, "run", side_effect=subprocess.TimeoutExpired("fusermount3", 30)):
+            works.commit_regular("box", True)
+        self.assertIn("could not be cleared", works.status("box")["last_error"])
+        self.assertEqual(works.delete("box")["outcome"], "deleted")
+        works.compact_when_due()  # not possible yet, and that is no failure
+        self.assertTrue((works.root / "compact-due").exists())
 
     def test_self_managed_images_resume_sha256_and_rollback(self):
         _, plugin_data = self._make_shenko_tree()
@@ -480,7 +605,7 @@ class MicroVmPluginTests(unittest.TestCase):
             created = mgr.manage({
                 "action": "create",
                 "name": "trial",
-                "storage_mode": "layerfs",
+                "storage_mode": "persistent",
                 "network_mode": "user_nat",
                 "backend": "qemu-tcg",
                 "vcpus": 1,
@@ -488,12 +613,14 @@ class MicroVmPluginTests(unittest.TestCase):
                 "disk_mib": 256,
             })
             self.assertEqual(created["outcome"], "created")
-            self.assertTrue(created["vm"]["layerfs_dag_supported"])
             self.assertEqual(created["vm"]["host_lan_enforcement"], "guest_firewall_best_effort")
-            expected_root_rb = created["vm"]["cow_mechanism"] == "qcow2_backing"
-            self.assertEqual(created["vm"]["rollback_supported"], expected_root_rb)
+            self.assertFalse(created["vm"]["rollback_supported"])
+            self.assertFalse(created["vm"]["work"]["versioned"])
 
-            started = mgr.manage({"action": "start", "name": "trial"})
+            work = plugin_data / "work-share"
+            with mock.patch.object(mgr.workspaces, "installed", return_value=True), \
+                    mock.patch.object(mgr.workspaces, "attach", return_value=work):
+                started = mgr.manage({"action": "start", "name": "trial"})
             self.assertEqual(started["outcome"], "started")
             self.assertEqual(started["vm"]["state"], "running")
             self.assertEqual(started["vm"]["acceleration"], "software_tcg")
@@ -503,12 +630,19 @@ class MicroVmPluginTests(unittest.TestCase):
             argv = json.loads(console_log.read_text(encoding="utf-8"))
             self.assertTrue(any("mount_tag=shenko_home" in a for a in argv))
             self.assertFalse(any("mount_tag=shenko_shared" in a for a in argv))
+            self.assertTrue(any("mount_tag=shenko_work" in a for a in argv))
+            self.assertTrue(any(f"path={work}," in a for a in argv))
             self.assertTrue(any("hostfwd=tcp:127.0.0.1:" in a for a in argv))
             self.assertFalse(any("0.0.0.0" in a for a in argv))
 
             # Calling start again is idempotent (and does not deadlock on vms.lock).
             again = mgr.manage({"action": "start", "name": "trial"})
             self.assertEqual(again["outcome"], "already_running")
+
+            # A running VM keeps its /work, whatever the mount looks like.
+            with mock.patch.object(mgr.workspaces, "delete") as gone, self.assertRaisesRegex(manager.MicroVmError, "stop it first"):
+                mgr.manage({"action": "work_delete", "name": "trial"})
+            gone.assert_not_called()
 
             # Truthful SSH execution receipts: refused, lost (unknown), exited, and bounded long output.
             refused = mgr.exec_ssh({"name": "trial", "command": "refused"})
@@ -530,12 +664,9 @@ class MicroVmPluginTests(unittest.TestCase):
             page = server.render_page(mgr, {"locale": "en-US"})
             _validate_lens_nodes(self, page["nodes"])
 
-            # Stop, take snapshot while stopped, then destroy (shared transfer dir stays intact).
+            # Stop, then destroy (shared transfer dir stays intact).
             stopped = mgr.manage({"action": "stop", "name": "trial"})
             self.assertEqual(stopped["outcome"], "stopped")
-            snapped = mgr.manage({"action": "snapshot", "name": "trial", "label": "post-run"})
-            self.assertTrue(snapped["dag_rollback_supported"])
-            self.assertEqual(snapped["rollback_supported"], expected_root_rb)
             destroyed = mgr.manage({"action": "destroy", "name": "trial"})
             self.assertEqual(destroyed["outcome"], "destroyed")
             self.assertTrue(Path(created["vm"]["shared_mount"]["host_path"]).is_dir())
@@ -642,7 +773,7 @@ sys.exit(1)
             created = mgr.manage({
                 "action": "create",
                 "name": "ptybox",
-                "storage_mode": "layerfs",
+                "storage_mode": "persistent",
                 "network_mode": "user_nat",
                 "backend": "qemu-tcg",
                 "vcpus": 1,
@@ -817,7 +948,7 @@ sys.exit(1)
         separate = net.provision_vm_network(vm_name="separate", network_mode="isolated", bridge=None, used_ports=set())
         separate_seed = (Path(separate["seed_dir"]) / "user-data").read_text()
         self.assertIn("mount_share shenko_shared /shared", separate_seed)
-        self.assertNotIn("ln -sfn", separate_seed)
+        self.assertNotIn('ln -sfn "$VM_HOME', separate_seed)
         cfg.shared_dir = None
         self.assertIn("/etc/profile.d/shenko-home.sh", user_data)
         self.assertIn("GH_CONFIG_DIR=", user_data)
@@ -971,7 +1102,7 @@ sys.exit(0)
             mgr.manage({
                 "action": "create",
                 "name": "credvm",
-                "storage_mode": "layerfs",
+                "storage_mode": "persistent",
                 "network_mode": "user_nat",
                 "backend": "qemu-tcg",
                 "vcpus": 1,

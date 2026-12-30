@@ -588,13 +588,20 @@ Shenko 自己的工具或另一个插件相同，命令名也不能与另一个�
   - `import_skill` 从 `/home/...` 读取带 YAML frontmatter（`name`/`description`）的标准 `SKILL.md` 文件或目录，
     经路径围栏与大小上限校验后导入 `CognitionCatalog` 为可启停、可由主体修订的 `UnitKind::Skill` 单元；
     不修改内核提示词，默认拒绝静默覆盖已有单元（显式 `update: true` 与新版本号才发布新修订），`toggle_skill` 切换启停。
-- **MicroVM 交互式后台 PTY 与统一主体家园（`plugins/microvm/` `1.2.0`）**：
+- **MicroVM 交互式后台 PTY 与统一主体家园（`plugins/microvm/` `1.3.0`）**：
   - `microvm.pty/v1`（`vm-pty`）与只读 `microvm.pty_read/v1`（`vm-pty-read`）在目标 MicroVM 内通过隔离的
     `ssh -F <ssh_config> -tt` 运行非阻塞后台交互会话（`pty_start` / `pty_read` / `pty_write` / `pty_signal` /
     `pty_stop` / `pty_list`），将 stdout/stderr 写入有界环形缓冲并提供增量字节游标（`offset` → `next_offset`），
     支持立即读取 OAuth 登录链接、写入 stdin、发送信号、自动空闲回收，并在 MicroVM 只读 WebUI 镜头中展示会话状态。
   - `microvm.status/v2`、`microvm.manage/v2` 和 `microvm.exec/v2` 使用[统一主体家园](wasm-home.md#unified-db-home-20261226)。WASI `/home`、宿主插件与 guest `$HOME` 共用 `<data-dir>/home` 和独立的 `home.sqlite3`。`gh` 与 `mail` 的家园凭据可双向复用。按决定 0015 §8 排除凭据的检查点内容。**只运行可信镜像和工作负载，guest 可以读取及修改主体的全部家园凭据。** 管理 SSH 私钥保留在插件数据目录，不再支持导出到家园。
   - 新建虚机通过 NoCloud 种子配置 `AuthorizedKeysFile /etc/ssh/authorized_keys/%u` 和家园环境变量。QEMU 使用 `shenko_home` 和 9p `cache=none`。Cloud-Hypervisor 需要本机可运行的 `virtiofsd`，vfkit 使用原生共享目录，其他平台的启动规格不等于已在该平台验证挂载。默认 `/shared` 链接到 `$HOME/vm-shared`，显式配置的独立目录另挂载。SSH 命令边界与后台同步将 guest 修改持久化，`home_sync=failed` 表示已执行的命令未确认完成同步，不应自动重放。具体后端、镜像、SSH 和 guest 挂载状态需分别核实。
+<a id="microvm-work-20261230"></a>
+  - **有版本的 `/work`（2026-12-30 owner：“我们的microvm引入layerfs”）**：每台虚拟机有一个 `/work` 文件夹，由[上游 LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs) 保存提交和分支，插件不重写它的存储。`microvm.manage/v2` 的 `work_install` 下载固定版本（2.0.1）并核对 SHA-256，核对不过就什么也不装；插件包里不带它的程序，`config.json` 的 `layerfs` 可换成同样写法的其他版本。分支挂载在宿主上，再经 9p 共享给虚拟机，所以提交和回滚时虚拟机照常运行。
+    - 虚拟机运行时每 30 秒自动提交一次，停机时再提交一次，没有改动就不产生新提交。`work_commit` 立即提交并写上说明，自动提交抢先时，说明记在那一次提交上。虚拟机自己关机后，还挂着的 `/work` 照样被提交。`work_history` 列出各分支的提交，每个分支先给最近 30 次和更早的有说明的提交，再往前用 `commit` 接着看，`work_changes` 列出与某次提交的差别。
+    - `work_rollback` 先提交现状，再从选中的提交开出新分支换上去，原来的内容留在历史里。`/work` 里还有文件开着时拒绝回滚，并说明原因；换不上新分支就留在原来的内容。`destroy` 保留 `/work`；VM 停下以后，`work_delete` 才删除它和全部历史，空间在 LayerFS 自己的进程退出后收回。
+    - 已提交的内容在 LayerFS 进程被杀后仍在，最多丢失上次提交之后的改动；下一次自动提交会重新挂上最后的提交。上游不承诺断电不丢，插件也不作此承诺。
+    - 只在 Linux 宿主、普通用户、有 `fusermount3` 时可用，且只接入 QEMU 后端；不可用或挂载失败时虚拟机照常启动，状态写明原因。`/work` 不支持扩展属性、命名管道和修改属主。
+  - **系统盘**：`storage_mode` 为 `snapshot`（`qemu-img` 的 qcow2 分层，停机后可快照和回滚整个系统盘）或 `persistent`（不能回滚）。没有 `qemu-img` 时默认用 `persistent`，明确要求 `snapshot` 则报错。`disk_mib` 会真正扩大由镜像建立的磁盘，不缩小。
 
 ## 内核边界失败进入同一个 Store 日志（[§45.14](cognition-units.md#spec-45-14)）
 

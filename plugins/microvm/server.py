@@ -2,7 +2,7 @@
 
 Serves:
   - microvm_status  (read-only host/VM/image/acceleration status)
-  - microvm_manage  (lifecycle, LayerFS snapshots/rollback, self-managed images, virtual net/SSH)
+  - microvm_manage  (lifecycle, disk snapshots, versioned /work, self-managed images, virtual net/SSH)
   - microvm_exec    (isolated per-VM SSH command execution)
   - page            (read-only semantic document for Shenko WebUI `provides.lens`)
 """
@@ -25,12 +25,13 @@ from manager import MicroVmError, MicroVmManager
 from network import NetworkError
 from pty_sessions import PtyError
 from storage import StorageError
+from workspace import WorkspaceError
 
 WORDS = {
     "zh": {
         "host_section": "宿主机与虚拟化能力",
         "vms_section": "本地 MicroVM 实例",
-        "snapshots_section": "LayerFS 快照与回滚",
+        "snapshots_section": "系统盘快照",
         "images_section": "自管理镜像",
         "pty_section": "交互式后台 PTY 会话",
         "recent_section": "最近操作",
@@ -62,14 +63,16 @@ WORDS = {
         "time": "时间",
         "action": "动作",
         "result": "结果",
-        "no_vms": "还没有创建本地 MicroVM。可用 `vm create <name>` 创建（支持 layerfs 可回滚或 persistent 持久盘模式）。",
-        "no_snaps": "尚无 LayerFS 快照记录。使用 persistent 持久盘模式的虚拟机如实报告 rollback_supported=false。",
+        "no_vms": "还没有创建本地 MicroVM。可用 `vm create <name>` 创建。",
+        "no_snaps": "还没有系统盘快照。",
         "no_images": "尚未拉取自管理镜像。镜像由插件自行按 SHA-256 下载校验，不打入 Shenko 二进制。",
         "no_pty": "当前没有交互式后台 PTY 会话。",
         "pty_id": "会话 ID",
         "pty_cmd": "命令",
         "pty_bytes": "已缓冲字节",
         "no_recent": "本次启动后尚无 MicroVM 操作记录。",
+        "work_saved": "有版本，运行时每 {} 秒存一次",
+        "work_failed": "上次没存成",
         "yes": "是",
         "no": "否",
         "none": "无",
@@ -77,7 +80,7 @@ WORDS = {
     "en": {
         "host_section": "Host & Virtualization",
         "vms_section": "Local MicroVMs",
-        "snapshots_section": "LayerFS Snapshots & Rollback",
+        "snapshots_section": "System disk snapshots",
         "images_section": "Self-Managed Images",
         "pty_section": "Interactive Background PTY Sessions",
         "recent_section": "Recent Activity",
@@ -109,14 +112,16 @@ WORDS = {
         "time": "Time",
         "action": "Action",
         "result": "Result",
-        "no_vms": "No local MicroVM yet. Create one with `vm create <name>` (supports rollbackable layerfs or non-rollbackable persistent disk).",
-        "no_snaps": "No LayerFS snapshots yet. Persistent-disk VMs honestly report rollback_supported=false.",
+        "no_vms": "No local MicroVM yet. Create one with `vm create <name>`.",
+        "no_snaps": "No system disk snapshots yet.",
         "no_images": "No self-managed guest image pulled yet. Images are downloaded and SHA-256 verified by the plugin, never bundled in Shenko.",
         "no_pty": "No interactive background PTY sessions.",
         "pty_id": "Session ID",
         "pty_cmd": "Command",
         "pty_bytes": "Buffered",
         "no_recent": "No MicroVM operations since this plugin started.",
+        "work_saved": "versioned, saved every {} s while running",
+        "work_failed": "last save failed",
         "yes": "yes",
         "no": "no",
         "none": "none",
@@ -138,6 +143,13 @@ def render_page(manager: MicroVmManager, arguments: dict[str, Any]) -> dict[str,
 
     def node(node_id: str, kind: str, children=(), **props) -> dict[str, Any]:
         return {"node_id": node_id, "kind": kind, "props": props, "children": list(children)}
+
+    def work_line(work: dict[str, Any]) -> str:
+        if work["last_error"]:
+            return f"{word['work_failed']}: {work['last_error']}"
+        if not work["versioned"]:
+            return word["none"]
+        return word["work_saved"].format(work["commits_every_seconds"])
 
     snap = manager.status()
     host = snap["host"]
@@ -201,11 +213,12 @@ def render_page(manager: MicroVmManager, arguments: dict[str, Any]) -> dict[str,
                 storage_desc,
                 net_desc,
                 vm.get("active_snapshot") or word["none"],
+                work_line(vm["work"]),
             ])
         vms_node = node(
             "vm-table",
             "table",
-            columns=[word["name"], word["state"], "Quota", word["storage"], word["network"], word["snapshot"]],
+            columns=[word["name"], word["state"], "Quota", word["storage"], word["network"], word["snapshot"], "/work"],
             rows=vm_rows,
         )
     else:
@@ -213,7 +226,7 @@ def render_page(manager: MicroVmManager, arguments: dict[str, Any]) -> dict[str,
 
     snap_rows = []
     for vm in vms:
-        if vm.get("layerfs_dag_supported"):
+        if vm["storage_mode"] == "snapshot":
             dag = manager.snapshots(vm["name"])
             active = dag.get("active_head")
             for item in dag.get("snapshots", []):
@@ -328,7 +341,7 @@ def dispatch_tool(manager: MicroVmManager, name: str, arguments: dict[str, Any])
         else:
             raise MicroVmError(f"unknown tool {name!r}")
         failed = False
-    except (MicroVmError, PtyError, ConfigError, StorageError, NetworkError, ImageError, ValueError) as exc:
+    except (MicroVmError, PtyError, ConfigError, StorageError, WorkspaceError, NetworkError, ImageError, ValueError) as exc:
         answer, failed = {"error": (str(exc) or type(exc).__name__)[:900]}, True
     except Exception as exc:
         answer, failed = {"error": f"{type(exc).__name__}: {exc}"[:900]}, True

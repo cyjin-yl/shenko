@@ -1103,26 +1103,25 @@ impl Store {
         // connection guard must not be held across another lock.
         let head = self.current_commit_seq()?;
         let conn = self.ledger.conn.lock();
-        let rounds: i64 = conn
+        let terminal_json = serde_json::to_string(&crate::SubjectRequestState::Terminal)
+            .map_err(storage_error)?;
+        let (rounds, useful): (i64, i64) = conn
             .query_row(
-                "SELECT COUNT(*) FROM subject_request_attempts WHERE agent_id=?1 AND state='terminal'",
-                [agent_id.to_string()],
-                |r| r.get(0),
+                "SELECT COUNT(*),
+                        COUNT(DISTINCT CASE
+                            WHEN json_extract(steps.data,'$.commit_ref') IS NOT NULL
+                            THEN attempts.step_id
+                        END)
+                 FROM subject_request_attempts AS attempts
+                 LEFT JOIN subject_steps AS steps ON steps.step_id=attempts.step_id
+                 WHERE attempts.agent_id=?1 AND attempts.state IN ('terminal', ?2)",
+                rusqlite::params![agent_id.to_string(), terminal_json],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(storage_error)?;
         if rounds <= 0 {
             return Ok(None);
         }
-        let useful: i64 = conn
-            .query_row(
-                "SELECT COUNT(DISTINCT attempts.step_id) FROM subject_request_attempts AS attempts
-                 JOIN subject_steps AS steps ON steps.step_id=attempts.step_id
-                 WHERE attempts.agent_id=?1 AND attempts.state='terminal'
-                   AND json_extract(steps.data,'$.commit_ref') IS NOT NULL",
-                [agent_id.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(storage_error)?;
         if useful < 0 || useful > rounds {
             // A committed step per terminal round can never exceed one; a
             // larger count means the durable rows contradict the unit, and
@@ -2176,4 +2175,181 @@ fn remote_completed_requests(
         }
     }
     Ok(completed)
+}
+
+#[cfg(test)]
+mod work_evidence_tests {
+    use super::*;
+    use crate::context_windows::StoredContextWindow;
+    use crate::subject_request::{SubjectRequestAttempt, SubjectRequestState, SubjectRequestTerminal};
+    use shenko_types::ids::{BranchId, ControllerEpoch, RuntimeGeneration};
+    use shenko_types::object::Digest;
+    use shenko_types::subject::*;
+
+    fn start_subject(store: &Store) -> anyhow::Result<EntityId> {
+        let seed = store.cas.seal_object(b"seed", "text/plain", "test", "raw", 1)?.object;
+        let agent = EntityId::new();
+        let genesis_id = EntityId::new();
+        let commit = CommitRef::new(store.ledger.ledger_id(), LedgerSeq::ZERO);
+        let genesis = SubjectGenesis {
+            genesis_id, subject_id: agent, bootstrap_id: EntityId::new(), launch_id: EntityId::new(),
+            seed_manifest_ref: seed.clone(), initial_profile_ref: seed.clone(), home_manifest_ref: seed.clone(),
+            bootstrap_event_ref: seed.clone(), created_commit: commit,
+        };
+        let head = SubjectBranchHead {
+            branch_origin: None, agent_id: agent, branch_id: BranchId::new(), subject_root_task_id: EntityId::new(),
+            controller_epoch: ControllerEpoch(1), software_generation: RuntimeGeneration::default(),
+            genesis_ref: GenesisRef { ledger_id: commit.ledger_id, genesis_id }, committed_step_no: 0,
+            committed_step_id: None, committed_at: commit, next_step_id: EntityId::new(), mode: SubjectMode::Active,
+            mode_reason_ref: None, record_revision: RecordRevision(0),
+        };
+        let first = SubjectStep {
+            step_id: head.next_step_id, branch_id: head.branch_id.clone(), step_no: 1, expected_parent_commit: commit,
+            controller_epoch: head.controller_epoch, software_generation: head.software_generation.clone(),
+            state: SubjectStepState::Planned, input_plan_ref: None, context_revision: None, active_request_id: None,
+            active_attempt_id: None, model_result_ref: None, model_outcome_ref: None, decision_ref: None,
+            commit_ref: None, retry_reason_ref: None, record_revision: RecordRevision(0), created_by_step_id: None,
+        };
+        let task = shenko_types::task::TaskRecord::subject_root(head.subject_root_task_id, agent, seed, commit);
+        store.initialize_genesis(&genesis, &head, &first, &task)?;
+        let scope = EntityId(head.branch_id.0);
+        let root = StoredContextWindow {
+            window_id: EntityId::new(), generation: 0, body: r#"{"model_generation":0}"#.into(), derivatives: vec![],
+        };
+        store.append_context_window(scope, None, None, &root)?;
+        let bound = StoredContextWindow {
+            window_id: EntityId::new(), generation: 1, body: r#"{"model_generation":1}"#.into(), derivatives: vec![],
+        };
+        store.rebind_context_model_generation(scope, root.window_id, 0, 1, &Digest::blake3(b"profile").0, &bound)?;
+        Ok(agent)
+    }
+
+    fn arm(store: &Store, agent: EntityId) -> anyhow::Result<EntityId> {
+        let (head, mut step) = store.load_subject(agent)?;
+        if step.state == SubjectStepState::Planned {
+            let scope = EntityId(head.branch_id.0);
+            store.stage_subject_inputs(&head, &step, &[])?;
+            let plan = serde_json::json!({
+                "schema_version":12, "step_id":step.step_id, "step_no":step.step_no, "events":[], "semantic_wait":null,
+                "context":{"source":{"scope_id":scope, "source_commit_seq":store.current_commit_seq()?,
+                    "leaf_seq":store.session_leaf_seq(scope)?, "input_raw_event_ids":[],
+                    "window_id":store.context_window_head_id(scope)?, "window_generation":1, "model_generation":1},
+                    "profile_digest":Digest::blake3(b"profile")},
+            });
+            step.input_plan_ref = Some(store.cas.seal_object(&serde_json::to_vec(&plan)?, "application/json",
+                "input_plans", "subject_step_input", 12)?.object);
+            step.state = SubjectStepState::Preparing;
+            let previous = step.record_revision;
+            step.record_revision.0 += 1;
+            store.upsert_step(&step, &head, previous)?;
+        }
+        let request_id = EntityId::new();
+        let attempt = SubjectRequestAttempt {
+            schema_version: 1, request_id, attempt_id: EntityId::new(), agent_id: agent, step_id: step.step_id,
+            send_id: None, state: SubjectRequestState::Armed, input_plan_ref: step.input_plan_ref.clone().unwrap(),
+            payload_digest: Digest::blake3(b"payload"), provider_binding_digest: Digest::blake3(b"binding"),
+            terminal: None, resolved_terminal: None, created_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
+        };
+        step.active_request_id = Some(request_id);
+        step.state = SubjectStepState::AwaitingModel;
+        step.retry_reason_ref = None;
+        let previous = step.record_revision;
+        step.record_revision.0 += 1;
+        store.arm_subject_request(&attempt)?;
+        store.upsert_step_arming_request(&step, &head, previous, None, &attempt)?;
+        Ok(request_id)
+    }
+
+    fn commit_result(store: &Store, agent: EntityId) -> anyhow::Result<()> {
+        let (head, mut step) = store.load_subject(agent)?;
+        let raw = store.cas.seal_object(b"done", "text/plain", "test", "raw", 1)?.object;
+        let outcome = SubjectModelOutcome {
+            schema_version: 2, tool_calls: vec![], request_id: step.active_request_id.unwrap(), result_ref: raw.clone(),
+            stop_reason: "end_turn".into(), raw_response: r#"{"stop_reason":"end_turn"}"#.into(), usage: None,
+        };
+        step.model_result_ref = Some(raw.clone());
+        step.model_outcome_ref = Some(store.cas.seal_object(&serde_json::to_vec(&outcome)?, "application/json",
+            "model_outcomes", "SubjectModelOutcome", 2)?.object);
+        step.state = SubjectStepState::ResultRecorded;
+        let previous = step.record_revision;
+        step.record_revision.0 += 1;
+        store.upsert_step(&step, &head, previous)?;
+        let decision = StepDecision {
+            schema_version: 8, step_id: step.step_id,
+            output: shenko_types::output::ParsedOutput {
+                direct_input_ids: vec![], schema_version: 5, step_id: step.step_id,
+                raw_ref: raw, text: "done".into(), controls: vec![],
+            },
+            identity_intent: None, input_plan_ref: step.input_plan_ref.clone().unwrap(),
+            model_result_ref: step.model_result_ref.clone(), applied_steering_refs: vec![], event_dispositions: vec![],
+            delegated_task_intents: vec![], child_dialogue_intents: vec![], memory_intents: vec![], policy_intents: vec![],
+            publication_intents: vec![], pending_obligations: vec![], attention_policy: None, evidence_refs: vec![],
+            unknown_acknowledgements: vec![], successor_step_id: EntityId::new(),
+        };
+        step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision)?, "application/json",
+            "test", "StepDecision", 8)?.object);
+        step.state = SubjectStepState::Committed;
+        step.record_revision.0 += 1;
+        store.commit_step_and_advance_head(&step, &head, decision.successor_step_id)?;
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_rounds_count_retries_but_only_one_committed_step() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("head.db"), dir.path().join("cas"))?;
+        let agent = start_subject(&store)?;
+        let check = |agent, rounds, useful| -> anyhow::Result<()> {
+            let evidence = store.quota_work_evidence(agent)?;
+            let head = CommitRef::new(store.ledger.ledger_id(), LedgerSeq(store.current_commit_seq()?));
+            assert_eq!(evidence, (rounds > 0).then_some(shenko_quota::WorkEvidence {
+                unit: shenko_quota::WorkUnit::CommittedSubjectStep,
+                rounds_observed: rounds, useful_observed: useful, evidence: head,
+            }));
+            Ok(())
+        };
+        check(agent, 0, 0)?;
+        let first = arm(&store, agent)?;
+        check(agent, 0, 0)?;
+        store.mark_subject_request_dispatched(first)?;
+        check(agent, 0, 0)?;
+        store.record_subject_request_terminal(first, &SubjectRequestTerminal {
+            outcome: serde_json::json!({"status":{"rejected":{"http_status":429}},"termination":{"kind":"transport_rejected"}}),
+            result_ref: None, recorded_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
+        })?;
+        check(agent, 1, 0)?;
+        let (head, mut step) = store.load_subject(agent)?;
+        let retry = SubjectRetryEvidence { request_id: first, fact: InferenceRetryFact::ProviderRejected { http_status: 429 } };
+        step.retry_reason_ref = Some(store.cas.seal_object(&serde_json::to_vec(&retry)?, "application/json",
+            "test", "SubjectRetryEvidence", 1)?.object);
+        step.state = SubjectStepState::RetryPending;
+        let previous = step.record_revision;
+        step.record_revision.0 += 1;
+        store.upsert_step(&step, &head, previous)?;
+        let finish = |agent| -> anyhow::Result<()> {
+            let id = arm(&store, agent)?;
+            store.mark_subject_request_dispatched(id)?;
+            store.record_subject_request_terminal(id, &SubjectRequestTerminal {
+                outcome: serde_json::json!({"status":"success","termination":{"kind":"provider_terminal"}}),
+                result_ref: None, recorded_commit: CommitRef::new(EntityId::nil(), LedgerSeq::ZERO),
+            })?;
+            Ok(())
+        };
+        finish(agent)?;
+        check(agent, 2, 0)?;
+        commit_result(&store, agent)?;
+        check(agent, 2, 1)?;
+        finish(agent)?;
+        check(agent, 3, 1)?;
+        let other = start_subject(&store)?;
+        finish(other)?;
+        check(other, 1, 0)?;
+        check(agent, 3, 1)?;
+        // A bare state in an older ledger must still count beside JSON strings.
+        store.ledger.conn.lock().execute(
+            "UPDATE subject_request_attempts SET state=?1 WHERE request_id=?2", ["terminal", &first.to_string()],
+        )?;
+        check(agent, 3, 1)?;
+        Ok(())
+    }
 }

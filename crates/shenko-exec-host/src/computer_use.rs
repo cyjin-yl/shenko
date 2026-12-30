@@ -189,30 +189,6 @@ struct InjectFrozen {
     require_pixel_fresh: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum VmVerb {
-    Start,
-    Stop,
-    State,
-    CommitReceipt,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VmInput {
-    /// start/stop mutate the VM lifecycle; state and commit_receipt read.
-    op: VmVerb,
-    /// VM name this operation owns; only VMs named here are ever touched.
-    name: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct VmFrozen {
-    op: VmVerb,
-    name: String,
-}
-
 // ---------------------------------------------------------------------------
 // Durable observation record
 // ---------------------------------------------------------------------------
@@ -533,10 +509,6 @@ pub struct ComputerUseBackend {
     /// Human-input observations from display domains dispatch here (SPEC
     ///); the browser provider registers its observer.
     human_input: Arc<HumanInputFanout>,
-    /// Original LayerFS on a qualified Linux VM: every
-    /// Store operation runs through the pinned original SDK inside the
-    /// guest; this adapter only drives the VM lifecycle.
-    layerfs: Arc<crate::layerfs::LayerFsAdapter>,
 }
 
 struct CapturedFrame {
@@ -625,9 +597,6 @@ impl ComputerUseBackend {
             providers,
             sessions: Mutex::new(BTreeMap::new()),
             human_input,
-            layerfs: Arc::new(crate::layerfs::LayerFsAdapter::new(
-                crate::layerfs::LayerFsAdapterConfig::from_env(),
-            )),
         }
     }
 
@@ -696,10 +665,9 @@ impl ComputerUseBackend {
             .collect()
     }
 
-    /// Capability discovery answer: the desktop
-    /// providers this build really contains, the platform default for
-    /// "auto", and the original-LayerFS VM path's own readiness. It never
-    /// starts a VM, connects to a display or spawns the companion.
+    /// Capability discovery answer: the desktop providers this build really
+    /// contains and the platform default for "auto". It never connects to a
+    /// display.
     fn capabilities_facts(&self, requested: Option<&str>) -> serde_json::Value {
         let probe_note = "declared; probed live at session open";
         let providers = match requested {
@@ -729,7 +697,6 @@ impl ComputerUseBackend {
             "result": "available",
             "platform_default": platform_default_provider(),
             "providers": providers,
-            "layerfs_vm": self.layerfs.capabilities(),
         })
     }
 
@@ -3169,9 +3136,7 @@ const SESSION_PROMPT: &str = "computer.use.session opens/closes a real desktop s
 const OBSERVE_PROMPT: &str = "computer.use.observe captures a real framebuffer region through the session's provider (X11 GetImage ZPixmap, Win32 BitBlt, or CGDisplayCreateImage) {\"session_id\":uuid,\"region\":[x,y,w,h]|null}. Returns observation_id binding stable session/display identity, frame_id, revision, layout fingerprint, pixel hash, provider pixel format, viewport and DPI. Coordinates are only valid while that observation re-verifies.";
 const INPUT_PROMPT: &str = "computer.use.input injects through the session's real provider transport (X11 XTEST, Win32 SendInput, or CGEventPost) {\"session_id\":uuid,\"lease_token\":uuid,\"observation_id\":\"blake3:…\",\"actions\":[pointer_move|button|key|text],\"require_pixel_fresh\":bool?}. The observation re-verifies and the lease epoch must be live before every atomic send unit; transport ACK is recorded separately from observed effects, dropped delivery stays unknown, nothing replays.";
 const LEASE_PROMPT: &str = "computer.use.lease manages the single write lease of one shared display domain {\"session_id\":uuid,\"op\":\"acquire\"|\"release\"|\"takeover\",\"lease_token\":uuid?}. One domain has one writer; takeover revokes the old epoch so late machine input is rejected and held keys/buttons are released. Read-only observation never needs a lease.";
-const CAPABILITIES_PROMPT: &str = "computer.use.capabilities reports the real desktop providers compiled into this build, their declared capability facts, and the original-LayerFS VM path's configuration readiness {\"backend\":\"x11\"|\"windows\"|\"macos\"|\"auto\"|null}. Declared provider facts are probed live per session at open; the VM path reports its pinned SDK/provider/companion prerequisites without starting anything. A provider absent from this build is named unavailable, never silently replaced.";
-const VM_PROMPT: &str = "computer.use.vm drives the ORIGINAL LayerFS SDK v1.0.0 pinned at 2aaf2552 inside a qualified Linux VM (BoxLite optional; docs/specs/durable-state.md#spec-10-2-1) {\"op\":\"start\"|\"stop\"|\"state\"|\"commit_receipt\",\"name\":\"vm-name\"}. Never re-implements the Store: every Store/branch/workspace operation runs the upstream SDK in the guest via the companion. start/state return the guest capability facts the companion really probed (docker, /dev/fuse, /proc/mounts) and the bound SDK export surface; unprobed requirements stay unprobed. layerfs_committed is the upstream commit receipt only, never product_durable. A missing SDK path or VM provider is typed-unavailable evidence, not completion.";
-
+const CAPABILITIES_PROMPT: &str = "computer.use.capabilities reports the real desktop providers compiled into this build and their declared capability facts {\"backend\":\"x11\"|\"windows\"|\"macos\"|\"auto\"|null}. Declared provider facts are probed live per session at open. A provider absent from this build is named unavailable, never silently replaced.";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CapabilitiesInput {
@@ -3194,83 +3159,6 @@ pub struct ComputerUseLeaseHandler {
 pub struct ComputerUseCapabilitiesHandler {
     backend: Arc<ComputerUseBackend>,
 }
-pub struct ComputerUseVmHandler {
-    backend: Arc<ComputerUseBackend>,
-}
-
-impl ComputerUseVmHandler {
-    pub fn new(backend: Arc<ComputerUseBackend>) -> Self {
-        Self { backend }
-    }
-
-    async fn exec(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
-        let input: VmInput = serde_json::from_value(invocation.input.clone())?;
-        ensure!(!input.name.is_empty() && input.name.len() <= 128, "vm name must be 1..=128 chars");
-        ensure!(
-            input.name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
-            "vm name must be [a-zA-Z0-9._-]+"
-        );
-        let frozen = VmFrozen {
-            op: input.op,
-            name: input.name.clone(),
-        };
-        self.backend
-            .drive(
-                invocation,
-                "computer.use.vm",
-                "computer-use-vm",
-                frozen.clone(),
-                "computer-use-vm-input",
-                serde_json::json!({
-                    "mechanism": "original LayerFS SDK via companion process on a qualified Linux VM",
-                    "sdk_pin": crate::layerfs::LAYERFS_SDK_PIN,
-                }),
-                "the named VM state reported by the companion is what the provider actually returned; missing SDK/provider is named typed-unavailable",
-                move |backend, _ctx| match frozen.op {
-                    VmVerb::Start => {
-                        vm_outcome(backend.layerfs.start_vm(&frozen.name))
-                    }
-                    VmVerb::Stop => vm_outcome(backend.layerfs.stop_vm(&frozen.name)),
-                    VmVerb::State => vm_outcome(backend.layerfs.vm_state(&frozen.name)),
-                    VmVerb::CommitReceipt => {
-                        match backend.layerfs.commit_receipt(&frozen.name) {
-                            Ok(receipt) => DriveOutcome::done(
-                                EffectStatus::None,
-                                ObservationLevel::RemoteCompleted,
-                                serde_json::json!({
-                                    "result": "committed",
-                                    "layerfs_committed": true,
-                                    "receipt": receipt,
-                                    "note": "layerfs_committed only; product_durable requires this product's own durable publication",
-                                }),
-                            ),
-                            Err(error) => desktop_error_outcome(&error),
-                        }
-                    }
-                },
-            )
-            .await
-    }
-}
-
-fn vm_outcome(result: Result<crate::layerfs::LayerFsVmState, DesktopError>) -> DriveOutcome {
-    match result {
-        Ok(state) => DriveOutcome::done(
-            EffectStatus::None,
-            ObservationLevel::RemoteCompleted,
-            serde_json::json!({
-                "result": match state.state.as_str() {
-                    "running" => "started",
-                    "stopped" => "stopped",
-                    other => other,
-                },
-                "vm": state,
-            }),
-        ),
-        Err(error) => desktop_error_outcome(&error),
-    }
-}
-
 impl ComputerUseCapabilitiesHandler {
     pub fn new(backend: Arc<ComputerUseBackend>) -> Self {
         Self { backend }
@@ -3419,7 +3307,6 @@ impl NativeTaskHandler for ComputerUseCapabilitiesHandler {
         let descriptor = self.descriptor()?;
         Ok(vec![effect_contract_builder(&descriptor, "computer.use.capabilities")
             .resource("desktop_provider_registry", "compiled_in_providers", ResourceAccess::Read)
-            .resource("layerfs_vm_configuration", "readiness_only", ResourceAccess::Read)
             .idempotency(IdempotencyGuarantee::BestEffort)
             .build()])
     }
@@ -3434,59 +3321,6 @@ impl NativeTaskHandler for ComputerUseCapabilitiesHandler {
         operation_id: EntityId,
     ) -> Result<OperationRecord> {
         reconcile_any(&self.backend, task, operation_id, "computer.use.capabilities").await
-    }
-}
-
-#[async_trait]
-impl NativeTaskHandler for ComputerUseVmHandler {
-    fn joins_execution_on_cancel(&self) -> bool { true }
-
-    fn descriptor(&self) -> Result<NativeTaskDescriptor> {
-        descriptor_for(
-            "computer.use.vm",
-            "computer_use.layerfs.vm/v1",
-            VM_PROMPT,
-        )
-    }
-
-    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
-        let descriptor = self.descriptor()?;
-        Ok(vec![effect_contract_builder(&descriptor, "computer.use.vm")
-            .resource("layerfs_vm", "named_vm", ResourceAccess::ReadWrite)
-            .resource("layerfs_sdk", "pinned_sdk_via_companion", ResourceAccess::Execute)
-            .action(EffectActionKind::Cancel)
-            .idempotency(IdempotencyGuarantee::None)
-            .external_effect(ExternalEffect {
-                kind: "vm_lifecycle".into(),
-                description: "start/stop changes a real VM; a local receipt does not restore the prior VM state".into(),
-                reversible: false,
-                compensation_possible: false,
-            })
-            .external_effect(ExternalEffect {
-                kind: "layerfs_commit".into(),
-                description: "commit_receipt asks the pinned SDK/companion to commit guest state; product durability is not implied".into(),
-                reversible: false,
-                compensation_possible: false,
-            })
-            .cancel(CancelContract {
-                can_cancel_before_start: true,
-                can_cancel_in_flight: false,
-                cancel_confirms_stopped: false,
-                may_have_partial_effect: true,
-            })
-            .build()])
-    }
-
-    async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
-        self.exec(invocation).await
-    }
-
-    async fn reconcile(
-        &self,
-        task: &TaskRecord,
-        operation_id: EntityId,
-    ) -> Result<OperationRecord> {
-        reconcile_any(&self.backend, task, operation_id, "computer.use.vm").await
     }
 }
 
@@ -3893,11 +3727,10 @@ mod tests {
         assert!(!text.contains("x11"));
     }
 
-    /// Capability discovery reports this build's real providers plus the
-    /// original-LayerFS VM path's own prerequisites, and it names an absent
+    /// Capability discovery reports this build's real providers and names an absent
     /// backend instead of silently resolving another one.
     #[test]
-    fn capability_discovery_binds_platforms_and_layerfs_prerequisites() {
+    fn capability_discovery_names_only_this_builds_providers() {
         let backend = test_backend();
         let all = backend.capabilities_facts(None);
         let providers = all["providers"].as_array().expect("providers array");
@@ -3914,25 +3747,6 @@ mod tests {
                 .all(|entry| entry["provider"] != serde_json::json!("windows")),
             "a provider absent from this build is not advertised"
         );
-        let vm = &all["layerfs_vm"];
-        assert_eq!(vm["provider"], serde_json::json!("layerfs_vm"));
-        assert_eq!(vm["sdk_pin"], serde_json::json!(crate::layerfs::LAYERFS_SDK_PIN));
-        assert_eq!(
-            vm["guest_requirements"].as_array().map(|items| items.len()),
-            Some(5)
-        );
-        let state = vm["state"].as_str().expect("vm state");
-        assert!(
-            [
-                "sdk_path_unset",
-                "sdk_path_missing",
-                "companion_script_missing",
-                "configured_vm_not_started",
-            ]
-            .contains(&state),
-            "unexpected layerfs readiness state {state}"
-        );
-
         #[cfg(not(target_os = "windows"))]
         {
             let windows = backend.capabilities_facts(Some("windows"));

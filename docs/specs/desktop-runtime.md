@@ -1,4 +1,4 @@
-# Desktop runtime contract (computer.use, OS/VM providers, original LayerFS)
+# Desktop runtime contract (computer.use, OS providers)
 
 **内核定位。** 参考插件，登记在能力架上，建立在[内核合同](kernel.md)的[内核 5](kernel.md#kernel-5)、[内核 6](kernel.md#kernel-6)与[内核 7](kernel.md#kernel-7)之上。操作系统与虚拟机提供者各自可以替换；没有桌面会话或权限是事实，不是内核的禁令。
 
@@ -6,14 +6,12 @@ Scope: [§10.2.1](durable-state.md#spec-10-2-1)、[§22](nodes.md#spec-22)、[§
 Sources: `crates/shenko-exec-host/src/desktop.rs` (neutral contract),
 `computer_use.rs` (product + X11 provider + native task kinds),
 `desktop_windows.rs`, `desktop_macos.rs` (real FFI providers),
-`layerfs.rs` + `scripts/layerfs-companion.mjs` (original LayerFS VM adapter),
 registration in `bin/shenko/src/runtime_sessions.rs`.
 
 ## Kinds and callers
 
-Six Cordis-registered native task kinds share one `ComputerUseBackend`
-(store + provider registry + session map + human-input fanout + LayerFS
-adapter). Registration is real in `bin/shenko/src/runtime_sessions.rs`:
+Five Cordis-registered native task kinds share one `ComputerUseBackend`
+(store + provider registry + session map + human-input fanout). Registration is real in `bin/shenko/src/runtime_sessions.rs`:
 
 | kind | handler | verb surface |
 | --- | --- | --- |
@@ -22,7 +20,6 @@ adapter). Registration is real in `bin/shenko/src/runtime_sessions.rs`:
 | `computer.use.lease` | `ComputerUseLeaseHandler` | `{"session_id","op":"acquire"\|"release"\|"takeover","lease_token"?}` |
 | `computer.use.input` | `ComputerUseInputHandler` | `{"session_id","lease_token","observation_id":"blake3:…","actions":[…],"require_pixel_fresh"?}` |
 | `computer.use.capabilities` | `ComputerUseCapabilitiesHandler` | `{"backend":…\|null}` |
-| `computer.use.vm` | `ComputerUseVmHandler` | `{"op":"start"\|"stop"\|"state"\|"commit_receipt","name":"vm-name"}` |
 
 Every operation is ledger-armed by `drive()`: frozen input sealed before any
 external effect, resource binding + acceptance + no-retry policy sealed,
@@ -116,27 +113,19 @@ Both are cfg-gated real implementations against the system APIs:
   Screen Recording grant absence is a typed-unavailable naming it;
   Accessibility trust is reported per session.
 
-## Original LayerFS on a qualified Linux VM ([§10.2.1](durable-state.md#spec-10-2-1)、[§34](desktop-runtime.md#spec-34))
+## LayerFS
 
-`layerfs.rs` + `scripts/layerfs-companion.mjs` never re-implement the
-LayerFS Store. The pinned ORIGINAL SDK `v1.0.0@2aaf2552…` is bound at
-runtime by export-surface probe (`Store` required; `Branch`/`Workspace`
-reported); mismatch stops the adapter typed. A per-VM Node companion drives
-a qualified Linux VM provider (BoxLite optional first candidate) and runs
-the upstream SDK in the guest over the provider's exec channel. The
-`computer.use.vm` kind is the registered caller: start/stop/state mutate or
-read the named VM only; `commit_receipt` returns the upstream
-`layerfs_committed` receipt and never `product_durable`. Guest capability
-facts (Docker/FUSE/mounts for the full workspace path) are probed, not
-assumed. Missing SDK path or provider is typed-unavailable open evidence,
-not completion. Env: `SHENKO_LAYERFS_SDK_PATH`, `SHENKO_LAYERFS_VM_PROVIDER`,
-`SHENKO_LAYERFS_NODE`, `SHENKO_LAYERFS_COMPANION_SCRIPT`.
+`computer.use` starts no virtual machine. The adapter for the LayerFS 1.0 SDK
+(`computer.use.vm`) was removed on 2026-12-30: upstream 2.0 no longer manages
+virtual machines, and nothing ever configured it. The `microvm` plugin owns
+virtual machines and their versioned `/work` folder, see
+[plugins.md](plugins.md#microvm-work-20261230).
 
 ## Native proof recipe (parent-serialized)
 
 On a host with a real X server (`Xvfb :99` qualifies as a real X11 server):
 
-1. `DISPLAY=:99 cargo run -p shenko` — six kinds registered.
+1. `DISPLAY=:99 cargo run -p shenko` — five kinds registered.
 2. `computer.use.capabilities` `{}` → registry lists `x11`.
 3. `computer.use.session` `{"backend":"x11","op":"open"}` → session JSON with
    probed XTEST/XInput2 + DPI.
@@ -146,9 +135,6 @@ On a host with a real X server (`Xvfb :99` qualifies as a real X11 server):
    per-action transport; `pointer_post` in the result.
 6. Type into the X server with a second client while the lease is held →
    lease revoked, held inputs released, human-input fanout dispatched.
-7. `computer.use.vm` with unset env → typed-unavailable naming the missing
-   SDK path/provider (honest open evidence); with a pinned SDK checkout and
-   a qualified VM provider, start/stop report the provider's real state.
 
 Not yet executed here (source phase; parent serializes integrated native
 verification): all of the above, plus Windows/macOS builds

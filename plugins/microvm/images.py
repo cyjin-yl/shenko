@@ -361,6 +361,10 @@ class ImageStore:
 
             downloaded = self._download_with_resume(resolved_url, resolved_sha, expected_size)
             size_bytes = downloaded.stat().st_size
+            # Many publishers name a qcow2 image `.img`; the file itself knows.
+            with open(downloaded, "rb") as image:
+                if image.read(4) == b"QFI\xfb":
+                    resolved_format = "qcow2"
 
             # Publish into immutable version directory atomically.
             img_dir.mkdir(parents=True, exist_ok=True)

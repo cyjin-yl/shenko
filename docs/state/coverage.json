@@ -981,25 +981,15 @@
       ],
       "evidence_level": "none",
       "implementation_refs": [
-        "crates/shenko-exec-host/src/layerfs.rs#LAYERFS_SDK_PIN",
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter",
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::start_vm",
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::commit_receipt",
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::capabilities",
-        "crates/shenko-exec-host/src/computer_use.rs#VmVerb",
+        "plugins/microvm/workspace.py#Workspaces",
         "crates/shenko-exec-host/src/computer_use.rs#X11Provider::state",
-        "crates/shenko-exec-host/src/computer_use.rs#tests::capability_discovery_binds_platforms_and_layerfs_prerequisites",
+        "plugins/tests/test_microvm.py#MicroVmPluginTests::test_work_folder_versions_with_the_real_engine",
         "crates/shenko-wasm/src/state.rs#WasmStateManifest",
         "crates/shenko-wasm/src/state.rs#WasmStateProvider",
         "crates/shenko-wasm/src/state.rs#WasmStateProvider::capture",
         "crates/shenko-wasm/src/state.rs#WasmStateProvider::restore",
         "crates/shenko-wasm/src/state.rs#WasmStateProvider::verify",
-        "crates/shenko-wasm/src/state.rs#WasmStateRegistry",
-        "scripts/layerfs-companion.mjs#PIN",
-        "scripts/layerfs-companion.mjs#guestCapabilities",
-        "scripts/layerfs-companion.mjs#guestCapabilities::probe",
-        "scripts/layerfs-companion.mjs#loadPinnedSdk",
-        "scripts/layerfs-companion.mjs#loadVmProvider"
+        "crates/shenko-wasm/src/state.rs#WasmStateRegistry"
       ],
       "audit_evidence_refs": [
         "crates/shenko-exec-host/src/layerfs.rs:34 const LAYERFS_SDK_PIN = v1.0.0@2aaf2552ce21154928b9f9c83582e41a637f5910",
@@ -3832,7 +3822,7 @@
       ],
       "evidence_level": "none",
       "implementation_refs": [
-        "scripts/boxlite_vm_applicability.py#main::evidence"
+        "plugins/microvm/workspace.py#Workspaces"
       ],
       "audit_evidence_refs": [
         "docs/specs/desktop-runtime.md §34.1-§34.7 (lines 222-345) — research with pinned mainline b59b8c1f39e45e49adede56a65749a431d1380e7 and release v0.10.7, explicit '尚未决定必须采用，也未开始开发', covering persistent workspace/snapshot/mounts (34.3), Computer Use/REPL/remote agent (34.4), network and proxy (34.5), device matrix and size accounting (34.6)",
@@ -4031,9 +4021,7 @@
       ],
       "evidence_level": "none",
       "implementation_refs": [
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::commit_receipt",
-        "crates/shenko-exec-host/src/layerfs.rs#LAYERFS_SDK_PIN",
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter"
+        "plugins/microvm/workspace.py#Workspaces"
       ],
       "audit_evidence_refs": [
         "crates/shenko-exec-host/src/layerfs.rs:34 LAYERFS_SDK_PIN, :426 LayerFsAdapter, :489 commit_receipt ('layerfs_committed only — never product_durable'), :543 durability note",
@@ -11133,13 +11121,8 @@
       "crates/shenko-exec-host/src/history_task.rs#<HistoryHandler as NativeTaskHandler>::effect_contracts": [
         "docs/specs/durable-state.md#spec-36"
       ],
-      "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::commit_receipt": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "crates/shenko-exec-host/src/layerfs.rs#LayerFsGuestCapabilities": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "crates/shenko-exec-host/src/layerfs.rs#LayerFsVmState": [
+      "plugins/microvm/workspace.py#Workspaces": [
+        "docs/specs/desktop-runtime.md#spec-34",
         "docs/specs/durable-state.md#spec-10-2-1"
       ],
       "crates/shenko-exec-host/src/lib.rs#awareness_host": [
@@ -11194,10 +11177,6 @@
       "crates/shenko-exec-host/src/lib.rs#desktop_windows": [
         "docs/specs/desktop-runtime.md#spec-24-1",
         "docs/specs/desktop-runtime.md#spec-24-3"
-      ],
-      "crates/shenko-exec-host/src/lib.rs#layerfs": [
-        "docs/specs/desktop-runtime.md#spec-34",
-        "docs/specs/durable-state.md#spec-10-2-1"
       ],
       "crates/shenko-exec-host/src/lib.rs#life_identity": [
         "docs/specs/contacts.md#spec-15-2-1"
@@ -17281,55 +17260,6 @@
       ],
       "scripts/check_kernel_boundary.py#workspace_graph": [
         "docs/specs/kernel.md#kernel-7"
-      ],
-      "scripts/layerfs-companion.mjs#EXPECTED_EXPORTS": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#PIN": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#REQUIRED_EXPORTS": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#VERSION": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#event": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#fail": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#fs": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#guestCapabilities": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#loadPinnedSdk": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#loadVmProvider": [
-        "docs/specs/desktop-runtime.md#spec-34",
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#main": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#main::commands::commit_receipt": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#ok": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#path": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#readline": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#send": [
-        "docs/specs/durable-state.md#spec-10-2-1"
       ],
       "crates/shenko-broker/src/model_catalog.rs#discover": [
         "docs/specs/web-interface.md#spec-61-1"
@@ -38656,7 +38586,7 @@
       },
       "3d2b883efbd9cd92b5db430c32ba820a5b8cb1c5949dd932228328e419ebe497": {
         "symbol_refs": [
-          "crates/shenko-exec-host/src/layerfs.rs#LayerFsGuestCapabilities"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -39689,7 +39619,7 @@
       },
       "52f8bbc446e121d52ce721d5ff4398019fb8962eac822877b7f6ec8430f50350": {
         "symbol_refs": [
-          "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::commit_receipt"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -41137,7 +41067,7 @@
       },
       "720f25666a02945b2e8cd78f90c6da4d4a7e86f4362f300f375ecf19887a4e2d": {
         "symbol_refs": [
-          "scripts/layerfs-companion.mjs#loadVmProvider"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -41360,21 +41290,7 @@
       },
       "77b419df943888a1d702cb050510d167b0b554e4e52f0b1df327f02c1201ac7f": {
         "symbol_refs": [
-          "scripts/layerfs-companion.mjs#EXPECTED_EXPORTS",
-          "scripts/layerfs-companion.mjs#PIN",
-          "scripts/layerfs-companion.mjs#REQUIRED_EXPORTS",
-          "scripts/layerfs-companion.mjs#VERSION",
-          "scripts/layerfs-companion.mjs#event",
-          "scripts/layerfs-companion.mjs#fail",
-          "scripts/layerfs-companion.mjs#fs",
-          "scripts/layerfs-companion.mjs#guestCapabilities",
-          "scripts/layerfs-companion.mjs#loadPinnedSdk",
-          "scripts/layerfs-companion.mjs#loadVmProvider",
-          "scripts/layerfs-companion.mjs#main",
-          "scripts/layerfs-companion.mjs#ok",
-          "scripts/layerfs-companion.mjs#path",
-          "scripts/layerfs-companion.mjs#readline",
-          "scripts/layerfs-companion.mjs#send"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "compilation_unit_declarations",
         "citation_locations": {
@@ -42219,7 +42135,7 @@
       },
       "86e9d890f6b5d7cdeecc37bcf1f267d35211f7fd40dfb154dede83492e6614ab": {
         "symbol_refs": [
-          "crates/shenko-exec-host/src/layerfs.rs#LayerFsVmState"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "enclosing_declaration",
         "citation_locations": {
@@ -43557,7 +43473,7 @@
       },
       "9feb8eb07215fb62b122eecf7bb22fc09c8f6e7e68b23c9fb617465bfea5992d": {
         "symbol_refs": [
-          "crates/shenko-exec-host/src/lib.rs#layerfs"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "module_declaration",
         "citation_locations": {
@@ -43731,7 +43647,7 @@
       },
       "a4d6633dd9c50f74f6aebccff5a3d0c68a605bda8f30e9aa733fe37374884874": {
         "symbol_refs": [
-          "scripts/layerfs-companion.mjs#main::commands::commit_receipt"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -45950,7 +45866,7 @@
       },
       "d467eaad78f031ba4b2aefc931eca6f6284e350951da31efc5954d01cb6daba4": {
         "symbol_refs": [
-          "scripts/layerfs-companion.mjs#guestCapabilities"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
