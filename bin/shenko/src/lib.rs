@@ -24,6 +24,7 @@ mod context_policy;
 mod continuity_plugins;
 mod installed_observers;
 mod policy_config;
+mod disk_room;
 mod document;
 mod document_runtime;
 mod inference_runtime;
@@ -371,6 +372,7 @@ pub fn run_owned(command: Command, data_dir: PathBuf) -> Result<()> {
         bootstrap.validate_target()?;
         runtime_bootstrap::create_data_directory(&data_dir)?;
         let data_dir = data_dir.canonicalize()?;
+        disk_room::wait_before_start(&data_dir);
         let owner = update_control::acquire_launch_owner(&data_dir)?;
         // Recheck after obtaining the guard: another starter may have finished
         // bootstrap between the initial read and lock acquisition.

@@ -184,6 +184,16 @@ fn minority_agreement_survives_reopen_and_supersession_fences_original_branch() 
     health.observe(profile.clone(), ModelUsabilityOutcome::Unavailable, generation)?;
     assert!(health.candidate_at(runtime, &profile, None, recovery_probe.observed_at).is_none(),
         "a real new failure closes half-open immediately");
+    // A clock put back leaves every remembered time in the future. The next
+    // observation still counts, and what failed before is not forgotten.
+    let mut put_back = ModelEligibility::default();
+    let mut ahead = evidence.clone();
+    ahead.observed_at = now + chrono::Duration::days(3);
+    ahead.valid_until = ahead.observed_at + chrono::Duration::minutes(15);
+    put_back.observe(profile.clone(), ModelUsabilityOutcome::Available, ahead)?;
+    assert!(put_back.candidate_at(runtime, &profile, None, now).is_none());
+    put_back.observe(profile.clone(), ModelUsabilityOutcome::Available, evidence.clone())?;
+    assert!(put_back.candidate_at(runtime, &profile, None, now).is_some());
     let rebound = Digest::blake3(b"changed exact provider/credential revision");
     health.observe(rebound.clone(), ModelUsabilityOutcome::Available, evidence.clone())?;
     assert!(health.candidate_at(runtime, &rebound, None, now).is_some());

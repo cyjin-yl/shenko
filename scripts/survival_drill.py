@@ -42,6 +42,7 @@ SHIM = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -66,6 +67,11 @@ ssize_t pwrite(int fd, const void *b, size_t n, off_t o) { REAL(pwrite); REFUSE(
 ssize_t pwrite64(int fd, const void *b, size_t n, off64_t o) { REAL(pwrite64); REFUSE(fd) return real(fd, b, n, o); }
 int fallocate(int fd, int m, off_t o, off_t n) { REAL(fallocate); REFUSE(fd) return real(fd, m, o, n); }
 int posix_fallocate(int fd, off_t o, off_t n) { REAL(posix_fallocate); if (full(fd)) return ENOSPC; return real(fd, o, n); }
+int statvfs(const char *path, struct statvfs *s) {
+  REAL(statvfs); int r = real(path, s); const char *flag = getenv("DRILL_FULL");
+  if (!r && flag && !access(flag, F_OK)) s->f_bavail = 0;
+  return r;
+}
 static long offset(void) {
   const char *path = getenv("DRILL_CLOCK"); char text[32]; int saved = errno; long value = 0;
   int fd = path ? syscall(SYS_openat, AT_FDCWD, path, O_RDONLY) : -1;
@@ -282,7 +288,10 @@ class Drill:
                               answer(marker))[0][0]
 
     def steps(self):
-        return [row[0] for row in self.body.read("SELECT step_no FROM subject_steps ORDER BY step_no")]
+        # An attempt that was given up shares its number with the one that
+        # replaced it; only committed steps are the subject's history.
+        return [row[0] for row in self.body.read(
+            "SELECT step_no FROM subject_steps WHERE state='committed' ORDER BY step_no")]
 
     def alive(self, disaster, happen):
         before, starts, began = self.steps(), len(self.body.starts), time.monotonic()
@@ -294,7 +303,7 @@ class Drill:
             for old in self.markers:
                 assert (count := self.answers(old)) == 1, f"{old} was answered {count} times"
             after = self.steps()
-            assert after[:len(before) - 1] == before[:-1], "earlier steps are gone"
+            assert after[:len(before)] == before, "earlier steps are gone"
             assert len(after) == len(set(after)), "one step number was used twice"
             assert self.until("a subject", self.body.ready) == self.subject, "another subject woke up"
             note["passed"] = True
@@ -341,9 +350,12 @@ class Drill:
             self.model.up()
 
     def disk_full(self):
+        starts = len(self.body.starts)
         self.body.full.touch()
         try:
             time.sleep(self.args.outage)
+            # A service manager gives up on a program that keeps ending.
+            assert len(self.body.starts) - starts <= 1, "it kept ending while the disk was full"
         finally:
             self.body.full.unlink()
 

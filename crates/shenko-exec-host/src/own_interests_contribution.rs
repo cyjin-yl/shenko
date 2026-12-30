@@ -71,8 +71,7 @@ fn left_at(page: &str, limit: usize) -> Option<String> {
         return None;
     }
     let last = lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("状态"))
-        .next_back()
+        .rfind(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("状态"))
         .unwrap_or("还没写内容");
     let mut text: String = last.chars().take(limit).collect();
     if last.chars().count() > limit {

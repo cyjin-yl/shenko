@@ -166,6 +166,8 @@ pub(crate) async fn supervise(
     let mut retry_delay = std::time::Duration::from_secs(1);
     loop {
         if cancel.is_cancelled() { return Ok(()); }
+        crate::disk_room::wait(store.cas.base(), |reason| live.set_subject_blocked(reason),
+            || check_writer(&store).map(|()| cancel.is_cancelled())).await?;
         gate.wait_until_eligible(&store, agent, &live, &cancel).await?;
         if cancel.is_cancelled() { return Ok(()); }
         let result = match make() {
@@ -174,8 +176,9 @@ pub(crate) async fn supervise(
                 let stop = cancel.clone();
                 let health = gate.health.clone();
                 let runtime = gate.runtime;
+                let folder = store.cas.base().to_owned();
                 match tokio::spawn(run_subject_loop_retaining_inbox(state, stop,
-                    move || health.is_eligible(runtime))).await {
+                    move || health.is_eligible(runtime) && crate::disk_room::enough(&folder))).await {
                     Ok(result) => result,
                     Err(error) => Err(ShenkoError::other(format!("subject incarnation terminated: {error}"))),
                 }
@@ -203,7 +206,8 @@ pub(crate) async fn supervise(
         // A cancelled, never-dispatched receipt can surface as Other here.
         // Eligibility, not the shape of the last error, decides whether to park.
         if shenko_types::authority::is_model_evidence_fenced(&error)
-            || !gate.health.is_eligible(gate.runtime) { continue; }
+            || !gate.health.is_eligible(gate.runtime)
+            || !crate::disk_room::enough(store.cas.base()) { continue; }
         // A late original may have arrived between the failed reader and this
         // supervisor. Give that exact new fact one recovery pass; never loop
         // on the same result or mistake a timer for replay permission.

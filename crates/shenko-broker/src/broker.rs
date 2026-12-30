@@ -2748,9 +2748,16 @@ mod tests {
         };
         let ask = || {
             let (result_tx, result_rx) = oneshot::channel();
+            let request_id = EntityId::new();
+            let receipt = Arc::new(RecordingReceipt {
+                request_id,
+                binding: binding.clone(),
+                payload: unknown_payload.clone(),
+                results: Mutex::new(Vec::new()),
+            });
             handle
-                .submit(InferenceRequest {
-                    request_id: EntityId::new(),
+                .submit_recorded(InferenceRequest {
+                    request_id,
                     agent_id: EntityId::new(),
                     conversation_id: EntityId::new(),
                     provider_binding: binding.clone(),
@@ -2758,7 +2765,7 @@ mod tests {
                     epoch: ControllerEpoch(1),
                     payload: unknown_payload.clone(),
                     result_tx,
-                })
+                }, receipt)
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(3), result_rx)
         };
@@ -2803,9 +2810,19 @@ mod tests {
         );
         // This engine reports no load, so only time can end the debt. Without
         // that, one lost connection would silence the subject forever.
-        tokio::time::pause();
         let waited = tokio::time::Instant::now();
-        let asked = tokio::time::timeout(Duration::from_secs(400), &mut queued_rx).await.unwrap().unwrap();
+        let mut asked = None;
+        for _ in 0..20 {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60)).await;
+            // The answer itself crosses a real socket, so it gets real time.
+            tokio::time::resume();
+            if let Ok(answer) = tokio::time::timeout(Duration::from_millis(500), &mut queued_rx).await {
+                asked = Some(answer.unwrap());
+                break;
+            }
+        }
+        let asked = asked.expect("the lost connection still blocks the next request");
         assert_eq!(asked.termination.kind, TerminationKind::Unknown);
         assert!(waited.elapsed() >= Duration::from_secs(230));
         let observer = handle.clone();
@@ -4018,7 +4035,7 @@ mod tests {
         let diag = handle.capacity_diagnostics();
         assert_eq!(diag[0].kv_capacity.value, Some(1_422_832));
         assert_eq!(diag[0].kv_capacity.provenance, CapacityProvenance::Configured);
-        assert!(!diag[0].cautious_start.pending && !diag[0].cautious_start.active && !diag[0].cautious_start.window_expired);
+        assert!(!diag[0].cautious_start.active);
 
         let g1 = domain.try_admit().expect("first slot admitted");
         let g2 = domain.try_admit().expect("second concurrent slot admitted without cautious cap");

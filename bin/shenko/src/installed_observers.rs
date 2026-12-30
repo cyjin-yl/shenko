@@ -279,17 +279,17 @@ async fn installed_contributions_follow_independent_node_switches() -> Result<()
     let hygiene = runtime_hygiene_plugins::spawn_installed_hygiene_plugins(
         &supervisor, store, agent, node,
     ).await?;
-    assert_eq!((continuity.len(), hygiene.len()), (2, 2));
+    assert_eq!((continuity.len(), hygiene.len()), (2, 3));
     let present = |id: &str| supervisor.hooks.list().iter().any(|(name, _)| name == id);
     let providers = registry.providers();
-    assert_eq!(providers.len(), 2);
+    assert_eq!(providers.len(), 3);
     assert!(present(conversation_anchor::UNIT_ID) && present(recall_contribution::UNIT_ID));
 
     for enabled in [false, true] {
         for id in [conversation_anchor::UNIT_ID, inflight_tasks_contribution::UNIT_ID] {
             writer.handle_unit_request(UnitRequest::SetEnabled { unit_id: id.into(), enabled })?;
         }
-        let expected = if enabled { 2 } else { 1 };
+        let expected = if enabled { 3 } else { 2 };
         tokio::time::timeout(Duration::from_secs(10), async {
             while present(conversation_anchor::UNIT_ID) != enabled || registry.providers().len() != expected
             {

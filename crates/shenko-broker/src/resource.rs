@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use shenko_types::ids::EntityId;
@@ -25,7 +25,6 @@ use crate::kv::{
 };
 use crate::profile::{BackendFamily, ProviderProfile, TransportKind};
 
-pub const CAUTIOUS_START_WINDOW_SECS: i64 = 300;
 
 /// The authoritative identity of one physical resource domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +66,6 @@ pub struct ResourceDomain {
     kv: RwLock<KvPoolState>,
     external: RwLock<Vec<ExternalClientUsage>>,
     debt: RwLock<Vec<UnknownDebt>>,
-    cautious_until: Mutex<Option<DateTime<Utc>>>,
     /// What this domain's deployment probe established, per fact. It starts
     /// undeclared: an engine that was never probed declared nothing.
     capabilities: RwLock<ProviderCapabilityDeclaration>,
@@ -114,7 +112,6 @@ impl ResourceDomain {
             kv: RwLock::new(KvPoolState::new(kv_capacity, kv_provenance)),
             external: RwLock::new(Vec::new()),
             debt: RwLock::new(Vec::new()),
-            cautious_until: Mutex::new(None),
             capabilities: RwLock::new(ProviderCapabilityDeclaration::UNDECLARED),
         })
     }
@@ -389,11 +386,11 @@ impl ResourceDomain {
         if occupied.saturating_add(external_enforceable) >= capacity {
             return None;
         }
-        if self.capacity_unknown() {
-            let until = self.cautious_deadline()?;
-            if Utc::now() >= until || active >= 1 {
-                return None;
-            }
+        // Not knowing the capacity is a reason to go one at a time, never a
+        // reason to stop: an engine that reports nothing would be shut out
+        // for good.
+        if self.capacity_unknown() && active >= 1 {
+            return None;
         }
         self.admission.try_admit()
     }
@@ -404,14 +401,6 @@ impl ResourceDomain {
         }
         let kv = self.kv.read();
         kv.capacity_units.is_none() || kv.provenance == CapacityProvenance::Unknown
-    }
-
-    fn cautious_deadline(&self) -> Option<DateTime<Utc>> {
-        let mut until = self.cautious_until.lock();
-        if until.is_none() {
-            *until = Some(Utc::now() + Duration::seconds(CAUTIOUS_START_WINDOW_SECS));
-        }
-        *until
     }
 
     /// The notification a dispatcher waits on when its queue is full against
@@ -827,13 +816,8 @@ pub struct CapacityEstimateInterval {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CautiousStartDiagnostic {
-    pub pending: bool,
     pub active: bool,
-    pub window_expired: bool,
     pub max_concurrency: u64,
-    pub window_seconds: i64,
-    pub started_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
     pub reason: Option<String>,
 }
 
@@ -893,19 +877,9 @@ impl ResourceDomain {
         drop(kv);
         let unknown = configured_compute.provenance == CapacityProvenance::Unknown
             || kv_unknown;
-        let until = *self.cautious_until.lock();
-        let now = Utc::now();
-        let pending = unknown && until.is_none();
-        let active = unknown && until.is_some_and(|deadline| deadline > now);
-        let window_expired = unknown && until.is_some_and(|deadline| deadline <= now);
         let cautious_start = CautiousStartDiagnostic {
-            pending,
-            active,
-            window_expired,
+            active: unknown,
             max_concurrency: 1,
-            window_seconds: CAUTIOUS_START_WINDOW_SECS,
-            started_at: until.map(|deadline| deadline - Duration::seconds(CAUTIOUS_START_WINDOW_SECS)),
-            expires_at: until,
             reason: unknown.then(|| "compute or KV capacity is unknown".to_string()),
         };
         let estimate_confidence_interval = CapacityEstimateInterval {
@@ -916,11 +890,7 @@ impl ResourceDomain {
         };
         let backend_effective_slots = if unknown {
             let occupied = compute_budget.active.max(compute_budget.unknown_charged);
-            Some(if window_expired {
-                0
-            } else {
-                1u64.saturating_sub(occupied).saturating_sub(compute_budget.external_enforceable)
-            })
+            Some(1u64.saturating_sub(occupied).saturating_sub(compute_budget.external_enforceable))
         } else {
             compute_budget.available
         };
@@ -1261,7 +1231,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_kv_starts_cautiously_for_one_slot_and_one_window() {
+    fn unknown_kv_admits_one_at_a_time_and_goes_on() {
         let domain = ResourceDomain::new(
             domain("cautious", "engine-cautious", Some("inc-1"), 4).identity(),
             4,
@@ -1272,21 +1242,15 @@ mod tests {
         let pending = domain.capacity_diagnostic(domain.backend_family(), None);
         assert_eq!(pending.kv_capacity.value, None);
         assert_eq!(pending.kv_capacity.provenance, CapacityProvenance::Unknown);
-        assert!(pending.cautious_start.pending);
+        assert!(pending.cautious_start.active);
         assert_eq!(pending.backend_effective_slots, Some(1));
         let guard = domain.try_admit().expect("first cautious slot");
         assert!(domain.try_admit().is_none());
         let active = domain.capacity_diagnostic(domain.backend_family(), None);
-        assert!(active.cautious_start.active);
         assert_eq!(active.cautious_start.max_concurrency, 1);
         assert_eq!(active.backend_effective_slots, Some(0));
-        assert_eq!(active.cautious_start.window_seconds, CAUTIOUS_START_WINDOW_SECS);
         guard.release_terminal();
-        *domain.cautious_until.lock() = Some(Utc::now() - Duration::seconds(1));
-        assert!(domain.try_admit().is_none());
-        let expired = domain.capacity_diagnostic(domain.backend_family(), None);
-        assert!(expired.cautious_start.window_expired);
-        assert_eq!(expired.backend_effective_slots, Some(0));
+        assert!(domain.try_admit().is_some());
     }
 
     #[test]
