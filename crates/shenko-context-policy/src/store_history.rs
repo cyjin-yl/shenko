@@ -23,7 +23,7 @@ use serde::Deserialize;
 use shenko_store::{
     ContextWindowAppend, Store, StoredContextWindow, StoredDerivative, StoredSessionEvent, StoredWindowPage,
 };
-use shenko_types::ids::EntityId;
+use shenko_types::ids::{BranchId, EntityId};
 use shenko_types::object::ObjectRef;
 
 use crate::history::{
@@ -35,8 +35,8 @@ use crate::notes::{
     RolloverJournal,
 };
 use crate::RolloverRequest;
-use crate::policy::{Derivative, WINDOW_BODY_VERSION, WindowBase};
-use crate::window::{CommittedWindow, WindowAppend, WindowLog};
+use crate::policy::{Derivative, WINDOW_BODY_VERSION};
+use crate::window::{CommittedWindow, WindowAppend, WindowLedger, WindowLog};
 
 #[derive(Clone, Default, Deserialize)]
 struct Payload {
@@ -945,6 +945,28 @@ impl StoreWindowLog {
         Ok(window)
     }
 
+    /// The first window for this empty scope, from the newest cut that an
+    /// ancestor branch made within the history this branch inherited.
+    fn nearest_cut(&self) -> Result<Option<CommittedWindow>, StorageError> {
+        let (mut branch, mut leaf) = (self.scope_id, u64::MAX);
+        while let Some(fork) = self.store.subject_branch_fork(BranchId(branch.0)).map_err(storage)? {
+            let Some(inherited) = fork.parent_history_leaf else { return Ok(None) };
+            leaf = leaf.min(u64::try_from(inherited).map_err(storage)?);
+            branch = EntityId(fork.parent_head.branch_id.0);
+            let log = Self::new(Arc::clone(&self.store), branch);
+            let mut before = i64::MAX.unsigned_abs();
+            while let Some((window, _)) = log.older(before)? {
+                before = window.generation;
+                if window.covers_through.is_none_or(|covered| covered > leaf) { continue; }
+                if window.holds_images() { return Ok(None); }
+                let ledger = WindowLedger::new(Arc::new(log));
+                let states = ledger.baseline(&window)?.states().clone();
+                return Ok(Some(window.forked(states)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Bounded page of committed window metadata, newest generation first:
     /// `before` excludes windows with `generation >= before`; at most `limit`
     /// windows are returned. Unlike [`WindowLog::all`], this never reads
@@ -978,7 +1000,9 @@ impl WindowLog for StoreWindowLog {
         }
         // Lazily persist genesis. Losing the race to another writer is fine:
         // whoever landed first is the genesis everyone then reads.
-        let genesis = CommittedWindow::genesis();
+        // A fork continues the history of its parent, so it starts from what
+        // the parent already cut instead of from the whole raw history.
+        let genesis = self.nearest_cut()?.unwrap_or_else(CommittedWindow::genesis);
         match self
             .store
             .append_context_window(self.scope_id, None, None, &Self::encode(&genesis)?)
@@ -1061,16 +1085,10 @@ impl WindowLog for StoreWindowLog {
             current == generation_u64 && profile.as_str() == profile_digest) {
             return Ok(());
         }
-        let mut root = CommittedWindow::genesis();
-        root.base = Some(WindowBase {
-            source_window: current.id, leaf_seq: 0,
-            model_generation: current.model_generation, policy_epoch: 0,
-        });
-        root.generation = current.generation + 1;
-        root.model_generation = u64::try_from(generation).map_err(storage)?;
+        let next = current.rebound(generation_u64);
         match self.store.rebind_context_model_generation(self.scope_id, current.id,
             i64::try_from(current.model_generation).map_err(storage)?, generation, profile_digest,
-            &Self::encode(&root)?).map_err(storage)? {
+            &Self::encode(&next)?).map_err(storage)? {
             ContextWindowAppend::Appended => Ok(()),
             ContextWindowAppend::HeadChanged => Err(storage("context head changed during model rebind")),
             ContextWindowAppend::ModelGenerationChanged { current } => Err(storage(format!("context model generation changed to {current} during rebind"))),
@@ -1557,7 +1575,7 @@ mod meta_page_tests {
         let other = StoreWindowLog::new(store, scope);
         let mut next = CommittedWindow::genesis();
         next.generation = genesis.generation + 1;
-        next.base = Some(WindowBase {
+        next.base = Some(crate::WindowBase {
             source_window: genesis.id, leaf_seq: 0,
             model_generation: genesis.model_generation, policy_epoch: 0,
         });
@@ -1623,7 +1641,7 @@ mod meta_page_tests {
             args_ref: "args".into(), status: CallStatus::Pending }, "call", 1);
         let ledger = WindowLedger::new(log.clone());
         let delta = ledger.commit(PreparedWindow {
-            base: WindowBase { source_window: v4, leaf_seq: 200, model_generation: 0, policy_epoch: 0 },
+            base: crate::WindowBase { source_window: v4, leaf_seq: 200, model_generation: 0, policy_epoch: 0 },
             policy: PolicyManifest { id: "fixture".into(), version: "1".into(), ..PolicyManifest::default() },
             entries: vec![WindowEntry::Pointer { from: 0, to: 200, note: "archived".into(), tokens: 1 }],
             carried_calls: vec![], derivatives: vec![], cost: CostReport::default(),
@@ -1641,7 +1659,7 @@ mod meta_page_tests {
         // A delta whose recorded source is not the window before it.
         let mut orphan = CommittedWindow::genesis();
         orphan.generation = delta.generation + 1;
-        orphan.base = Some(WindowBase { source_window: EntityId::new(), leaf_seq: 200, model_generation: 0, policy_epoch: 0 });
+        orphan.base = Some(crate::WindowBase { source_window: EntityId::new(), leaf_seq: 200, model_generation: 0, policy_epoch: 0 });
         orphan.entries = vec![WindowEntry::Pointer { from: 0, to: 200, note: "archived".into(), tokens: 1 }];
         orphan.call_states_delta = true;
         assert_eq!(log.append(delta.id, 0, &orphan).unwrap(), WindowAppend::Appended);
@@ -1667,7 +1685,7 @@ mod meta_page_tests {
         let mut window = CommittedWindow::genesis();
         window.id = EntityId::new();
         window.generation = genesis.generation + 1;
-        window.base = Some(WindowBase {
+        window.base = Some(crate::WindowBase {
             source_window: genesis.id,
             leaf_seq: 7,
             model_generation: genesis.model_generation,
@@ -1793,8 +1811,27 @@ mod projection_index_tests {
         store.commit(batch).unwrap();
         let parent_scope = scope;
         let scope = EntityId::new();
+        // The parent already cut this history, and then only changed its tools.
+        let parent = Arc::new(StoreWindowLog::new(store.clone(), parent_scope));
+        let parent_history = StoreHistory::new(store.clone(), parent_scope, Arc::new(crate::estimate_tokens));
+        let parent_ledger = WindowLedger::new(parent.clone());
+        let entry = crate::WindowEntry::Pointer { from: 0, to: 1, note: "archived".into(), tokens: 1 };
+        let cut = parent_ledger.commit(crate::PreparedWindow {
+            base: crate::WindowBase { source_window: parent_ledger.current().unwrap().id, leaf_seq: 1,
+                model_generation: 0, policy_epoch: 0 },
+            policy: crate::PolicyManifest::default(), entries: vec![entry.clone()],
+            carried_calls: vec![], derivatives: vec![], cost: crate::CostReport::default(),
+        }, &parent_history).unwrap();
+        parent.rebind_model(1, "other tools").unwrap();
+        let kept = parent.head().unwrap();
+        assert_eq!((kept.entries, kept.covers_through), (vec![entry.clone()], Some(1)));
         let fork = store.fork_subject_branch(&head, BranchId(scope.0), "projection cache ancestry").unwrap();
         assert_eq!(fork.parent_history_leaf, Some(1));
+        let first = StoreWindowLog::new(store.clone(), scope).head().unwrap();
+        assert_eq!((first.entries, first.covers_through, first.generation), (vec![entry], Some(1), 0),
+            "a fork starts from the cut of its parent, not from the whole raw history");
+        assert_eq!(first.call_states, cut.call_states);
+        assert!(!first.call_states_delta);
         let cache = Arc::new(HistoryProjectionCache::default());
         let history = StoreHistory::with_cache(store.clone(), scope, Arc::new(crate::estimate_tokens), cache.clone());
         let first = history.call_items(1).unwrap();

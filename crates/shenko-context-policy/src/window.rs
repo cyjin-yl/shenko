@@ -27,8 +27,8 @@ pub struct CommittedWindow {
     /// reader instead of being guessed at.
     #[serde(default)]
     pub body_version: u32,
-    /// None for genesis. A model-rebind root links its source but still
-    /// materializes the full raw history rather than a compressed prefix.
+    /// None for genesis. A model rebind and the first window of a fork link
+    /// the window they carry on from.
     pub base: Option<WindowBase>,
     pub policy_id: Option<String>,
     pub policy_version: Option<String>,
@@ -375,14 +375,8 @@ impl WindowLog for MemoryWindowLog {
             return Err(StorageError("model generation and profile must advance together".into()));
         }
         let previous = state.0.last().expect("log always has genesis");
-        let mut root = CommittedWindow::genesis();
-        root.base = Some(WindowBase {
-            source_window: previous.id, leaf_seq: 0,
-            model_generation: previous.model_generation, policy_epoch: 0,
-        });
-        root.generation = previous.generation + 1;
-        root.model_generation = generation;
-        state.0.push(root);
+        let next = previous.rebound(generation);
+        state.0.push(next);
         state.1 = generation;
         state.2 = Some(profile_digest.to_owned());
         Ok(())
@@ -402,7 +396,7 @@ impl WindowLog for MemoryWindowLog {
 
 /// The effective call baseline of a delta window, folded over its source
 /// chain, with the figures the checkpoint rule reads.
-struct FoldedBaseline {
+pub(crate) struct FoldedBaseline {
     window: EntityId,
     states: CallStates,
     /// Serialized length of the nearest complete body's `call_states`.
@@ -413,13 +407,13 @@ struct FoldedBaseline {
 }
 
 /// A window's effective call baseline: its own complete map, or a fold.
-enum Baseline<'w> {
+pub(crate) enum Baseline<'w> {
     Complete(&'w CallStates),
     Folded(Arc<FoldedBaseline>),
 }
 
 impl Baseline<'_> {
-    fn states(&self) -> &CallStates {
+    pub(crate) fn states(&self) -> &CallStates {
         match self {
             Self::Complete(states) => states,
             Self::Folded(folded) => &folded.states,
@@ -475,7 +469,7 @@ impl WindowLedger {
     /// the nearest complete body; a missing or mismatched predecessor is a
     /// storage error, never an empty baseline (which would restore every
     /// unit) or a guessed one (which could hide a changed call).
-    fn baseline<'w>(&self, window: &'w CommittedWindow) -> Result<Baseline<'w>, StorageError> {
+    pub(crate) fn baseline<'w>(&self, window: &'w CommittedWindow) -> Result<Baseline<'w>, StorageError> {
         if !window.call_states_delta {
             return Ok(Baseline::Complete(&window.call_states));
         }
@@ -579,13 +573,12 @@ impl WindowLedger {
         self.log.model_generation()
     }
 
-    /// Record a rebind by appending a full-raw root in the same transaction.
-    /// Old compressed prefixes stay readable but cannot become the new
-    /// binding's input, and old prepared windows cannot commit.
     pub fn model_profile(&self) -> Result<Option<(u64, String)>, StorageError> {
         self.log.model_profile()
     }
 
+    /// Record a rebind by appending the window of the new binding in the same
+    /// transaction. Windows prepared for the old binding cannot commit.
     pub fn rebind_model(&self, generation: u64, profile_digest: &str) -> Result<(), StorageError> {
         self.log.rebind_model(generation, profile_digest)
     }
@@ -760,6 +753,47 @@ pub enum Projected {
 impl CommittedWindow {
     pub(crate) fn is_uncut(&self) -> bool {
         self.entries.is_empty() && self.covers_through.is_none() && !self.call_states_delta
+    }
+
+    /// Pictures and their charge belong to the model that they were made
+    /// for. Text, pointers and raw events read the same for every model.
+    pub(crate) fn holds_images(&self) -> bool {
+        self.entries.iter().any(|entry| matches!(entry, WindowEntry::Image { .. }))
+    }
+
+    /// The window that follows this one in its chain when the prompt, the
+    /// tools or the model change. The cut stays: without it the next request
+    /// would be built from the whole raw history again. A window with images
+    /// has no such successor and the raw history is the input.
+    pub(crate) fn rebound(&self, model_generation: u64) -> Self {
+        let mut next = if self.is_uncut() || self.holds_images() { Self::genesis() } else {
+            // Nothing was compared again, so the call facts stay those of the source.
+            Self { call_states: CallStates::new(), call_states_delta: true, ..self.carried() }
+        };
+        next.base = Some(self.as_base());
+        next.generation = self.generation + 1;
+        next.model_generation = model_generation;
+        next
+    }
+
+    /// The first window of a branch that continues the history this window
+    /// was cut from. `states` is the complete baseline of this window.
+    pub(crate) fn forked(&self, states: CallStates) -> Self {
+        Self { base: Some(self.as_base()), generation: 0, model_generation: 0,
+            call_states: states, call_states_delta: false, ..self.carried() }
+    }
+
+    fn as_base(&self) -> WindowBase {
+        WindowBase { source_window: self.id, leaf_seq: self.covers_through.unwrap_or(0),
+            model_generation: self.model_generation, policy_epoch: 0 }
+    }
+
+    fn carried(&self) -> Self {
+        let mut next = Self { id: EntityId::new(), body_version: WINDOW_BODY_VERSION, ..self.clone() };
+        next.cost.model_calls = 0;
+        next.cost.reusable_prefix_tokens = 0;
+        next.cost.recompute_tokens = next.entries.iter().map(WindowEntry::tokens).sum();
+        next
     }
 
     /// Resolve the materialized window into what the model actually sees.
@@ -1077,11 +1111,15 @@ mod tests {
         assert_eq!(cold.baseline(&head).unwrap().states(), &observed(leaf()));
         assert_eq!(log.reads.lock().as_slice(), &[head.generation - 1, checkpoint.generation]);
 
-        // A model rebind root is an empty complete baseline again.
+        // A rebind keeps the cut and its call facts without storing them again.
         ledger.rebind_model(1, "rebound").unwrap();
-        let rebound = commit(&ledger, leaf());
-        assert!(!rebound.call_states_delta);
-        assert_eq!(rebound.call_states, observed(leaf()));
+        let rebound = ledger.current().unwrap();
+        assert_eq!((&rebound.entries, rebound.covers_through), (&head.entries, head.covers_through));
+        assert_eq!((rebound.model_generation, rebound.call_states.len()), (1, 0));
+        assert_eq!(WindowLedger::new(log.clone()).baseline(&rebound).unwrap().states(), &observed(leaf()));
+        let next = commit(&ledger, leaf());
+        assert_eq!(ledger.baseline(&next).unwrap().states(), &observed(leaf()));
+        assert_eq!(next.cost.reusable_prefix_tokens, 0, "new binding: nothing reusable");
     }
 
     #[test]
