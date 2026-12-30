@@ -637,6 +637,7 @@ pub(crate) fn local_table(name: &str) -> bool {
             | "local_model_health"
             | "local_ended_inferences"
             | "local_finished_calls"
+            | "local_call_pages"
             | "local_known_reasoning"
             | "local_obligation_free_decisions"
             | "local_boundary_notices"

@@ -19,7 +19,7 @@
 use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, sync::Arc};
 use parking_lot::Mutex;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use shenko_store::{
     ContextWindowAppend, Store, StoredContextWindow, StoredDerivative, StoredSessionEvent, StoredWindowPage,
 };
@@ -40,21 +40,32 @@ use crate::RolloverRequest;
 use crate::policy::{Derivative, WINDOW_BODY_VERSION, WindowEntry};
 use crate::window::{CommittedWindow, WindowAppend, WindowLedger, WindowLog};
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Payload {
     /// Payload schema version; absent means the unversioned v1 shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
     v: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     args_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     intent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     native_exchange: Option<NativeExchange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<EntityId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     evidence: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     is_error: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     inbox_event: Option<serde_json::Value>,
 }
 
@@ -64,6 +75,10 @@ pub const PAYLOAD_VERSION: u32 = 1;
 /// Raise this when `call_status` derives another outcome from the same facts:
 /// the outcomes that earlier starts kept are then read again.
 const OUTCOME_RULES: u32 = 1;
+/// Raise this when `call_facts` keeps something else of the same row.
+const CALL_PAGE_RULES: u32 = 1;
+/// Calls read together, and kept together for the next start.
+const CALL_PAGE: usize = 256;
 /// Outcomes kept in one write: many while the index is rebuilt, fewer later.
 const REBUILD_BATCH: usize = 4096;
 const TAIL_BATCH: usize = 256;
@@ -98,6 +113,8 @@ struct ProjectionIndex {
     restore: Option<RestoreState>,
     /// Final outcomes read since the last write to the store.
     unsaved: Vec<FinishedCall>,
+    /// Full pages of calls that the store does not have yet.
+    unsaved_pages: Vec<(i64, i64, Vec<u8>)>,
     #[cfg(test)]
     call_rows_scanned: usize,
     #[cfg(test)]
@@ -229,6 +246,49 @@ struct IndexedCall {
     item: HistoryItem,
 }
 
+/// What the index holds of a call or result row besides its outcome. The rows
+/// themselves carry whole results: reading them all after every start took
+/// minutes on a slow disk.
+#[derive(Serialize, Deserialize)]
+struct CallFacts {
+    seq: u64,
+    event_id: EntityId,
+    scope: EntityId,
+    is_call: bool,
+    /// The identity that pairs a call with its result.
+    pair: String,
+    payload: Payload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversation_key: Option<String>,
+    readable_in_full: bool,
+}
+
+impl CallFacts {
+    /// The identity whose changes can change the outcome, in the reading order
+    /// of `call_status`. The provider's call id only pairs.
+    fn binding(&self) -> Option<String> {
+        self.payload.intent_id.as_ref().or(self.payload.operation_id.as_ref())
+            .and_then(|id| id.parse::<EntityId>().ok()).map(|id| id.to_string())
+    }
+
+    fn indexed(self, outcome: Outcome) -> IndexedCall {
+        let Self { seq, event_id, scope, is_call, pair, payload, conversation_key, readable_in_full } = self;
+        let (status, operation_id, task_kind) = outcome;
+        let native_tool = payload.native_exchange.map(|exchange| Box::new(NativeToolFact {
+            task_kind, exchange, provider_id: payload.call_id.clone().unwrap_or_default(),
+            name: payload.tool.clone().unwrap_or_default(), is_error: payload.is_error,
+        }));
+        let kind = if is_call {
+            ItemKind::ToolCall { call_id: pair, tool: payload.tool.clone().unwrap_or_default(),
+                args_ref: payload.args_ref.clone().unwrap_or_default(), status }
+        } else { ItemKind::ToolResult { call_id: pair, status } };
+        IndexedCall { scope, payload, item: HistoryItem {
+            readable_in_full, images: Vec::new(), native_tool, assistant_request: None, operation_id, conversation_key,
+            at: ItemRef { seq, event_id }, kind, text: String::new(), tokens: 0,
+        } }
+    }
+}
+
 impl IndexedCall {
     fn outcome(&self) -> Option<Outcome> {
         let (ItemKind::ToolCall { status, .. } | ItemKind::ToolResult { status, .. }) = &self.item.kind else { return None };
@@ -238,12 +298,12 @@ impl IndexedCall {
 }
 
 /// The inclusive range of rows of each session, in reading order.
-fn session_ranges<'a>(events: impl IntoIterator<Item = &'a StoredSessionEvent>) -> Vec<(EntityId, i64, i64)> {
+fn session_ranges(rows: impl IntoIterator<Item = (EntityId, i64)>) -> Vec<(EntityId, i64, i64)> {
     let mut ranges: Vec<(EntityId, i64, i64)> = Vec::new();
-    for event in events {
+    for (session_id, seq) in rows {
         match ranges.last_mut() {
-            Some((scope, _, to)) if *scope == event.session_id => *to = event.seq,
-            _ => ranges.push((event.session_id, event.seq, event.seq)),
+            Some((scope, _, to)) if *scope == session_id => *to = seq,
+            _ => ranges.push((session_id, seq, seq)),
         }
     }
     ranges
@@ -336,57 +396,43 @@ impl StoreHistory {
         // A rebuild takes the final outcomes of earlier runs from the store.
         let rebuild = index.leaf.is_none();
         let mut from = index.leaf.map_or(0, |leaf| leaf.saturating_add(1));
-        // SQLite selects call/result rows over original ancestral segments.
-        // Fixed bounds and a global row limit avoid loading ordinary bodies.
         while from <= through {
             crate::preparation::check_preparation()?;
-            let page = self.store.branch_history_call_page(self.session_id,
-                i64::try_from(from).map_err(storage)?, i64::try_from(through).map_err(storage)?, 512)
-                .map_err(storage)?;
-            let calls: Vec<_> = page.events.into_iter().map(|event| {
-                let payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
-                let binding = payload.intent_id.as_ref().or(payload.operation_id.as_ref())
-                    .and_then(|id| id.parse::<EntityId>().ok()).map(|id| id.to_string());
-                (event, payload, binding)
-            }).collect();
+            let (calls, next_from) = self.call_facts(index, from, through, rebuild)?;
             let known = if rebuild {
-                let ranges = session_ranges(calls.iter().map(|(event, _, _)| event));
-                let bindings: Vec<String> = calls.iter().filter_map(|(_, _, binding)| binding.clone()).collect();
+                let ranges = session_ranges(calls.iter().filter_map(|call| Some((call.scope, i64::try_from(call.seq).ok()?))));
+                let bindings: Vec<String> = calls.iter().filter_map(CallFacts::binding).collect();
                 self.store.finished_calls(OUTCOME_RULES, &ranges, &bindings).map_err(storage)?
             } else { FinishedCalls::default() };
-            for (event, mut payload, binding) in calls {
-                #[cfg(test)]
-                { index.call_rows_scanned += 1; }
-                let scope = event.session_id;
-                let outcome = match known.get(scope, event.seq, binding.as_deref()) {
+            for call in calls {
+                let (seq, binding) = (i64::try_from(call.seq).map_err(storage)?, call.binding());
+                let outcome = match known.get(call.scope, seq, binding.as_deref()) {
                     Some(call) => (CallStatus::Executed { ok: call.ok }, call.operation_id.clone(), call.task_kind.clone()),
                     None => {
-                        let outcome = self.call_status(scope, &payload)?;
-                        index.keep_outcome(scope, event.seq, revision, &outcome);
+                        let outcome = self.call_status(call.scope, &call.payload)?;
+                        index.keep_outcome(call.scope, seq, revision, &outcome);
                         outcome
                     }
                 };
-                let mut item = self.item_with(event, Some(outcome), &KnownReasoning::default())?;
-                if !matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. }) { continue; }
-                payload.text = String::new();
-                payload.evidence = None;
-                item.text = String::new();
-                item.tokens = 0;
-                // 与 call_status 的读取顺序一致。意图同时是任务键，operations
-                // 触发器会同时标记任务键和操作键。提供者的 call_id 只用于配对。
+                // operations 触发器会同时标记任务键和操作键。
                 if let Some(binding) = binding {
-                    index.by_binding.entry(binding).or_default().push(item.at.seq);
+                    index.by_binding.entry(binding).or_default().push(call.seq);
                 }
-                index.index_occurrence(&item);
-                index.calls.insert(item.at.seq, IndexedCall { scope, payload, item });
+                let call = call.indexed(outcome);
+                index.index_occurrence(&call.item);
+                index.calls.insert(call.item.at.seq, call);
             }
-            if index.unsaved.len() >= if rebuild && page.next_from.is_some() { REBUILD_BATCH } else { TAIL_BATCH } {
-                // A busy store takes them with the next page.
-                if self.store.remember_finished_calls(OUTCOME_RULES, &index.unsaved) { index.unsaved.clear(); }
+            // A busy store takes them with the next page.
+            let more = rebuild && next_from.is_some();
+            if index.unsaved.len() >= if more { REBUILD_BATCH } else { TAIL_BATCH }
+                && self.store.remember_finished_calls(OUTCOME_RULES, &index.unsaved) { index.unsaved.clear(); }
+            if index.unsaved_pages.len() >= if more { REBUILD_BATCH / CALL_PAGE } else { 1 }
+                && self.store.remember_call_pages(CALL_PAGE_RULES, self.session_id, &index.unsaved_pages) {
+                index.unsaved_pages.clear();
             }
-            match page.next_from {
+            match next_from {
                 Some(next) => {
-                    from = u64::try_from(next).map_err(storage)?;
+                    from = next;
                     index.leaf = Some(from - 1);
                 }
                 None => {
@@ -399,6 +445,44 @@ impl StoreHistory {
         Ok(())
     }
 
+    /// One page of calls and results from `from`, and where the next one
+    /// starts. A rebuild takes the full pages that an earlier start kept and
+    /// keeps those that it had to read from the history.
+    fn call_facts(&self, index: &mut ProjectionIndex, from: u64, through: u64, rebuild: bool)
+        -> Result<(Vec<CallFacts>, Option<u64>), StorageError> {
+        let (first, end) = (i64::try_from(from).map_err(storage)?, i64::try_from(through).map_err(storage)?);
+        if rebuild && let Some((last, body)) = self.store.call_page(CALL_PAGE_RULES, self.session_id, first, end).map_err(storage)?
+            && let Ok(calls) = serde_json::from_slice(&body) {
+            let next = u64::try_from(last).map_err(storage)?.saturating_add(1);
+            return Ok((calls, Some(next).filter(|next| *next <= through)));
+        }
+        // SQLite selects call/result rows over original ancestral segments.
+        // Fixed bounds and a global row limit avoid loading ordinary bodies.
+        let page = self.store.branch_history_call_page(self.session_id, first, end, CALL_PAGE).map_err(storage)?;
+        let last = page.events.last().map(|event| event.seq).filter(|_| page.events.len() == CALL_PAGE);
+        let mut calls = Vec::with_capacity(page.events.len());
+        for event in page.events {
+            #[cfg(test)]
+            { index.call_rows_scanned += 1; }
+            let scope = event.session_id;
+            let mut payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
+            let item = self.item_with(event, Some((CallStatus::Unknown, None, None)), &KnownReasoning::default())?;
+            let (is_call, pair) = match item.kind {
+                ItemKind::ToolCall { call_id, .. } => (true, call_id),
+                ItemKind::ToolResult { call_id, .. } => (false, call_id),
+                _ => continue,
+            };
+            payload.text = String::new();
+            payload.evidence = None;
+            payload.inbox_event = None;
+            calls.push(CallFacts { seq: item.at.seq, event_id: item.at.event_id, scope, is_call, pair, payload,
+                conversation_key: item.conversation_key, readable_in_full: item.readable_in_full });
+        }
+        if rebuild && let Some(last) = last {
+            index.unsaved_pages.push((first, last, serde_json::to_vec(&calls).map_err(storage)?));
+        }
+        Ok((calls, page.next_from.map(u64::try_from).transpose().map_err(storage)?))
+    }
 
     fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<Outcome, StorageError> {
         #[cfg(test)]
@@ -868,7 +952,7 @@ impl HistorySource for StoreHistory {
         let events = self.store.branch_history_range(self.session_id, from, to).map_err(storage)?;
         let Some(last) = events.last() else { return Ok(Vec::new()) };
         let known = if self.native_reasoning {
-            self.store.known_reasoning(&session_ranges(&events)).map_err(storage)?
+            self.store.known_reasoning(&session_ranges(events.iter().map(|event| (event.session_id, event.seq)))).map_err(storage)?
         } else { KnownReasoning::default() };
         // The index follows the execution facts, so a long range does not look
         // up every past call again.
@@ -2035,6 +2119,13 @@ mod projection_index_tests {
         let rebuilt = history.call_items(last).unwrap();
         assert_eq!(rebuilt.len(), 2 + TAIL_BATCH);
         assert_eq!(history.cache.inner.lock().call_rows_scanned, 2 + TAIL_BATCH);
+        // The start after that finds the full page and reads only the rest.
+        let again = StoreHistory::new(history.store.clone(), scope, Arc::new(crate::estimate_tokens));
+        assert_eq!(serde_json::to_value(again.call_items(last).unwrap()).unwrap(), serde_json::to_value(&rebuilt).unwrap());
+        assert_eq!(again.cache.inner.lock().call_rows_scanned, 2 + TAIL_BATCH - CALL_PAGE);
+        assert_eq!(serde_json::to_value(again.call_items(2).unwrap()).unwrap(),
+            serde_json::to_value(StoreHistory::new(history.store.clone(), scope, Arc::new(crate::estimate_tokens))
+                .call_items(2).unwrap()).unwrap(), "a page beyond the asked end is not used");
         assert_eq!(reads(), 1, "only the unknown outcome is read again");
         assert_eq!(history.read_range(0, last).unwrap().len(), rebuilt.len() + 2);
         assert_eq!(reads(), 1, "a range takes the outcomes from the index");
