@@ -15,7 +15,10 @@ use url::Url;
 
 use http::{Fetched, HttpFetcher};
 
+use crate::ucp::VERSION as UCP_VERSION;
+
 const POPPY_PATH: &str = "/.well-known/poppy.json";
+const UCP_PATH: &str = "/.well-known/ucp";
 
 /// Network exceptions require explicit configuration by the caller. They are
 /// never inferred from untrusted company metadata.
@@ -97,7 +100,12 @@ pub struct DiscoveryReport {
     pub metadata: Value,
     pub capabilities: DeclaredCapabilities,
     pub oauth: OAuthDiscovery,
-    /// A fetched profile is discovered only, never negotiated or executed.
+    /// The initial well-known observation, when `ucp` was selected from
+    /// `supported_versions`. Connections persisted before this field omit it.
+    #[serde(default)]
+    pub ucp_discovery_source: Option<DiscoverySource>,
+    /// The selected profile, which may come from `supported_versions`. A fetched
+    /// profile is discovered only, never negotiated or executed.
     pub ucp: Option<DiscoveredDocument>,
 }
 
@@ -189,26 +197,54 @@ async fn discover_using(
             "Poppy company issuer changed between protocol versions"
         );
     }
-    let ucp = if advertises_ucp(&metadata)? {
-        let response = fetcher
-            .get(company_url.join("/.well-known/ucp")?, false)
-            .await?;
+    let (ucp_discovery_source, ucp) = if advertises_ucp(&metadata)? {
+        let well_known = company_url.join(UCP_PATH)?;
+        let response = fetcher.get(well_known.clone(), false).await?;
         ensure!(
-            response.redirects.is_empty()
-                && response.url == company_url.join("/.well-known/ucp")?,
+            response.redirects.is_empty() && response.url == well_known,
             "UCP discovery must not redirect"
         );
         let profile = http::parse_json(&response)?;
-        let ucp = object_field(&profile, "ucp")?;
-        string_field(ucp, "version")?;
-        // Preserve the profile and capability versions verbatim. This does not
-        // claim a mutual capability intersection or follow advertised services.
-        Some(DiscoveredDocument {
-            source: source(&response),
-            metadata: profile,
-        })
+        let version = string_field(object_field(&profile, "ucp")?, "version")?;
+        match ucp_version_url(&profile, version, &company_url, options)? {
+            // The well-known profile already declares the implemented version.
+            // Preserve the profile and capability versions verbatim. This does
+            // not claim a mutual capability intersection or follow advertised
+            // services.
+            None => (
+                None,
+                Some(DiscoveredDocument {
+                    source: source(&response),
+                    metadata: profile,
+                }),
+            ),
+            Some(candidate) => {
+                let selected = fetcher.get(candidate.clone(), false).await?;
+                ensure!(
+                    selected.url == candidate && selected.redirects.is_empty(),
+                    "versioned UCP profile must not redirect"
+                );
+                let value = http::parse_json(&selected)?;
+                let selected_ucp = object_field(&value, "ucp")?;
+                ensure!(
+                    string_field(selected_ucp, "version")? == UCP_VERSION,
+                    "versioned UCP profile version does not match its supported_versions key"
+                );
+                ensure!(
+                    selected_ucp.get("supported_versions").is_none(),
+                    "versioned UCP profile must not contain supported_versions"
+                );
+                (
+                    Some(source(&response)),
+                    Some(DiscoveredDocument {
+                        source: source(&selected),
+                        metadata: value,
+                    }),
+                )
+            }
+        }
     } else {
-        None
+        (None, None)
     };
     // `selected` may be a version URL. Its company origin was checked against
     // the final main well-known domain before selection.
@@ -230,8 +266,38 @@ async fn discover_using(
         metadata,
         capabilities,
         oauth,
+        ucp_discovery_source,
         ucp,
     })
+}
+
+/// UCP version selection: the implemented version is served either by the
+/// well-known profile itself or by a complete leaf profile it names. An
+/// unknown version is never treated as compatible.
+fn ucp_version_url(
+    profile: &Value,
+    version: &str,
+    company: &Url,
+    options: &DiscoveryOptions,
+) -> Result<Option<Url>> {
+    if version == UCP_VERSION {
+        return Ok(None);
+    }
+    let Some(versions) = object_field(profile, "ucp")?.get("supported_versions") else {
+        return Ok(None);
+    };
+    let versions = versions
+        .as_object()
+        .context("UCP supported_versions must be an object")?;
+    let Some(value) = versions.get(UCP_VERSION) else {
+        return Ok(None);
+    };
+    let url = checked_url(value, "UCP supported_versions URL", options)?;
+    ensure!(
+        url.origin() == company.origin(),
+        "versioned UCP profile must have the company origin"
+    );
+    Ok(Some(url))
 }
 
 fn origin_with_options(origin: &str, options: &DiscoveryOptions) -> Result<Url> {
@@ -987,5 +1053,154 @@ mod tests {
         .context("private redirect was accepted")?;
         assert!(error.to_string().contains("non-public address"));
         Ok(())
+    }
+
+    const WELL_KNOWN_UCP: &str = "https://shop.example/.well-known/ucp";
+    const VERSIONED_UCP: &str = "https://shop.example/.well-known/ucp/2026-08-25";
+
+    /// A signed-out 1.0 company that advertises UCP and publishes no issuer.
+    fn company_documents() -> Result<VecDeque<(bool, Fetched)>> {
+        Ok(VecDeque::from([
+            fixture(
+                "https://shop.example/.well-known/poppy.json",
+                true,
+                200,
+                json!({
+                    "protocol_version": "1.0",
+                    "organization": {"name": "Shop", "domain": "shop.example"},
+                    "web": {}, "extensions": {"ucp": [{"version": "1"}]}
+                }),
+            )?,
+            fixture(
+                "https://shop.example/.well-known/oauth-protected-resource",
+                false,
+                404,
+                Value::Null,
+            )?,
+        ]))
+    }
+
+    fn newer_profile(versioned: &str) -> Value {
+        json!({"ucp": {"version": "2026-12-01", "supported_versions": {UCP_VERSION: versioned},
+            "services": {}, "payment_handlers": {}}})
+    }
+
+    async fn discover_queue(fetcher: &FixtureFetcher) -> Result<DiscoveryReport> {
+        discover_using(
+            fetcher,
+            validate_origin("https://shop.example")?,
+            &DiscoveryOptions::default(),
+        )
+        .await
+    }
+
+    #[test]
+    fn selects_the_implemented_ucp_version_from_supported_versions() -> Result<()> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let mut queue = company_documents()?;
+            queue.push_back(fixture(WELL_KNOWN_UCP, false, 200, newer_profile(VERSIONED_UCP))?);
+            queue.push_back(fixture(
+                VERSIONED_UCP,
+                false,
+                200,
+                json!({"ucp": {"version": UCP_VERSION,
+                    "services": {crate::ucp::SHOPPING_SERVICE: [{"version": UCP_VERSION, "transport": "mcp",
+                        "endpoint": "https://shop.example/ucp/mcp"}]},
+                    "payment_handlers": {}}}),
+            )?);
+            let fetcher = FixtureFetcher(Mutex::new(queue));
+            let report = discover_queue(&fetcher).await?;
+            let selected = report.ucp.context("missing selected UCP profile")?;
+            assert_eq!(selected.source.url, VERSIONED_UCP);
+            assert_eq!(selected.metadata["ucp"]["version"], UCP_VERSION);
+            // The initial observation is retained, not replaced by the selection.
+            let initial = report.ucp_discovery_source.context("missing well-known UCP source")?;
+            assert_eq!(initial.url, WELL_KNOWN_UCP);
+            assert!(initial.body_sha256.is_some());
+            ensure!(fetcher.0.lock().map_err(|_| anyhow::anyhow!("fixture queue was poisoned"))?.is_empty(), "unconsumed fixture response");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn refuses_a_versioned_ucp_profile_that_is_not_the_implemented_leaf() -> Result<()> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            // A version URL on another host is not fetched at all.
+            let mut queue = company_documents()?;
+            queue.push_back(fixture(
+                WELL_KNOWN_UCP,
+                false,
+                200,
+                newer_profile("https://cdn.example/ucp/2026-08-25"),
+            )?);
+            let error = discover_queue(&FixtureFetcher(Mutex::new(queue)))
+                .await
+                .err()
+                .context("cross-origin version URL was accepted")?;
+            assert!(error.to_string().contains("company origin"));
+
+            // A fetched profile must declare the version it is listed under.
+            let mut queue = company_documents()?;
+            queue.push_back(fixture(WELL_KNOWN_UCP, false, 200, newer_profile(VERSIONED_UCP))?);
+            queue.push_back(fixture(
+                VERSIONED_UCP,
+                false,
+                200,
+                json!({"ucp": {"version": "2026-12-01", "services": {}, "payment_handlers": {}}}),
+            )?);
+            let error = discover_queue(&FixtureFetcher(Mutex::new(queue)))
+                .await
+                .err()
+                .context("mismatched version was accepted")?;
+            assert!(error.to_string().contains("does not match its supported_versions key"));
+
+            // A version-specific profile describes exactly one version.
+            let mut queue = company_documents()?;
+            queue.push_back(fixture(WELL_KNOWN_UCP, false, 200, newer_profile(VERSIONED_UCP))?);
+            queue.push_back(fixture(
+                VERSIONED_UCP,
+                false,
+                200,
+                json!({"ucp": {"version": UCP_VERSION, "services": {}, "payment_handlers": {},
+                    "supported_versions": {"2026-04-08": VERSIONED_UCP}}}),
+            )?);
+            let error = discover_queue(&FixtureFetcher(Mutex::new(queue)))
+                .await
+                .err()
+                .context("non-leaf version profile was accepted")?;
+            assert!(error.to_string().contains("must not contain supported_versions"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn keeps_an_unsupported_ucp_version_as_an_observation_only() -> Result<()> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let mut queue = company_documents()?;
+            queue.push_back(fixture(
+                WELL_KNOWN_UCP,
+                false,
+                200,
+                json!({"ucp": {"version": "2026-12-01", "services": {}, "payment_handlers": {}}}),
+            )?);
+            let fetcher = FixtureFetcher(Mutex::new(queue));
+            let report = discover_queue(&fetcher).await?;
+            let observed = report.ucp.context("missing UCP profile")?;
+            assert_eq!(observed.source.url, WELL_KNOWN_UCP);
+            assert_eq!(observed.metadata["ucp"]["version"], "2026-12-01");
+            assert!(report.ucp_discovery_source.is_none());
+            let error = crate::ucp::NegotiatedProfile::from_business(
+                &observed.metadata,
+                &crate::ucp::PlatformProfile::new(
+                    "https://agent.example/.well-known/ucp",
+                    &json!({"keys": [{"kty": "EC", "crv": "P-256", "kid": "k", "x": "x", "y": "y"}]}),
+                )?,
+            )
+            .err()
+            .context("an unsupported UCP version was negotiated")?;
+            assert!(error.to_string().contains("unsupported UCP profile version"));
+            ensure!(fetcher.0.lock().map_err(|_| anyhow::anyhow!("fixture queue was poisoned"))?.is_empty(), "unconsumed fixture response");
+            Ok(())
+        })
     }
 }
