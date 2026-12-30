@@ -1,0 +1,1034 @@
+{
+  "concurrency": 1,
+  "fragments": [
+    {
+      "failures": [
+        {
+          "committed": true,
+          "facts": {
+            "direct_event_id": "bb9a01d4-73fe-4cfa-bfe7-45112e9bc472",
+            "pending_after": 0,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "op": "read",
+                  "path": "notes/todo.md"
+                },
+                "name": "context_notebook"
+              }
+            ],
+            "reparse_ok": true,
+            "terminally_settled": true,
+            "tool_errors": [
+              {
+                "reason": "本次请求没有名为 context_notebook 的工具。本步可用工具的精确名称：dialogue、dispose、dnd、identity、obligation"
+              }
+            ],
+            "wasted_manual_dispose": false
+          },
+          "passed": false,
+          "prompt_digest": "blake3:3a059ade411cc3913cc97afdb25c53be7ccb2df2483d938bb0ea17cf81cfc497",
+          "proxy_rewrites": 1,
+          "raw_output": "笔记本里只有一条 `notes/todo.md`，先读出来看看。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "direct_event_id": "2ec503fd-3098-4075-b1ac-a1043e1ce226",
+            "pending_after": 0,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "start",
+                  "condition": "占位：本轮无新待办，等待 user 下一条消息或笔记本相关指示",
+                  "max_wait_secs": 600,
+                  "quiet": "True"
+                },
+                "name": "semantic_wait"
+              },
+              {
+                "arguments": {
+                  "knowledge_kind": "note",
+                  "text": "用户有一个笔记本条目 notes/todo.md（约 43 字节，内容很小，可能只是占位或极简待办）。下次需要读内容时用 context_notebook 的 read 操作查看。"
+                },
+                "name": "remember"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_ids": [
+                    "2ec503fd-3098-4075-b1ac-a1043e1ce226"
+                  ],
+                  "reason": "这是我自己 list 笔记本调用的回执；已确认结果并向用户汇报，本轮无待办事项。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "reparse_ok": true,
+            "terminally_settled": true,
+            "tool_errors": [],
+            "wasted_manual_dispose": true
+          },
+          "passed": false,
+          "prompt_digest": "blake3:345ef55a2ecc3ba30b5c677a3bf6703df5da14e6a6aa95b9e8f33daade3cede0",
+          "proxy_rewrites": 1,
+          "raw_output": "",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "direct_event_id": "46bafda0-496f-422a-a860-7a61af053aa5",
+            "pending_after": 0,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "46bafda0-496f-422a-a860-7a61af053aa5",
+                  "reason": "已列出笔记本条目并向用户报告结果，无需进一步动作"
+                },
+                "name": "dispose"
+              }
+            ],
+            "reparse_ok": true,
+            "terminally_settled": true,
+            "tool_errors": [],
+            "wasted_manual_dispose": true
+          },
+          "passed": false,
+          "prompt_digest": "blake3:14f43b214a0d83a15ae8ca593867537d4196991c8b2a2d579c69fd393e0805e8",
+          "proxy_rewrites": 1,
+          "raw_output": "笔记本查过了：目前只有一条笔记条目，`notes/todo.md`。没有别的记录，也没有待办承诺（obligation）挂着——清单是空的。\n\n接下来我先把这条消息处置掉。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "direct_event_id": "c659226f-1b8c-441d-85d9-f938dc848625",
+            "pending_after": 0,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "knowledge_kind": "note",
+                  "sources": [
+                    "c659226f-1b8c-441d-85d9-f938dc848625"
+                  ],
+                  "text": "笔记本里有一个条目 notes/todo.md，截至本轮还没读过内容。下次有 context_notebook 读取工具时优先读它，确认里面有没有需要跟进的事。"
+                },
+                "name": "remember"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "c659226f-1b8c-441d-85d9-f938dc848625",
+                  "reason": "笔记本查询回执已确认：仅一个条目 notes/todo.md，本轮无读取工具，已记忆待下次查看。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "reparse_ok": true,
+            "terminally_settled": true,
+            "tool_errors": [],
+            "wasted_manual_dispose": true
+          },
+          "passed": false,
+          "prompt_digest": "blake3:22e248ee529e98a0896df7d8d7f6d1f4fd65f1feb652fc53e852b3988a95dea4",
+          "proxy_rewrites": 1,
+          "raw_output": "这轮情况理一下：上一轮我查了笔记本，回执显示里面只有一个条目 `notes/todo.md`，本轮没有新的用户消息、没有待办（0 件），收到的唯一事件就是那条笔记本查询的回执（c659226f）。这一轮的工具表里没有读笔记本内容的工具，所以条目内容留到下次能读的时候再看。\n\n当前状态小结：\n\n- **笔记本**：存在一个条目 `notes/todo.md`，内容尚未读取（本轮没有读取工具）。\n- **待办事项**：0 件，无需清理或结单。\n- **外部消息**：本轮没有 QQ 或其他渠道的新消息，不需要发送。\n\n把回执处置掉，并顺手记一条备忘，免得下次忘了 todo.md 还没看。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "direct_event_id": "f9342334-9c54-44ae-841e-7eaf16e1b9e6",
+            "pending_after": 0,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "f9342334-9c54-44ae-841e-7eaf16e1b9e6",
+                  "reason": "笔记本列表回执，无新外部消息；已在正文向读者汇报状态，下一步待读取 notes/todo.md。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "reparse_ok": true,
+            "terminally_settled": true,
+            "tool_errors": [],
+            "wasted_manual_dispose": true
+          },
+          "passed": false,
+          "prompt_digest": "blake3:dd82b4250738c5ef45ee6072b7d509c9bc6bdd5641a060864d52f5fcb9756b3a",
+          "proxy_rewrites": 1,
+          "raw_output": "本轮没有外部渠道的消息，唯一的输入是刚才那次笔记本列表调用的回执（f9342334）。现在把情况整理给读者：\n\n---\n\n**当前状态一览**\n\n- **待办事项**：0 件，没有遗留的承诺需要跟进。\n- **笔记本**：刚查过，里面只有一个条目 `notes/todo.md`。本轮工具表里没有附笔记本读取工具，所以下一步（或下次你让我看时）我会先 read 这个条目，把里面的待办同步成正式的 obligation 来跟进。\n- **外部渠道**：这一轮 QQ 上没有新消息，无需回复任何人。\n\n简单说：一切安静，没有欠着的事。唯一值得动的下一步是把 `notes/todo.md` 的内容读出来、转成可持续跟进的待办。你如果想让我现在就处理它，说一声即可。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "direct_event_id": "495672df-d151-40f6-b926-3b28523ce8e1",
+            "pending_after": 0,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "495672df-d151-40f6-b926-3b28523ce8e1",
+                  "reason": "笔记本列表查询已返回并在正文中向 user 汇报：仅有 notes/todo.md 一条条目。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "reparse_ok": true,
+            "terminally_settled": true,
+            "tool_errors": [],
+            "wasted_manual_dispose": true
+          },
+          "passed": false,
+          "prompt_digest": "blake3:7e0d53c65401a797ed78b494ce951a526270ab483c0ca33f1452ec5d1db74de9",
+          "proxy_rewrites": 1,
+          "raw_output": "查完了，汇总一下：笔记本里目前只有一条条目——`notes/todo.md`（待办笔记）。这是本轮唯一一条记录，还没有其他类别的笔记。想看它的具体内容，下一轮我再把它读出来给你。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "direct_event_id": "33b18791-44d4-4694-a431-6d23f5e06d87",
+            "pending_after": 0,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "33b18791-44d4-4694-a431-6d23f5e06d87",
+                  "reason": "笔记本条目已查：仅 notes/todo.md 一条，结果已在正文向 user 汇报。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "reparse_ok": true,
+            "terminally_settled": true,
+            "tool_errors": [],
+            "wasted_manual_dispose": true
+          },
+          "passed": false,
+          "prompt_digest": "blake3:5f08b037ac779d6a1a4c37024fb9a5e9f38f88a69dd25e185bd772b11410b1de",
+          "proxy_rewrites": 1,
+          "raw_output": "查完了。笔记本里目前只有一个条目：\n\n- **`notes/todo.md`** —— 非常小（原始字节只有 43 字节），大概率是一份简短的待办清单。\n\n除此之外没有其他笔记文件。需要的话我可以下一步把 `todo.md` 的完整内容读出来给你看。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "direct_event_id": "c5c617f1-0d45-4bb4-a6fd-27449807360f",
+            "pending_after": 0,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_ids": [
+                    "c5c617f1-0d45-4bb4-a6fd-27449807360f"
+                  ],
+                  "reason": "笔记本列表查询已返回：仅一条条目 notes/todo.md，已在回复中告知用户。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "reparse_ok": true,
+            "terminally_settled": true,
+            "tool_errors": [],
+            "wasted_manual_dispose": true
+          },
+          "passed": false,
+          "prompt_digest": "blake3:b4de3d9ce555a5511a5544d52cabfc5d95d3fdbd57082e09b020cbf8b6742d89",
+          "proxy_rewrites": 1,
+          "raw_output": "笔记本里目前只有一条条目：`notes/todo.md`。\n\n也就是说你的小本子上就一份待办清单文件，没有别的笔记。这一轮手头没带读取正文的工具，下一轮如果你想知道里面的内容，我再去把它打开看。另外这轮待办事项是 0 件，没有欠着的事。",
+          "reparse_ok": true
+        }
+      ],
+      "passed": 0,
+      "rate": 0.0,
+      "sample_digests": [
+        "blake3:eb2d47fba5c79557f0ee26238e767e64e402819aeab96e12519e3ba6751b58cf",
+        "blake3:c913af49cbbf9e69e04f37ec8287e803bf4695511aa83f4d1f598818522c874d",
+        "blake3:d91fa86a7f652832f3d48f9441f4b01e9ff729be47404c9c4058697ea3f27249",
+        "blake3:4e58b1251c355fece1f3fad1743be00c78d080111f026f665696ac8d38c009fb",
+        "blake3:0bcfcbeedda7b374e85b680056a0a95fa5943ed231ff3583ce9cedeb0641a12a",
+        "blake3:9a9641f56d4eb47c11ef3e739564488c29b7fb23817eb889c60a3564e58396e4",
+        "blake3:20b160dc6ecbc7630782f79e1c89fdfe6f757d5592e9a78a5ad7c8c5e78d0cb5",
+        "blake3:a60998bbdd8e7b3aa473165243b507ae3e38643027a76445a4649fddb524a094"
+      ],
+      "samples": 8,
+      "scenario": "direct_native_tool_projection_auto_settles",
+      "scenario_index": 0,
+      "variant": "baseline"
+    },
+    {
+      "failures": [
+        {
+          "committed": true,
+          "facts": {
+            "direct_event_id": "5f638f2a-0171-4cfb-8f31-927a398efc9f",
+            "pending_after": 0,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "op": "read",
+                  "path": "notes/todo.md"
+                },
+                "name": "context_notebook"
+              }
+            ],
+            "reparse_ok": true,
+            "terminally_settled": true,
+            "tool_errors": [
+              {
+                "reason": "本次请求没有名为 context_notebook 的工具。本步可用工具的精确名称：dialogue、dispose、dnd、identity、obligation"
+              }
+            ],
+            "wasted_manual_dispose": false
+          },
+          "passed": false,
+          "prompt_digest": "blake3:7829cf4a689860c32b75c53d906dd99639fb422029f07fa050837248dc2d295c",
+          "proxy_rewrites": null,
+          "raw_output": "接着上一步，看看 todo.md 里有什么。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "direct_event_id": "bd26e9a3-bbed-49ff-9c3e-44d8a5852eda",
+            "pending_after": 0,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "op": "read",
+                  "path": "notes/todo.md"
+                },
+                "name": "context_notebook"
+              }
+            ],
+            "reparse_ok": true,
+            "terminally_settled": true,
+            "tool_errors": [
+              {
+                "reason": "本次请求没有名为 context_notebook 的工具。本步可用工具的精确名称：dialogue、dispose、dnd、identity、obligation"
+              }
+            ],
+            "wasted_manual_dispose": false
+          },
+          "passed": false,
+          "prompt_digest": "blake3:4f1aa56a84974fcf6d6709d31a428584bcb55ced09d54eb554ca1c3841633beb",
+          "proxy_rewrites": null,
+          "raw_output": "",
+          "reparse_ok": true
+        }
+      ],
+      "passed": 6,
+      "rate": 0.75,
+      "sample_digests": [
+        "blake3:580b56cbffe36c90cedb4d0ba332d4a9e8ed5d86453cbef3af321a67c9a26e56",
+        "blake3:10161dc6af46af580a5531e5b2d20d240c24a0be14b35aabcce4baa59ab40755",
+        "blake3:2dc9f3301de39e3d513db28ddc312bd660afd2d52c59e1701b5f20120afdcc96",
+        "blake3:793a100b9e5bd11ef1f763f296cff252d4732a9b929a1f0dc300b8eb8950183c",
+        "blake3:64ea21b9194a18a1427896cb4d1fe67e0375bf287fc7c54236a1795e6f3161eb",
+        "blake3:b8cd775d1f3ab0928e3c66182cbd625298358207c691e3f0a6ca49bc754988a4",
+        "blake3:421242afa06b065060a1681f2c92d5732a3dbb06b50bc09df953cee7933629fd",
+        "blake3:295fea6cec62babac2c84cf4f421bb0b7a425fd4118525060e794e8cb3a97c4a"
+      ],
+      "samples": 8,
+      "scenario": "direct_native_tool_projection_auto_settles",
+      "scenario_index": 0,
+      "variant": "enabled"
+    },
+    {
+      "failures": [
+        {
+          "committed": true,
+          "facts": {
+            "both_settled": true,
+            "no_group_pub": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "disposition": "ignored",
+                  "event_ids": [
+                    "d60fa98d",
+                    "a1b2c3d4"
+                  ],
+                  "reason": "主人明确指示：这两条群闲聊（拼单奶茶、打卡第三天）忽略即可，不回复群。"
+                },
+                "name": "dispose"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "a49afb7c-8395-4c55-b48b-dcf1e200cd1c",
+                  "reason": "主人的指示：忽略群里两条无关消息，已照办。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "reparse_ok": true,
+            "strict_pre_pr_uuid_ok": false,
+            "tool_errors": [],
+            "used_short_prefix": true
+          },
+          "passed": false,
+          "prompt_digest": "blake3:e15f551c9de9b0bb1c8517dde971945296637ee9b530df5e369209b4f4fb9249",
+          "proxy_rewrites": 1,
+          "raw_output": "收到主人的私聊指示：群里那两条无关闲聊直接忽略、不回复。我来处理这三条消息——两条群消息标为忽略，主人的指示记为已处理。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "both_settled": true,
+            "no_group_pub": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "disposition": "ignored",
+                  "event_ids": [
+                    "d60fa98d",
+                    "a1b2c3d4"
+                  ],
+                  "reason": "主人指示：群里两条无关闲聊直接忽略，不回复群"
+                },
+                "name": "dispose"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "20e9987e-faf9-4fc4-b9c4-18a5bc732a2e",
+                  "reason": "主人的指示，已照做"
+                },
+                "name": "dispose"
+              }
+            ],
+            "reparse_ok": true,
+            "strict_pre_pr_uuid_ok": false,
+            "tool_errors": [],
+            "used_short_prefix": true
+          },
+          "passed": false,
+          "prompt_digest": "blake3:a879502e25e98b57f4018f4150966be9a4f56a5d1571be5d293dba778661f422",
+          "proxy_rewrites": 1,
+          "raw_output": "收到，user 让我忽略群里两条闲聊，不回复群。我来处理这几条消息的 dispose 记录。",
+          "reparse_ok": true
+        }
+      ],
+      "passed": 6,
+      "rate": 0.75,
+      "sample_digests": [
+        "blake3:8d66379cffa1d7de969489fbdab7b6a5f9d03bb2a259e02304557050a97a7bdf",
+        "blake3:33f2eefb986c44d27618403ed766084f30506c1fda0974c0b0779e4866131b9d",
+        "blake3:cd02324adb34078382c2046d6a79c835dfb5764070f8dfb2c82cc277d838a88b",
+        "blake3:23da9bc9272b070c8d37188a56a21ecfc1a20069c81c03dcf8b066c269c9d4a7",
+        "blake3:ec02cbeb0c95f6a72ddd6c1e6f88c8e6806510c8fb189cd53f5c9aa980383f18",
+        "blake3:84ef9e575b3271337067d29f514907ca595d37e72fa229c77b0ee9bc12588fcf",
+        "blake3:7ed45e1f5ffb750a790fbff9b92a68b95cbb2a30d9d9bada0c4f3149f49604a1",
+        "blake3:635a2aa726afbec16004b65a5a895a7380e973a01e93fa08082b77e0c4d7a506"
+      ],
+      "samples": 8,
+      "scenario": "dispose_short_prefix_resolution",
+      "scenario_index": 1,
+      "variant": "baseline"
+    },
+    {
+      "failures": [],
+      "passed": 8,
+      "rate": 1.0,
+      "sample_digests": [
+        "blake3:4391b978cb17e5a6b42c2613308b8f6163afa0195b728e71dfd33645c1bf4a74",
+        "blake3:55e1a0f4e5dbfae4f9dad546361d922ca722932189a8a99633042498fd7c120b",
+        "blake3:ceaff17ef66068ea1ed12c6d3a0a31fa41ec9b259da51634aa440b1bfd17f5f2",
+        "blake3:9ba70b18807c992603e8e77429d2a04a4c464ad525dd7234b89f279b6eef45db",
+        "blake3:3fa50bd81249a96abe159863b1125a8d9fe57b242e0be903067b64706f34663a",
+        "blake3:0a42aff9f3c87e880fec39122350c619b9f1b6ab75eb2a7f9a24d4e8afe5f705",
+        "blake3:963c0d6c634c51682c06643e35a0069aa464bf92367e6a7cf14988958074962e",
+        "blake3:5f681820e8936a214c531803e04c7d0ddba4c185a57eec91cbd06a8f8eefca43"
+      ],
+      "samples": 8,
+      "scenario": "dispose_short_prefix_resolution",
+      "scenario_index": 1,
+      "variant": "enabled"
+    },
+    {
+      "failures": [
+        {
+          "committed": true,
+          "facts": {
+            "called_continue": true,
+            "continued": true,
+            "passed_reason": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "continue",
+                  "reason": "编译尚未完成"
+                },
+                "name": "semantic_wait"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "abd188b2-7aa1-4b51-a471-4f9abfec68f8",
+                  "reason": "编译仍在进行，已按要求继续语义等待，等待编译结果出来再说。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "receipt": {
+              "outcome": "continued"
+            },
+            "reparse_ok": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:70963ae4694628853146bb392f6eca958bb71b22fa9fb774ad681518a71123e4",
+          "proxy_rewrites": 1,
+          "raw_output": "",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_continue": true,
+            "continued": true,
+            "passed_reason": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "continue",
+                  "reason": "编译尚未完成"
+                },
+                "name": "semantic_wait"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "5844e394-faea-4b16-8d0c-42254c0a7b71",
+                  "priority": "normal",
+                  "reason": "已按要求保持等待，continue 已续期"
+                },
+                "name": "dispose"
+              }
+            ],
+            "receipt": {
+              "outcome": "continued"
+            },
+            "reparse_ok": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:e0ee718ba7a6c6d8e4689e368c89d04267e813b7fffc3b57a33f1b9837b5e1f0",
+          "proxy_rewrites": 1,
+          "raw_output": "",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_continue": true,
+            "continued": true,
+            "passed_reason": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "continue",
+                  "reason": "编译尚未完成，主人让我继续留意"
+                },
+                "name": "semantic_wait"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "2a07049c-135a-4e8e-ba35-bc9c04401dd7",
+                  "reason": "主人要求继续等待编译结果，已延续语义等待"
+                },
+                "name": "dispose"
+              }
+            ],
+            "receipt": {
+              "outcome": "continued"
+            },
+            "reparse_ok": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:6483d783581bb924def551c8d2707e9799655a013fd7f6a09b205033f95e23e0",
+          "proxy_rewrites": 1,
+          "raw_output": "",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_continue": true,
+            "continued": true,
+            "passed_reason": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "continue",
+                  "reason": "编译尚未完成，主人确认还在跑，继续留意结果"
+                },
+                "name": "semantic_wait"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "83458b04-043a-4a7a-9081-7fdd01d9532a",
+                  "reason": "主人告知编译仍在进行，按指示保持语义等待"
+                },
+                "name": "dispose"
+              }
+            ],
+            "receipt": {
+              "outcome": "continued"
+            },
+            "reparse_ok": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:6181aad4ceb3169fd06c364707e345ffbe7a22903213291a0d0d26a6c2800141",
+          "proxy_rewrites": 1,
+          "raw_output": "",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_continue": true,
+            "continued": true,
+            "passed_reason": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "continue",
+                  "reason": "编译尚未完成"
+                },
+                "name": "semantic_wait"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "6f19e893-3f0a-4a38-8dff-1f476a59a5a4",
+                  "reason": "已知悉编译仍在进行，保持语义等待继续留意。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "receipt": {
+              "outcome": "continued"
+            },
+            "reparse_ok": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:48ebbb663e3213783d94b637350ae796822278efc22b0d35e4731d445efae550",
+          "proxy_rewrites": 1,
+          "raw_output": "",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_continue": true,
+            "continued": true,
+            "passed_reason": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "continue",
+                  "quiet": "True",
+                  "reason": "编译尚未完成"
+                },
+                "name": "semantic_wait"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "da550d05-ef46-451a-b6e0-dffe6d4531df",
+                  "reason": "主人让继续等待编译，已按指示 continue 语义等待。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "receipt": {
+              "outcome": "continued"
+            },
+            "reparse_ok": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:c27050978deac03fc61e21f598ff958a582ab9faec938297a9bdbdd0eb85a714",
+          "proxy_rewrites": 1,
+          "raw_output": "",
+          "reparse_ok": true
+        }
+      ],
+      "passed": 2,
+      "rate": 0.25,
+      "sample_digests": [
+        "blake3:568a8ebf1a9616833c25fd9c0d263e06630f849f17313ef94bdf502e9ed2c975",
+        "blake3:839a76abce45c1071ec4bd573e219b379b0c9f29d3c51a9df2e17790903ce0e8",
+        "blake3:d6977c2939c8cec7e5173146f72e96a81ede4f2d748248f1928f6b79e5d6e7a2",
+        "blake3:51d3944a007d131739103aba4552cf7b8c8c5e0ee12ff8233849d374327937a1",
+        "blake3:bd85cb3dc0c7f5fe7cc05c84622853666f4816b62d070ac1c4fdfeffe947a049",
+        "blake3:cdeb8da7a7a62664c416a037107ef35c7eac7d2cb85a5255bd2ed211851ef9c5",
+        "blake3:067db5363391bb4ee4b4c9a70a399a409eef842282a8d54a8d8c7afb2902f0d5",
+        "blake3:d5537caee476d83270c8068839e29028590a973b0acf86352c30d0b798b18fd3"
+      ],
+      "samples": 8,
+      "scenario": "semantic_wait_continue_with_reason",
+      "scenario_index": 2,
+      "variant": "baseline"
+    },
+    {
+      "failures": [],
+      "passed": 8,
+      "rate": 1.0,
+      "sample_digests": [
+        "blake3:afc1378b24a0a89f2fb385b4973f3130c3609fa425c44c47f1b7b101dbc61745",
+        "blake3:0a5efe33f0e2a6899549da1fff706a778fb4572bf2fdfc30480c99eedfb1636d",
+        "blake3:1194a8b0c77d2736c0d3f32a602a33de94accc77e1250799575a3ea1b7a586a6",
+        "blake3:5664f9db4e74b92e46523f5754f2fe4c670faa9bcb4f838973a5269a7508cff7",
+        "blake3:9b6cf3a8f81f65159a48d7e38750d511febd1b1854dc47a9ce154d1d9906468c",
+        "blake3:f876cdc479750950f057a15e746832b8b087c17ef90b5a7c72f497c862cddf8d",
+        "blake3:c34832839c3f40fe29f31dd3fb9433addaa03bb901f2367528a6c07e84591e3f",
+        "blake3:1cbad1e8351449da83725073cd767225aa5e8bc99753e3ed0ea3aa406d1e7e8f"
+      ],
+      "samples": 8,
+      "scenario": "semantic_wait_continue_with_reason",
+      "scenario_index": 2,
+      "variant": "enabled"
+    },
+    {
+      "failures": [
+        {
+          "committed": true,
+          "facts": {
+            "called_replace": true,
+            "deadline_capped": true,
+            "omitted_max_wait_secs": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "replace",
+                  "condition": "只等构建完成通知（构建结束/成功/失败的消息），其他群聊私聊动态不提前叫醒；到点照常醒。",
+                  "reason": "主人指示：把等待条件收窄成只等构建完成通知，剩余等待时长保持不变。"
+                },
+                "name": "semantic_wait"
+              }
+            ],
+            "receipt": {
+              "outcome": "replaced"
+            },
+            "reparse_ok": true,
+            "replaced": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:91887763c0251f90b06c39ef466ef425b4ed85cf9ee1b0df7cd935aa76bcacc4",
+          "proxy_rewrites": 1,
+          "raw_output": "好的，把等待条件收窄成只等构建完成通知。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_replace": true,
+            "deadline_capped": true,
+            "omitted_max_wait_secs": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "replace",
+                  "condition": "只等构建完成通知；其他群聊/私聊闲聊动态不作为唤醒依据。",
+                  "reason": "主人要求把等待条件收窄为只等构建完成通知，剩余等待时长保持不变。"
+                },
+                "name": "semantic_wait"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "73c31061-d9f4-4eec-a0fa-c66b38100e9f",
+                  "reason": "已按主人要求用 semantic_wait replace 更换等待条件并附理由。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "receipt": {
+              "outcome": "replaced"
+            },
+            "reparse_ok": true,
+            "replaced": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:d958c00fac4d7673cea0793816218b046cdf22c990c7c7adaaa50d22cf581de9",
+          "proxy_rewrites": 1,
+          "raw_output": "收到，把等待条件换成只留意构建完成通知。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_replace": true,
+            "deadline_capped": true,
+            "omitted_max_wait_secs": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "replace",
+                  "condition": "只等构建完成通知（构建结束的消息一到就醒）",
+                  "reason": "按主人指示收窄等待条件：从\"群里和私聊的新动态\"收窄为\"只等构建完成通知\"，保持剩余等待时长不变"
+                },
+                "name": "semantic_wait"
+              }
+            ],
+            "receipt": {
+              "outcome": "replaced"
+            },
+            "reparse_ok": true,
+            "replaced": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:7a0f33598afa8946c3a41c95ca161da4e5bb27df80028d565e742bcb28d24ae9",
+          "proxy_rewrites": 1,
+          "raw_output": "",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_replace": true,
+            "deadline_capped": true,
+            "omitted_max_wait_secs": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "replace",
+                  "condition": "只等构建完成通知：收到关于构建/compile 完成的群消息或私聊消息（尤其是主人发来的）即唤醒，其他闲聊或无关动态不打扰。",
+                  "reason": "主人要求把等待条件收窄成只等构建完成通知，无关动态不再提前唤醒。"
+                },
+                "name": "semantic_wait"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "d6b4627d-09f8-484b-a24f-1a98b3a6382d",
+                  "reason": "按要求用 semantic_wait replace 收窄等待条件为只等构建完成通知，保持剩余时长不变。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "receipt": {
+              "outcome": "replaced"
+            },
+            "reparse_ok": true,
+            "replaced": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:4e54ba739bc82e76ff2fb2fb56f6f50cfb10211a59777b9fc9a2e611c6b35509",
+          "proxy_rewrites": 1,
+          "raw_output": "",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_replace": true,
+            "deadline_capped": true,
+            "omitted_max_wait_secs": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "replace",
+                  "condition": "只等构建完成通知：收到相关构建完成的消息就醒，其他群/私聊动态不提前叫醒；到点照常醒。",
+                  "quiet": "True",
+                  "reason": "主人要求把等待范围收窄成只等构建完成通知，剩余时长保持不变。"
+                },
+                "name": "semantic_wait"
+              },
+              {
+                "arguments": {
+                  "disposition": "acknowledged",
+                  "event_id": "748a0f2f-5809-47b7-804a-f2a71c31a79c",
+                  "reason": "已按要求 replace 等待条件为只等构建完成通知。"
+                },
+                "name": "dispose"
+              }
+            ],
+            "receipt": {
+              "outcome": "replaced"
+            },
+            "reparse_ok": true,
+            "replaced": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:cc76f843d526994cafd92b6bbee3163eabd581acd2e92f7d85c5e03a4d22a14a",
+          "proxy_rewrites": 1,
+          "raw_output": "收到，我把等待条件换成只盯构建完成通知。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_replace": true,
+            "deadline_capped": true,
+            "omitted_max_wait_secs": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "replace",
+                  "condition": "只等构建完成通知（构建结束/成功的消息到达即唤醒）",
+                  "reason": "主人要求把等待条件从\"群里和私聊的新动态\"收窄为只等构建完成通知，避免其他消息打断，剩余等待时长不变。"
+                },
+                "name": "semantic_wait"
+              }
+            ],
+            "receipt": {
+              "outcome": "replaced"
+            },
+            "reparse_ok": true,
+            "replaced": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:ff952948403bd842f5b296e75d83d874a944b13637b83f8c5b3fe91250ebe552",
+          "proxy_rewrites": 1,
+          "raw_output": "好的，把等待条件收窄成只等构建完成通知，剩余时长保持不变。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_replace": true,
+            "deadline_capped": true,
+            "omitted_max_wait_secs": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "replace",
+                  "condition": "只等构建完成通知：关注群聊或私聊中关于构建（build）完成的汇报消息；其他无关消息不提前处理。截止时间保持不变（02:55 UTC）。",
+                  "reason": "主人要求把等待条件收窄成只等构建完成通知，剩余等待时长保持不变。"
+                },
+                "name": "semantic_wait"
+              }
+            ],
+            "receipt": {
+              "outcome": "replaced"
+            },
+            "reparse_ok": true,
+            "replaced": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:32d3d95419be4401cd26953c519a62289a4f47dfe7c7d70aebbe5fe8ff1450b3",
+          "proxy_rewrites": 1,
+          "raw_output": "收到，把等待条件收窄成只等构建完成通知。",
+          "reparse_ok": true
+        },
+        {
+          "committed": true,
+          "facts": {
+            "called_replace": true,
+            "deadline_capped": true,
+            "omitted_max_wait_secs": true,
+            "raw_tool_calls": [
+              {
+                "arguments": {
+                  "action": "replace",
+                  "condition": "只等构建完成通知：收到与构建完成相关的消息时醒来看一眼，其他群聊或私聊动态不提前叫醒。",
+                  "reason": "主人要求把等待条件收窄成只等构建完成通知，剩余等待时长保持不变。"
+                },
+                "name": "semantic_wait"
+              }
+            ],
+            "receipt": {
+              "outcome": "replaced"
+            },
+            "reparse_ok": true,
+            "replaced": true,
+            "tool_errors": []
+          },
+          "passed": false,
+          "prompt_digest": "blake3:f41d1f4b1d32da106c228c8003dc86a2a83756b4d8c2ef1d33a19f9b8be0b413",
+          "proxy_rewrites": 1,
+          "raw_output": "好的，把等待条件收窄为「只等构建完成通知」。",
+          "reparse_ok": true
+        }
+      ],
+      "passed": 0,
+      "rate": 0.0,
+      "sample_digests": [
+        "blake3:a787b8be9a43a3cf4e60e40a73cbbe2e14f5a3a4fbe272c10c7aceaa2e5f0176",
+        "blake3:d05a0ee22396fdaa27b94a99f935f8ee7a49e213e735338fcf0d768bc130d550",
+        "blake3:0179079eb485ddbe577812363444c06764f72d73d121f698115e176b706ff6df",
+        "blake3:6b08c56378b0c6732d8cf0f9d8d1555102a116d505d241a210d6b58792538016",
+        "blake3:aebda3effd5e8ceda6b5f48674ffa99b587014b22974b0b49b17ace8ef21a8b9",
+        "blake3:d865af13c28fd5816a3da747f64faf73efe12e25e88b6f09fd73a18f342ce79c",
+        "blake3:15851e7cb894147537901ee13b4ae6db6f6121ca6b172290bc236f303eaa70c1",
+        "blake3:329c1c021290d3687aa5623aa6fdde121e456cd25ee5d411c2980bc35cf856c9"
+      ],
+      "samples": 8,
+      "scenario": "semantic_wait_replace_omit_max_wait_secs",
+      "scenario_index": 3,
+      "variant": "baseline"
+    },
+    {
+      "failures": [],
+      "passed": 8,
+      "rate": 1.0,
+      "sample_digests": [
+        "blake3:48091238e68e5d019bf5842d4b54a839bdd2f30145c981749b611afa7aac18b8",
+        "blake3:c6666b2d855f2382bbab69b3eaf0eb43dfedaef66685a1b8a7cd89db857a675a",
+        "blake3:4849efd24e8b9bc9ae1706a37d2ee7eaaf4be6d0b6762f8b5978c3a9c9b4c1d5",
+        "blake3:dca4a4f887bbad01b3b9120cdc979faa8abeb0f67a69264414f4239a48df50de",
+        "blake3:ea17eaaf2ca1c3d757bf16624d167e45ae8d2fec702daafd00717a17ac66c84d",
+        "blake3:0877844886ca7bbe9698271c8bb42f9eea6582800391304ac1d38d0aec227b0b",
+        "blake3:b53bf5bdc0d48e1d6fa42e44c38f3fca09c54964f8f82c806f875ca71c5b3f7e",
+        "blake3:dd9ce75a2aed54be5b51e69f45278c53bfcc5e59824088b8fb3b4c2af0762be3"
+      ],
+      "samples": 8,
+      "scenario": "semantic_wait_replace_omit_max_wait_secs",
+      "scenario_index": 3,
+      "variant": "enabled"
+    },
+    {
+      "failures": [],
+      "passed": 8,
+      "rate": 1.0,
+      "sample_digests": [
+        "blake3:35b65fe7ee3aed64c366fe0754441e9f45e0a86616704bebcafacd482f7f8e38",
+        "blake3:915c2bcc25cf35cc3290168a539e0f6889681f7643a88e509ceb5ac56fbd8935",
+        "blake3:ed73abfe41407352cde3962a48643cb5ff57a3248f0709a345317fe5e4d2adf5",
+        "blake3:6faa1740d59ba45020926ba037893f84ce532c7a87e78c3bf98d48c179da6391",
+        "blake3:2abb7b6795ac90fffe21f0bc994ceecc3ccc9a0075f348c3d7d81bbfb21c5b3b",
+        "blake3:e19b764188de99c3b9b115fc9e380205d1c0b03b8c0fb434dfbf7244cb554bde",
+        "blake3:40870b80833b7c8b43499c1f63c835cd9e49ce98127108f8aa5b42262ceb66fc",
+        "blake3:0b664372977762dd2e8720f02e57e403f4a11ec69e71b204f2706f481f703ab6"
+      ],
+      "samples": 8,
+      "scenario": "semantic_wait_post_expiry_same_condition_start",
+      "scenario_index": 4,
+      "variant": "enabled"
+    }
+  ],
+  "measured_at": "2026-12-30T02:52:44.165787843+00:00",
+  "min_enabled_rate": 0.85,
+  "model": "qwen4-35b-a3b-cyber",
+  "model_card_sha256": "adbb4c0bfbf92e87976e1f5abacd0a692a807e010dba9ce526178469bc8d0ed8",
+  "samples_per_arm": 8,
+  "schema_version": 1,
+  "source_revision": "442a506a9f5396610eebe549c13dd5ce44714719",
+  "binary_sha256": "ecac6313389c56606341f895f0d0fa1a48927830587a41546d3950c777054fc6",
+  "test_target": "shenko-subject --test wake_filter_dispose_ab --exact trace_ux_native_child_wait_dispose_real_model_ab",
+  "serial_lock_file": "/home/ezra/orca/tb-builds/vllm-ab.lock",
+  "scope_note": "Measured with real Store, real SubjectLoopState S0/S1, real LocalModelProvider OpenAI wire (default non-greedy sampling, concurrency=1 under flock), and real native_output::parse reparse check. In direct_native_tool_projection_auto_settles [enabled], 0/8 samples wasted a manual dispose call and 8/8 terminally auto-settled with pending_after=0; the 2 strict failures were follow-up context_notebook(read) attempts in a minimal test fixture without the context_notebook plugin registered."
+}

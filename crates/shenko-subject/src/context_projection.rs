@@ -995,7 +995,7 @@ pub fn selectable_event_text(
     let at = prior.step_no.map_or_else(String::new, |n| format!(" step {n}"));
     match prior.reason.as_deref() {
         Some(crate::loop_runner::AUTO_DEFER_REASON)
-        | Some("本轮未明确处置；系统保留待复查，未推定主体决定忽略") => format!(
+        | Some(crate::loop_runner::LEGACY_AUTO_DEFER_REASON) => format!(
             "{event_id}（这条消息之前给你看过，不是新来的——就算前面聊天里找不到了，也以这里为准。上次是在{at}看过的，当时没来得及处理，先帮你留到了现在）"
         ),
         None => format!(
@@ -1135,8 +1135,24 @@ fn stage_input(state: &SubjectLoopState, event: &InboxEvent) -> Result<SubjectHi
     // Every staged input cites the durable event identity it came from, so a
     // control or reply can bind to the exact fact and two
     // same-source deliveries can be told apart in the model history.
-    let text = data["text"].as_str().unwrap_or_default().to_owned();
-    data["text"] = serde_json::Value::String(format!("[event {}] {text}", event.event_id));
+    // Fresh direct native tool results settle automatically as paired
+    // `tool_result` messages and do not require manual `dispose`, so omit the
+    // `[event <uuid>]` text prefix while keeping `data["inbox_event"]` intact.
+    let omit_event_prefix = event_type == "tool_result"
+        && state.store.is_direct_native_tool_result(event)
+        && state
+            .store
+            .prior_deferrals(state.agent_id, std::slice::from_ref(&event.event_id))
+            .ok()
+            .is_none_or(|rows| {
+                rows.iter().all(|prior| {
+                    crate::loop_runner::is_system_auto_defer_reason(prior.reason.as_deref())
+                })
+            });
+    if !omit_event_prefix {
+        let text = data["text"].as_str().unwrap_or_default().to_owned();
+        data["text"] = serde_json::Value::String(format!("[event {}] {text}", event.event_id));
+    }
     Ok(SubjectHistoryInput { event_id: event.event_id, event_type: event_type.into(), data })
 }
 
@@ -2994,16 +3010,35 @@ fn prepare_context_inner(
     // historical event IDs in `[dispose]` and triggering CONTROL_PROTOCOL_INVALID.
     // deferred 事件回来时看起来与新输入相同。说明哪些以前见过；读取失败
     // 只会丢掉标记，不改变事件本身。
-    let event_ids: Vec<EntityId> = recovered.iter().map(|event| event.event_id).collect();
-    let prior = if event_ids.is_empty() {
+    // Direct native tool results (context.notebook, bash, memory.query, etc.)
+    // are already delivered as native `tool_result` messages paired with their
+    // `tool_call` and settle automatically on S1 commit; do not advertise fresh
+    // deliveries as pending inbound events that require manual `dispose`.
+    // Preserve visibility whenever the subject explicitly deferred one earlier.
+    let all_event_ids: Vec<EntityId> = recovered.iter().map(|event| event.event_id).collect();
+    let prior = if all_event_ids.is_empty() {
         Vec::new()
     } else {
-        state.store.prior_deferrals(state.agent_id, &event_ids).unwrap_or_else(|error| {
+        state.store.prior_deferrals(state.agent_id, &all_event_ids).unwrap_or_else(|error| {
             tracing::warn!(%error, "prior deferrals unavailable for the selectable-event line");
             Vec::new()
         })
     };
-    prompt.text.push_str(&selectable_events_prompt(recovered.iter().map(|event| {
+    let explicit_prior_deferrals: std::collections::HashSet<EntityId> = prior
+        .iter()
+        .filter(|deferral| {
+            !crate::loop_runner::is_system_auto_defer_reason(deferral.reason.as_deref())
+        })
+        .map(|deferral| deferral.event_id)
+        .collect();
+    let selectable_events: Vec<&InboxEvent> = recovered
+        .iter()
+        .filter(|event| {
+            !state.store.is_direct_native_tool_result(event)
+                || explicit_prior_deferrals.contains(&event.event_id)
+        })
+        .collect();
+    prompt.text.push_str(&selectable_events_prompt(selectable_events.iter().map(|event| {
         (
             event.event_id,
             prior.iter().find(|prior| prior.event_id == event.event_id),
