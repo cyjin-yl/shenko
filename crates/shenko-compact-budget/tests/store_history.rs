@@ -220,20 +220,10 @@ fn adopt_prepared_batches_model_step_reads() {
         }));
     }
 
-    // A committed raw history: the eight assistant facts, then user events.
+    // A committed raw history: user events first, then the eight assistant
+    // facts last so they fall inside the recent tail BudgetCompact keeps.
     let mut batch = WriteBatch::new();
     let mut seq = 0i64;
-    for (index, event_id) in assistant_ids.iter().enumerate() {
-        batch.session_event_upserts.push(RawSessionEvent {
-            event_id: *event_id,
-            session_id: session,
-            seq,
-            event_type: "assistant".into(),
-            role: "assistant".into(),
-            data: serde_json::to_string(&assistant_data[index]).unwrap(),
-        });
-        seq += 1;
-    }
     for index in 0..40 {
         batch.session_event_upserts.push(RawSessionEvent {
             event_id: EntityId::new(),
@@ -242,6 +232,17 @@ fn adopt_prepared_batches_model_step_reads() {
             event_type: "user".into(),
             role: "user".into(),
             data: serde_json::json!({"v": 1, "text": format!("question {index}")}).to_string(),
+        });
+        seq += 1;
+    }
+    for (index, event_id) in assistant_ids.iter().enumerate() {
+        batch.session_event_upserts.push(RawSessionEvent {
+            event_id: *event_id,
+            session_id: session,
+            seq,
+            event_type: "assistant".into(),
+            role: "assistant".into(),
+            data: serde_json::to_string(&assistant_data[index]).unwrap(),
         });
         seq += 1;
     }

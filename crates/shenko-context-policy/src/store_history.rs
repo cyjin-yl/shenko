@@ -895,7 +895,10 @@ impl HistorySource for StoreHistory {
         let payload_refs: Vec<&Payload> = payloads.iter().collect();
         let facts = self.facts_for(&event_refs, &payload_refs)?;
         events.into_iter().zip(payloads)
-            .map(|(event, payload)| self.item_with(event, payload, &facts))
+            .map(|(event, payload)| {
+                crate::preparation::check_preparation()?;
+                self.item_with(event, payload, &facts)
+            })
             .collect()
     }
 
@@ -912,7 +915,7 @@ impl HistorySource for StoreHistory {
         if event_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut events = self.store
+        let events = self.store
             .branch_history_events(self.session_id, event_ids)
             .map_err(storage)?;
         let mut payloads = HashMap::with_capacity(events.len());
@@ -922,10 +925,16 @@ impl HistorySource for StoreHistory {
         let event_refs: Vec<&StoredSessionEvent> = events.values().collect();
         let payload_refs: Vec<&Payload> = payloads.values().collect();
         let facts = self.facts_for(&event_refs, &payload_refs)?;
+        // Build each unique item once so repeated requested ids all resolve to
+        // the same event instead of consuming it on the first lookup.
+        let mut items = HashMap::with_capacity(events.len());
+        for (id, event) in events {
+            let payload = payloads.remove(&id).ok_or_else(|| storage("batch history payload missing"))?;
+            items.insert(id, self.item_with(event, payload, &facts)?);
+        }
         event_ids.iter().map(|id| {
-            let Some(event) = events.remove(id) else { return Ok::<_, StorageError>(None); };
-            let payload = payloads.remove(id).ok_or_else(|| storage("batch history payload missing"))?;
-            Ok(Some(self.item_with(event, payload, &facts)?))
+            crate::preparation::check_preparation()?;
+            Ok::<_, StorageError>(items.get(id).cloned())
         }).collect()
     }
 
