@@ -184,7 +184,7 @@ pub fn wakeup_rule_note(quiet: bool, filter: Option<&WakeFilter>) -> String {
         return "这次没开 quiet，你不会静下来，会照常接着想；condition 只是写给自己的备忘，不会自动匹配唤醒。如果想安静歇一会儿、只按条件被叫醒，把 quiet 设为 true，按需要加上 wake_filter。".to_owned();
     }
     match effective {
-        None => "已经帮你静下来了（quiet=true），没设额外的 wake_filter 过滤：只要有新的未处理消息就会叫醒你（运行出错也会叫醒），到了 max_wait_secs 到点必醒。condition 只是写给自己的备忘，不会自动匹配；如果只想被特定会话、私聊或 @你 的消息叫醒，可以传 wake_filter（mentions_only / include_chat_ids / exclude_chat_ids / sources）。".to_owned(),
+        None => "已经帮你静下来了（quiet=true），没设额外的 wake_filter 过滤：只要有新的未处理消息就会叫醒你（运行出错也会叫醒），到了 max_wait_secs 到点必醒。这份安静一直管到这次等待结束：醒来读完消息、没有别的事，就自动接着安静，不用再说一遍；不想安静了用 end。condition 只是写给自己的备忘，不会自动匹配；如果只想被特定会话、私聊或 @你 的消息叫醒，可以传 wake_filter（mentions_only / include_chat_ids / exclude_chat_ids / sources）。".to_owned(),
         Some(f) => {
             let mut parts = Vec::new();
             if f.mentions_only {
@@ -199,7 +199,7 @@ pub fn wakeup_rule_note(quiet: bool, filter: Option<&WakeFilter>) -> String {
             if !f.sources.is_empty() {
                 parts.push(format!("sources={:?}（仅列出的 inbox source 叫醒）", f.sources));
             }
-            format!("已经帮你静下来了（quiet=true），按你设的 wake_filter 过滤：{}。几个条件同时满足才会叫醒，exclude 优先；信息不全的消息保险起见还是会叫醒你，运行出错或到了 max_wait_secs 也一定会醒，不会睡过头。condition 只是写给自己的备忘，不会自动匹配。", parts.join("；"))
+            format!("已经帮你静下来了（quiet=true），按你设的 wake_filter 过滤：{}。几个条件同时满足才会叫醒，exclude 优先；信息不全的消息保险起见还是会叫醒你，运行出错或到了 max_wait_secs 也一定会醒，不会睡过头。这份安静一直管到这次等待结束：醒来读完消息、没有别的事，就自动接着安静，不用再说一遍；不想安静了用 end。condition 只是写给自己的备忘，不会自动匹配。", parts.join("；"))
         }
     }
 }

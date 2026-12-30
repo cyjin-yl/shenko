@@ -1146,7 +1146,9 @@ pub struct SubjectLoopState {
     /// the subject reads the latest adopted `shenko.subject/constitution_mode`
     /// configuration from Store and defaults to `Auto`.
     pub(super) constitution_mode: Option<ConstitutionProjectionMode>,
-    /// Set by a committed step that chose to be quiet, for that wait only.
+    /// The wait the subject chose to be quiet in; it holds until that wait ends.
+    pub(super) quiet_wait: Option<EntityId>,
+    /// Set while it is actually quiet, by the committed step that settled.
     pub(super) quiet: Option<crate::own_time::Quiet>,
 }
 
@@ -1256,6 +1258,7 @@ impl SubjectLoopState {
             context_preparer_shutdown_wait: std::time::Duration::from_millis(500),
             recent_rounds: crate::own_time::RecentRounds::default(),
             constitution_mode: None,
+            quiet_wait: None,
             quiet: None,
         };
         state.refresh_contributions()?;
@@ -2587,10 +2590,6 @@ pub(super) fn append_step_context(
     }
 
     prompt.finish_section("留意变动反馈", "Store · semantic_wait_receipt");
-    if let Some(text) = state.recent_rounds.text(chrono::Utc::now()) {
-        prompt.text.push_str(&text);
-    }
-    prompt.finish_section("最近的时间", "SubjectLoopState · recent_rounds");
 
     // Once per committed window, when the observed pressure crosses the
     // installed notes strategy's own threshold. This is a capability
@@ -4488,9 +4487,10 @@ async fn execute_step_with_hooks(
             state.semantic_wait = store.semantic_wait(state.agent_id)?;
             state.semantic_wait_receipt = store.semantic_wait_receipt(step_id)?;
             let now = chrono::Utc::now();
-            state.recent_rounds.record(now, input.events.is_empty() && crate::own_time::only_waited(&decision.output));
+            state.recent_rounds.record(now, crate::own_time::Round::of(&decision.output, &input.events));
+            state.quiet_wait = crate::own_time::quiet_wait(state.quiet_wait, state.semantic_wait.as_ref(), &decision.output);
             state.quiet = state.semantic_wait.as_ref()
-                .filter(|wait| wait.is_active() && crate::own_time::chose_quiet(&decision.output))
+                .filter(|wait| state.quiet_wait == Some(wait.wait_id) && crate::own_time::settles(&decision.output))
                 .map(|wait| crate::own_time::Quiet::until(wait, input.context.source.leaf_seq, now));
 
             // Read our committed receipt, not latest profile. Its revision and

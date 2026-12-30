@@ -6,6 +6,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use shenko_context_policy::{HistoryItem, ItemKind, Projected};
 use shenko_types::error::ShenkoError;
 use shenko_types::ids::EntityId;
+use shenko_types::inbox::InboxEvent;
 use shenko_types::output::{OutputAction, ParsedOutput};
 use shenko_types::subject::{SemanticWait, SemanticWaitChange, SemanticWaitStatus};
 
@@ -17,16 +18,38 @@ const RECENT_HOURS: i64 = 3;
 const ENDED_MENTION_MINUTES: i64 = 10;
 /// Fewer rounds than this are a pause between two things, not a habit.
 const NOTICEABLE_ROUNDS: usize = 10;
+/// A round that says no more than this next to its wait had nothing on its mind.
+const SHORT_CHARS: usize = 200;
 /// One look at the store while quiet.
 const LOOK_MS: u64 = 2_000;
 
-/// The rounds of the last hours: when, and whether nothing was done in it.
+/// What one round came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Round {
+    Acted,
+    /// Nothing new, and it only waited.
+    Waited,
+    /// It read something new and went on waiting.
+    ReadAndWaited,
+}
+
+impl Round {
+    pub(super) fn of(output: &ParsedOutput, events: &[InboxEvent]) -> Self {
+        // The web conversation is answered in the visible text itself.
+        let answered = !output.text.trim().is_empty() && events.iter().any(|event| event.source == "web_ui");
+        if answered || !only_waited(output) { Self::Acted }
+        else if events.is_empty() { Self::Waited }
+        else { Self::ReadAndWaited }
+    }
+}
+
+/// The rounds of the last hours: when, and what each came to.
 #[derive(Default)]
-pub(super) struct RecentRounds(VecDeque<(DateTime<Utc>, bool)>);
+pub(super) struct RecentRounds(VecDeque<(DateTime<Utc>, Round)>);
 
 impl RecentRounds {
-    pub(super) fn record(&mut self, now: DateTime<Utc>, only_waited: bool) {
-        self.0.push_back((now, only_waited));
+    pub(super) fn record(&mut self, now: DateTime<Utc>, round: Round) {
+        self.0.push_back((now, round));
         while self.0.front().is_some_and(|(at, _)| now - *at > TimeDelta::hours(RECENT_HOURS)) {
             self.0.pop_front();
         }
@@ -37,10 +60,14 @@ impl RecentRounds {
     /// to see how long it has been doing so.
     pub(super) fn text(&self, now: DateTime<Utc>) -> Option<String> {
         let recent = || self.0.iter().filter(|(at, _)| now - *at <= TimeDelta::hours(RECENT_HOURS));
-        let (total, waited) = (recent().count(), recent().filter(|(_, waited)| *waited).count());
+        let count = |kind| recent().filter(|(_, round)| *round == kind).count();
+        let (total, waited, read) = (recent().count(), count(Round::Waited), count(Round::ReadAndWaited));
         let (first, _) = recent().next()?;
-        (waited >= NOTICEABLE_ROUNDS && waited * 2 >= total).then(|| format!(
-            "\n\n从 {}（UTC）到现在，你想了 {total} 轮，其中 {waited} 轮除了继续等待没有做别的。\n", first.format("%H:%M")))
+        let idle = waited + read;
+        (idle >= NOTICEABLE_ROUNDS && idle * 2 >= total).then(|| {
+            let read = if read == 0 { String::new() } else { format!("，另外 {read} 轮读了新消息就接着等") };
+            format!("\n\n从 {}（UTC）到现在，你想了 {total} 轮，其中 {waited} 轮除了继续等待没有做别的{read}。\n", first.format("%H:%M"))
+        })
     }
 }
 
@@ -53,7 +80,6 @@ fn request_of(item: &HistoryItem) -> Option<EntityId> {
 /// newest of them and a count. A model continues what its history shows most
 /// often; the raw rows stay readable. A round with more to say is kept.
 pub(super) fn fold_repeated_waiting(projection: Vec<Projected>, fresh: &[EntityId]) -> Vec<Projected> {
-    const SHORT_CHARS: usize = 200;
     // Per request: it continued a wait, and it did nothing else worth keeping.
     let mut rounds = HashMap::<EntityId, (bool, bool)>::new();
     for projected in &projection {
@@ -102,14 +128,30 @@ pub(super) fn fold_repeated_waiting(projection: Vec<Projected>, fresh: &[EntityI
     folded
 }
 
-/// No action at all, or only the word that an open wait goes on.
-pub(super) fn only_waited(output: &ParsedOutput) -> bool {
+/// No action at all, or only the word that an open wait goes on and what
+/// became of the messages it read.
+fn only_waited(output: &ParsedOutput) -> bool {
     output.controls.iter().all(|control| matches!(&control.action,
-        OutputAction::SemanticWait { change: SemanticWaitChange::Continue { .. }, .. }))
+        OutputAction::SemanticWait { change: SemanticWaitChange::Continue { .. }, .. } | OutputAction::Dispose { .. }))
 }
 
-pub(super) fn chose_quiet(output: &ParsedOutput) -> bool {
+fn chose_quiet(output: &ParsedOutput) -> bool {
     output.controls.iter().any(|control| matches!(&control.action, OutputAction::SemanticWait { quiet: true, .. }))
+}
+
+/// The wait the subject wants quiet in after this round. Choosing it once holds
+/// for that whole wait: being woken to read something does not undo it.
+pub(super) fn quiet_wait(
+    earlier: Option<EntityId>, wait: Option<&SemanticWait>, output: &ParsedOutput,
+) -> Option<EntityId> {
+    let wait = wait.filter(|wait| wait.is_active())?.wait_id;
+    (chose_quiet(output) || earlier == Some(wait)).then_some(wait)
+}
+
+/// Whether the quiet begins (again) right after this round. A round that acted
+/// or had more on its mind is followed by another thought first.
+pub(super) fn settles(output: &ParsedOutput) -> bool {
+    chose_quiet(output) || only_waited(output) && output.text.chars().count() <= SHORT_CHARS
 }
 
 pub(super) fn wait_text(wait: &SemanticWait, now: DateTime<Utc>) -> String {
@@ -137,7 +179,7 @@ pub(super) fn wait_text(wait: &SemanticWait, now: DateTime<Utc>) -> String {
     }
 }
 
-/// The quiet one committed step chose. It lives in this process only: after a
+/// The quiet the subject chose for one wait, from the round it settles in. It lives in this process only: after a
 /// restart the subject is simply awake.
 pub(super) struct Quiet {
     since: DateTime<Utc>,
@@ -184,10 +226,10 @@ mod tests {
         let start = Utc::now();
         let at = |minute: i64| start + TimeDelta::minutes(minute);
         let mut rounds = RecentRounds::default();
-        for minute in 0..9 { rounds.record(at(minute), true); }
+        for minute in 0..9 { rounds.record(at(minute), if minute < 6 { Round::Waited } else { Round::ReadAndWaited }); }
         assert_eq!(rounds.text(at(9)), None);
-        for minute in 9..12 { rounds.record(at(minute), minute != 10); }
-        assert!(rounds.text(at(12)).unwrap().contains("你想了 12 轮，其中 11 轮除了继续等待没有做别的"));
+        for minute in 9..12 { rounds.record(at(minute), if minute == 10 { Round::Acted } else { Round::Waited }); }
+        assert!(rounds.text(at(12)).unwrap().contains("你想了 12 轮，其中 8 轮除了继续等待没有做别的，另外 3 轮读了新消息就接着等。"));
         // Everything old enough falls out, also without a new round.
         assert_eq!(rounds.text(at(200)), None);
     }
