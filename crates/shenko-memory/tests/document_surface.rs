@@ -733,7 +733,7 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
     let twin = format!("knowledge/personal/note/{}.md", moved.entry_id);
     fixture.write_worktree(&twin, b"twin")?;
     fixture.git(&["add", "--", &twin])?;
-    fixture.git(&["commit", "-q", "-m", "twin"])?;
+    fixture.git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "twin"])?;
 
     let outcome = fixture.documents.write_pages(agent, fixture.branch)?;
     assert_eq!((outcome.written, outcome.removed, outcome.failed), (3, 0, 0));
@@ -795,6 +795,27 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
     assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.failed, 0);
     assert!(!page(&held)?.is_some_and(|text| text.contains("写不进去也不能丢")));
     assert!(page("people/小红.md")?.is_some_and(|text| text.contains("五月") && !text.contains("三月")));
+
+    // The first page of a pair empties and goes; what the second holds stays
+    // when the page grows again.
+    let long = |name: &str| {
+        let mut entry = MemoryEntry::new(agent, format!("{name}{}", "长".repeat(7_000)));
+        entry.git_path = Some("people/小蓝.md".into());
+        entry
+    };
+    let (mut one, two) = (long("一"), long("二"));
+    fixture.store.insert_memory_entry(&one)?;
+    fixture.documents.write_pages(agent, fixture.branch)?;
+    fixture.store.insert_memory_entry(&two)?;
+    fixture.documents.write_pages(agent, fixture.branch)?;
+    one.deleted = true;
+    fixture.store.insert_memory_entry(&one)?;
+    fixture.documents.write_pages(agent, fixture.branch)?;
+    assert!(page("people/小蓝.md")?.is_none() && page("people/小蓝-2.md")?.is_some());
+    fixture.store.insert_memory_entry(&long("三"))?;
+    fixture.store.insert_memory_entry(&long("四"))?;
+    assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.failed, 0);
+    assert!(page("people/小蓝-2.md")?.is_some_and(|text| text.contains("二长")));
 
     // What the subject wrote over an old file stays when its note is forgotten.
     let mut own = MemoryEntry::new(agent, "最初的说法");

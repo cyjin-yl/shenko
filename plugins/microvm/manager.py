@@ -649,13 +649,14 @@ class MicroVmManager:
             vm["last_note"] = "process survived SIGKILL" if still_alive else "stopped cleanly"
             state["vms"][vm_name] = vm
             self._save_vms(state)
+            if not still_alive:  # before a waiting start can mount it again
+                self._detach_work(vm_name)
 
         self._record_activity(vm_name, "stop", "stopped" if not still_alive else "still_running")
         with contextlib.suppress(Exception):
             self.sync_subject_home()
         if still_alive:
             raise MicroVmError(f"VM {vm_name!r} (pid {pid}) did not terminate")
-        self._detach_work(vm_name)
         return {"outcome": "stopped", "vm": vm_name}
 
     def _work_status(self, vm: dict[str, Any]) -> dict[str, Any]:

@@ -1588,7 +1588,7 @@ impl Store {
             stmt.query_map(
                 params![
                     agent_id.to_string(),
-                    limit.clamp(1, 4096) as i64,
+                    i64::try_from(limit.max(1)).unwrap_or(i64::MAX),
                     due_at_ms,
                 ],
                 |row| row.get::<_, String>(0),

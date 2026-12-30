@@ -263,6 +263,16 @@ class Workspaces:
         known = self._load().get(vm)
         if known is None:
             raise WorkspaceError(f"VM {vm!r} has no versioned /work; install the engine and start the VM")
+        if new := known.get("switching"):
+            # A rollback ended before it could write down which branch it left mounted.
+            if self._mounted(vm):
+                try:
+                    self._run("workspace", "commit", f"host:{vm}-{new}", "-m", AUTO_LABEL)
+                    known["branch"] = new
+                except WorkspaceError:
+                    self._run("workspace", "commit", f"host:{vm}-{known['branch']}", "-m", AUTO_LABEL)
+            del known["switching"]
+            write_json(self.state_path, {**self._load(), vm: known})
         return known
 
     def _commit(self, vm: str, label: str) -> dict[str, Any]:
@@ -351,8 +361,8 @@ class Workspaces:
     def rollback(self, vm: str, commit: str) -> dict[str, Any]:
         """Put `/work` back to a commit. What is there now is committed first."""
         with file_lock(self.lock_path):
+            known, mount_name = self._known(vm), self._mount_name(vm)
             state = self._load()
-            known = self._known(vm)
             mounted = self._mounted(vm)
             left = self._commit(vm, "before rollback")["commit"] if mounted else None
             new = f"b{len(known['branches']) + 1}-{secrets.token_hex(2)}"
@@ -367,15 +377,15 @@ class Workspaces:
                 raise WorkspaceError(f"VM {vm!r} has no commit {commit!r}")
             # Named from here on, also when the switch below does not happen.
             known["branches"].append(new)
-            state[vm] = known
+            state[vm] = {**known, "switching": new}
             write_json(self.state_path, state)
             if mounted:
                 try:
-                    self._run("workspace", "unmount", self._mount_name(vm))
+                    self._run("workspace", "unmount", mount_name)
                 except WorkspaceError as error:
                     raise WorkspaceError(f"nothing changed: a file in /work is still open. {error}") from error
                 self._mount_instead(vm, new, known["branch"])
-            known["branch"] = new
+            state[vm] = {**known, "branch": new}
             write_json(self.state_path, state)
             return {"vm": vm, "commit": commit, "branch": new, "before": left}
 

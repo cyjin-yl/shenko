@@ -421,6 +421,21 @@ class MicroVmPluginTests(unittest.TestCase):
         works.commit_regular("box", True)
         self.assertEqual((tree / "a").read_text(), "two")
 
+        # It ends after the switch and before the new branch is written down.
+        write = workspace.write_json
+
+        def full(path, state):
+            if state["box"]["branch"] != works._load()["box"]["branch"]:
+                raise OSError(errno.ENOSPC, "disk full")
+            write(path, state)
+
+        with mock.patch.object(workspace, "write_json", full), self.assertRaises(OSError):
+            works.rollback("box", first["commit"])
+        works.commit_regular("box", True)
+        self.assertEqual((works.status("box")["last_error"], (tree / "a").read_text()), (None, "one"))
+        works.rollback("box", back["before"])
+        self.assertEqual((tree / "a").read_text(), "two")
+
         works.detach("box")
         works.commit_regular("box", True)  # an old look at the VM does not bring it back after a stop
         self.assertFalse(works._mounted("box"))

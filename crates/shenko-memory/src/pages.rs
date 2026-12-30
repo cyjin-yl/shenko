@@ -256,23 +256,29 @@ impl MemoryDocumentStore {
             if let Some(old) = replaced
                 && let Some((path, range)) =
                     texts.iter().find_map(|(path, text)| Some((path.clone(), find_note(text, &old)?)))
+                && let Some(text) = texts.get_mut(&path)
             {
-                if let Some(text) = texts.get_mut(&path) {
-                    let mut without = text.clone();
-                    without.replace_range(range.clone(), "");
-                    if without.len() + note.len() <= PAGE_BYTES || is_blank(&path, &without) {
-                        text.replace_range(range, &note);
-                        homes.push(path);
-                        continue;
-                    }
-                    // It outgrew its page and goes where a new note would.
-                    *text = without;
+                let mut without = text.clone();
+                without.replace_range(range.clone(), "");
+                if without.len() + note.len() <= PAGE_BYTES || is_blank(&path, &without) {
+                    text.replace_range(range, &note);
+                    homes.push(path);
+                    continue;
                 }
+                // It outgrew its page and goes where a new note would.
+                *text = without;
             }
             let mut path = part_path(page, part);
-            if texts.get(&path).is_some_and(|text| text.len() + note.len() > PAGE_BYTES) {
+            while texts.get(&path).is_some_and(|text| text.len() + note.len() > PAGE_BYTES) {
                 part += 1;
                 path = part_path(page, part);
+                // A page before it may be gone while this one still has notes.
+                if !texts.contains_key(&path)
+                    && let Some(text) = self.page_text(agent_id, &path)?
+                {
+                    before.insert(path.clone(), text.clone());
+                    texts.insert(path.clone(), text);
+                }
             }
             append(texts.entry(path.clone()).or_insert_with(|| page_title(&path)), &note);
             homes.push(path);

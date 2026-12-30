@@ -1249,6 +1249,17 @@ impl ConfigNamespaceHandler for ChannelsRuntimeNamespace {
 /// concrete memory backend schema.
 pub struct StoreGitMemoryViewProvider(pub Arc<Store>);
 
+/// A note as its page shows it now: the subject may have edited it there.
+fn as_on_its_page(mut note: shenko_store::MemoryEntry, passage: &shenko_store::MemorySection) -> shenko_store::MemoryEntry {
+    if let Some(page) = &passage.page {
+        note.git_path = Some(page.clone());
+        if !note.content.contains(&passage.text) && !passage.text.starts_with(note.content.trim()) {
+            note.content.clone_from(&passage.text);
+        }
+    }
+    note
+}
+
 fn page_item(section: shenko_store::MemorySection) -> MemoryViewItem {
     let page = section.page.unwrap_or_default();
     MemoryViewItem {
@@ -1312,7 +1323,7 @@ impl MemoryViewProvider for StoreGitMemoryViewProvider {
                     .into_iter()
                     .map(|hit| {
                         let note = hit.section.entry_id.map(|id| self.0.memory_entry(id)).transpose()?.flatten();
-                        Ok(note.ok_or(hit.section))
+                        Ok(note.map(|note| as_on_its_page(note, &hit.section)).ok_or(hit.section))
                     })
                     .collect::<Result<_>>()?,
             };

@@ -139,13 +139,15 @@ fn heading_entry(line: &str) -> Option<EntityId> {
     line.rsplit_once("<!-- ")?.1.strip_suffix(" -->")?.parse().ok()
 }
 
-/// Cut a page at its first and second level headings.
-fn split_page(path: &str, text: &str) -> Vec<MemorySection> {
+/// Cut a page at its first and second level headings. `note` gives the words of
+/// a note, so a heading inside them still belongs to the note.
+fn split_page(path: &str, text: &str, note: impl Fn(EntityId) -> Option<String>) -> Vec<MemorySection> {
     let body = text.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---\n")).map_or(text, |(_, body)| body);
     let mut sections = Vec::new();
     let mut heading = (String::new(), None);
     let mut passage = String::new();
     let mut fenced = false;
+    let (mut at, mut note_end) = (0, 0);
     let mut close = |heading: &(String, Option<EntityId>), passage: &mut String| {
         let text = passage.trim();
         if !text.is_empty() {
@@ -158,12 +160,23 @@ fn split_page(path: &str, text: &str) -> Vec<MemorySection> {
         }
         passage.clear();
     };
-    for line in body.lines() {
+    for line in body.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        let line = line.trim_end_matches(['\r', '\n']);
         fenced ^= line.trim_start().starts_with("```");
         let title = line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")).filter(|_| !fenced);
         if let Some(title) = title {
             close(&heading, &mut passage);
-            heading = (title.split("<!--").next().unwrap_or(title).trim().to_owned(), heading_entry(line));
+            let mut entry = heading_entry(line);
+            if start < note_end {
+                entry = entry.or(heading.1);
+            } else if let Some(words) = entry.and_then(&note) {
+                let rest = &body[at..];
+                let inside = rest.trim_start();
+                note_end = if inside.starts_with(words.trim()) { at + rest.len() - inside.len() + words.trim().len() } else { 0 };
+            }
+            heading = (title.split("<!--").next().unwrap_or(title).trim().to_owned(), entry);
             continue;
         }
         if line.trim().is_empty() && passage.chars().count() > SECTION_CHARS {
@@ -307,13 +320,14 @@ impl Store {
                     continue;
                 }
             };
+            let note = |id| self.memory_entry(id).ok().flatten().map(|entry| entry.content);
             let sections =
-                split_page(&document.path, &String::from_utf8_lossy(&bytes)).into_iter().map(Indexed::new).collect();
+                split_page(&document.path, &String::from_utf8_lossy(&bytes), note).into_iter().map(Indexed::new).collect();
             known.pages.insert(document.document_id, (document.path, document.digest, sections));
         }
         let mut hidden = HashSet::new();
         let mut waiting = HashSet::new();
-        for entry in self.entries_off_their_page(agent_id, None, 4096)? {
+        for entry in self.entries_off_their_page(agent_id, None, usize::MAX)? {
             if entry.deleted || entry.superseded_by.is_some() {
                 hidden.insert(entry.entry_id);
             } else {
@@ -344,10 +358,15 @@ mod tests {
         let page = format!(
             "---\ndocument_id: x\n---\n\n# 小明\n\n第一次见面在群里。\n\n## 2026-12-30 10:00 <!-- {id} -->\n\n他养了一只橘猫，叫年糕。\n\n```\n# 不是标题\n```\n\n## 工作\n\n在做 shenko 的浏览器插件。\n"
         );
-        let sections = split_page("people/小明.md", &page);
+        let sections = split_page("people/小明.md", &page, |_| None);
         assert_eq!(sections.iter().map(|one| one.heading.as_str()).collect::<Vec<_>>(), ["小明", "2026-12-30 10:00", "工作"]);
         assert_eq!(sections[1].entry_id, Some(id));
         assert!(sections[1].text.contains("# 不是标题"));
+
+        // A heading inside the note is the note's; one after it is the page's.
+        let page = format!("## 2026-12-30 10:00 <!-- {id} -->\n\n# 计划\n\n去海边。\n\n## 后来\n\n下雨了。\n");
+        let owners = split_page("a.md", &page, |_| Some("# 计划\n\n去海边。".into()));
+        assert_eq!(owners.iter().map(|one| one.entry_id).collect::<Vec<_>>(), [Some(id), None]);
 
         let indexed: Vec<Indexed> = sections.into_iter().map(Indexed::new).collect();
         let all: Vec<&Indexed> = indexed.iter().collect();
