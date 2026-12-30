@@ -1045,6 +1045,7 @@ impl ModelChildHandler {
     /// tasks: cancellation is not provider termination, and no callback is
     /// needed to reconstruct an original armed/unknown request after restart.
     pub fn new(store: Arc<Store>, broker: BrokerHandle, plugin_context: Context) -> Result<Self> {
+        let _phase = shenko_store::timing::Phase::new("start.child_history");
         let registry = plugin_context.try_service::<ContributionRegistry>().ok();
         let mut after = None;
         loop {
@@ -1053,9 +1054,14 @@ impl ModelChildHandler {
                 break;
             }
             // Every child step ever taken is read here, at every start.
-            store.cas.read_objects_ahead(page.iter().map(|operation| &operation.final_input_ref));
-            for operation in &page {
-                let attempt = store.external_operation_attempt(operation.operation_id)?;
+            let attempts = page.iter().map(|operation| store.external_operation_attempt(operation.operation_id))
+                .collect::<Result<Vec<_>, _>>()?;
+            let receipts = attempts.iter().filter_map(|attempt| attempt.final_receipt_id)
+                .map(|id| store.external_evidence(id)).collect::<Result<Vec<_>, _>>()?;
+            store.cas.read_objects_ahead(page.iter().map(|operation| &operation.final_input_ref)
+                .chain(attempts.iter().filter_map(|attempt| attempt.transport_ref.as_ref()))
+                .chain(receipts.iter().map(|receipt| &receipt.raw_ref)));
+            for (operation, attempt) in page.iter().zip(attempts) {
                 let step = read_step(&store, &operation.final_input_ref)?;
                 if let (Some(registry), Some(usage)) = (&registry, step.contribution_usage(operation.task_id, &operation.final_input_ref)?) {
                     registry.record_usage(usage)?;
