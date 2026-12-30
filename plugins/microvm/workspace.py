@@ -34,6 +34,7 @@ from typing import Any
 from config import file_lock, read_json, write_json
 
 COMMIT_SECONDS = 30
+HISTORY_ROWS = 30
 AUTO_LABEL = "auto"
 STORE = "work"
 
@@ -240,6 +241,9 @@ class Workspaces:
             self.errors.pop(vm, None)
             return self.share_dir(vm)
 
+    def names(self) -> list[str]:
+        return list(self._load())
+
     def _known(self, vm: str) -> dict[str, Any]:
         known = self._load().get(vm)
         if known is None:
@@ -254,15 +258,24 @@ class Workspaces:
         with file_lock(self.lock_path):
             if not self._mounted(vm):
                 raise WorkspaceError(f"/work of VM {vm!r} is not mounted; start the VM")
-            return {"vm": vm, **self._commit(vm, label or "saved")}
+            done = self._commit(vm, label or "saved")
+            if label and not done["changed"]:
+                # The regular commit was first. The label belongs to that one.
+                state = self._load()
+                state[vm].setdefault("labels", {})[done["commit"][:14]] = label
+                write_json(self.state_path, state)
+            return {"vm": vm, **done}
 
-    def commit_running(self, vm: str) -> None:
-        """The regular commit. Its failure is told in the status."""
+    def commit_regular(self, vm: str, running: bool) -> None:
+        """The regular commit. A folder whose VM has ended by itself is saved
+        too, for as long as it is mounted. A failure is told in the status."""
         try:
             with file_lock(self.lock_path):
                 if vm not in self._load():
                     return
                 if not self._mounted(vm):
+                    if not running:
+                        return
                     # The process ended under a running VM: back to the last commit.
                     self._mount(vm, self._known(vm)["branch"])
                 self._commit(vm, AUTO_LABEL)
@@ -276,21 +289,36 @@ class Workspaces:
                 self._commit(vm, AUTO_LABEL)
                 self._run("workspace", "unmount", self._mount_name(vm))
 
-    def history(self, vm: str) -> dict[str, Any]:
-        """Every branch with its commits, newest first. A rollback starts a new
-        branch, so what came after the chosen commit stays reachable."""
+    def history(self, vm: str, commit: str = "") -> dict[str, Any]:
+        """Every branch with its commits, newest first, or only what is at and
+        before `commit`. A rollback starts a new branch, so what came after the
+        chosen commit stays reachable."""
         with file_lock(self.lock_path):
             known = self._known(vm)
             branches = []
-            for name in reversed(known["branches"][-20:]):
-                listed = self._run("commit", "list", f"{STORE}/{vm}", name)
+            for name in reversed(known["branches"]):
+                try:
+                    listed = self._run("commit", "list", f"{STORE}/{vm}", name, "--limit", "1000",
+                                       *(["--at", commit] if commit else []))
+                except WorkspaceError as error:
+                    if commit and "NotFound" in str(error):
+                        continue
+                    raise
+                labels = known.get("labels", {})
+                found = [{"commit": item["commit"][:14],
+                          "label": labels.get(item["commit"][:14], item.get("message", ""))}
+                         for item in listed.get("items", [])]
+                shown, rest = found[:HISTORY_ROWS], found[HISTORY_ROWS:]
                 branches.append({
                     "branch": name,
                     "current": name == known["branch"],
                     "from": listed.get("forked_from"),
-                    "commits": [{"commit": item["commit"][:14], "label": item.get("message", "")}
-                                for item in listed.get("items", [])[:30]],
+                    "commits": shown,
+                    **({"older": rest[0]["commit"],
+                        "older_labelled": [item for item in rest if item["label"] != AUTO_LABEL]} if rest else {}),
                 })
+            if commit and not branches:
+                raise WorkspaceError(f"VM {vm!r} has no commit {commit!r}")
             return {"vm": vm, "branches": branches}
 
     def changes(self, vm: str, commit: str) -> dict[str, Any]:
@@ -379,13 +407,13 @@ class Workspaces:
                     "last_error": self.errors.get("engine") or self.errors.get("store")}
         known = self._load().get(vm)
         if known is None:
-            return {"versioned": False}
+            return {"versioned": False, "last_error": self.errors.get(vm)}
         return {"versioned": True, "guest_path": "/work", "branch": known["branch"],
                 "commits_every_seconds": COMMIT_SECONDS, "last_error": self.errors.get(vm)}
 
 
 class CommitLoop:
-    """Commits the folders of the running VMs until it is stopped."""
+    """Commits the mounted folders until it is stopped."""
 
     def __init__(self, workspaces: Workspaces, running, seconds: float = COMMIT_SECONDS):
         self.workspaces, self.running, self.seconds = workspaces, running, seconds
@@ -398,8 +426,9 @@ class CommitLoop:
             self.once()
 
     def once(self) -> None:
-        for vm in self.running():
-            self.workspaces.commit_running(vm)
+        running = set(self.running())
+        for vm in self.workspaces.names():
+            self.workspaces.commit_regular(vm, vm in running)
         try:
             self.workspaces.compact_when_due()
         except (WorkspaceError, OSError) as error:
