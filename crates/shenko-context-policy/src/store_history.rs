@@ -324,23 +324,27 @@ impl StoreHistory {
             let page = self.store.branch_history_call_page(self.session_id,
                 i64::try_from(from).map_err(storage)?, i64::try_from(through).map_err(storage)?, 512)
                 .map_err(storage)?;
+            let calls: Vec<_> = page.events.into_iter().map(|event| {
+                let payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
+                let binding = payload.intent_id.as_ref().or(payload.operation_id.as_ref())
+                    .and_then(|id| id.parse::<EntityId>().ok()).map(|id| id.to_string());
+                (event, payload, binding)
+            }).collect();
             let known = if rebuild {
                 let mut ranges: Vec<(EntityId, i64, i64)> = Vec::new();
-                for event in &page.events {
+                for (event, _, _) in &calls {
                     match ranges.last_mut() {
                         Some((scope, _, to)) if *scope == event.session_id => *to = event.seq,
                         _ => ranges.push((event.session_id, event.seq, event.seq)),
                     }
                 }
-                self.store.finished_calls(OUTCOME_RULES, &ranges).map_err(storage)?
+                let bindings: Vec<String> = calls.iter().filter_map(|(_, _, binding)| binding.clone()).collect();
+                self.store.finished_calls(OUTCOME_RULES, &ranges, &bindings).map_err(storage)?
             } else { FinishedCalls::default() };
-            for event in page.events {
+            for (event, mut payload, binding) in calls {
                 #[cfg(test)]
                 { index.call_rows_scanned += 1; }
-                let mut payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
                 let scope = event.session_id;
-                let binding = payload.intent_id.as_ref().or(payload.operation_id.as_ref())
-                    .and_then(|id| id.parse::<EntityId>().ok()).map(|id| id.to_string());
                 let outcome = match known.get(scope, event.seq, binding.as_deref()) {
                     Some(call) => (CallStatus::Executed { ok: call.ok }, call.operation_id.clone(), call.task_kind.clone()),
                     None => {
@@ -1036,8 +1040,8 @@ impl StoreWindowLog {
         Ok(None)
     }
 
-    /// The cut shows the notebook as it was then. The journal of this branch
-    /// has what the notebook became until the fork.
+    /// A carried cut shows the notebook as it was then. The journal of this
+    /// branch has what the notebook is now.
     fn show_current_note(&self, window: &mut CommittedWindow) -> Result<(), StorageError> {
         let Some(at) = window.entries.iter().position(|entry| matches!(entry, WindowEntry::Note { .. })) else { return Ok(()) };
         match StoreNotesJournal::new(Arc::clone(&self.store), self.scope_id).visible().map_err(storage)?
@@ -1171,6 +1175,7 @@ impl WindowLog for StoreWindowLog {
             return Ok(());
         }
         let mut next = current.rebound(generation_u64);
+        self.show_current_note(&mut next)?;
         WindowLedger::new(Arc::new(Self::new(Arc::clone(&self.store), self.scope_id))).bound_rebind(&current, &mut next)?;
         match self.store.rebind_context_model_generation(self.scope_id, current.id,
             i64::try_from(current.model_generation).map_err(storage)?, generation, profile_digest,
@@ -1912,12 +1917,14 @@ mod projection_index_tests {
             policy: crate::PolicyManifest::default(), entries: vec![written, entry.clone()],
             carried_calls: vec![], derivatives: vec![], cost: crate::CostReport::default(),
         }, &parent_history).unwrap();
+        notes.replace(1, "written after the cut", NoteSource::Tool).unwrap();
         for generation in 1..=6 { parent.rebind_model(generation, &format!("other tools {generation}")).unwrap(); }
         let kept = parent.head().unwrap();
-        assert_eq!((kept.entries, kept.covers_through), (cut.entries.clone(), Some(1)));
+        assert_eq!((&kept.entries[1..], kept.covers_through), (&cut.entries[1..], Some(1)));
+        assert!(matches!(&kept.entries[0], WindowEntry::Note { revision: 2, text, .. } if text == "written after the cut"));
         assert!(parent.all().unwrap().iter().skip(2).any(|window| !window.call_states_delta),
             "rebinds keep the limit on what a cold fold reads");
-        notes.clear(1).unwrap();
+        notes.clear(2).unwrap();
         let fork = store.fork_subject_branch(&head, BranchId(scope.0), "projection cache ancestry").unwrap();
         assert_eq!(fork.parent_history_leaf, Some(1));
         let first = StoreWindowLog::new(store.clone(), scope).head().unwrap();

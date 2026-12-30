@@ -766,6 +766,14 @@ impl CommittedWindow {
         self.entries.is_empty() && self.covers_through.is_none() && !self.call_states_delta
     }
 
+    /// Whether a strategy cut this window for this branch and binding. One
+    /// that a rebind or a fork carried on names the same strategy, but
+    /// nothing was prepared for the current input.
+    pub fn is_adopted(&self) -> bool {
+        self.policy_id.is_some() && self.generation > 0
+            && self.base.as_ref().is_some_and(|base| base.model_generation == self.model_generation)
+    }
+
     /// Pictures and their charge belong to the model that they were made
     /// for. Text, pointers and raw events read the same for every model.
     pub(crate) fn holds_images(&self) -> bool {
@@ -1127,10 +1135,12 @@ mod tests {
         let rebound = ledger.current().unwrap();
         assert_eq!((&rebound.entries, rebound.covers_through), (&head.entries, head.covers_through));
         assert_eq!((rebound.model_generation, rebound.call_states.len()), (1, 0));
+        assert!(head.is_adopted() && !rebound.is_adopted());
         assert_eq!(WindowLedger::new(log.clone()).baseline(&rebound).unwrap().states(), &observed(leaf()));
         let next = commit(&ledger, leaf());
         assert_eq!(ledger.baseline(&next).unwrap().states(), &observed(leaf()));
         assert_eq!(next.cost.reusable_prefix_tokens, 0, "new binding: nothing reusable");
+        assert!(next.is_adopted());
     }
 
     #[test]

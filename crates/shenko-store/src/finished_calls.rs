@@ -38,8 +38,8 @@ pub struct FinishedCall {
     pub task_kind: Option<String>,
 }
 
-/// Outcomes of a part of the history and the bindings that changed since the
-/// oldest of them was read, each with the clock of its last change.
+/// Outcomes of a part of the history and the clock of the last change of each
+/// binding in it.
 #[derive(Debug, Default)]
 pub struct FinishedCalls {
     calls: HashMap<(EntityId, i64), FinishedCall>,
@@ -56,8 +56,10 @@ impl FinishedCalls {
 
 impl Store {
     /// `rules` names the reader's way to derive an outcome; rows of another
-    /// one are ignored. `ranges` are inclusive.
-    pub fn finished_calls(&self, rules: u32, ranges: &[(EntityId, i64, i64)]) -> Result<FinishedCalls, ShenkoError> {
+    /// one are ignored. `ranges` are inclusive, `bindings` are those of the
+    /// calls in them.
+    pub fn finished_calls(&self, rules: u32, ranges: &[(EntityId, i64, i64)], bindings: &[String])
+        -> Result<FinishedCalls, ShenkoError> {
         let mut conn = self.ledger.conn.lock();
         let tx = conn.transaction().map_err(storage_error)?;
         let mut found = FinishedCalls::default();
@@ -75,11 +77,11 @@ impl Store {
                     found.calls.insert((call.session_id, call.seq), call);
                 }
             }
-            if let Some(oldest) = found.calls.values().map(|call| call.revision).min() {
-                let mut query = tx.prepare_cached(
-                    "SELECT binding_id, revision FROM context_execution_revisions WHERE revision>?1").map_err(storage_error)?;
-                found.changed = query.query_map([oldest], |row| Ok((row.get(0)?, row.get(1)?))).map_err(storage_error)?
-                    .collect::<rusqlite::Result<_>>().map_err(storage_error)?;
+            if !found.calls.is_empty() {
+                let mut query = tx.prepare_cached("SELECT binding_id, revision FROM context_execution_revisions
+                    WHERE binding_id IN (SELECT value FROM json_each(?1))").map_err(storage_error)?;
+                found.changed = query.query_map([serde_json::to_string(bindings)?], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(storage_error)?.collect::<rusqlite::Result<_>>().map_err(storage_error)?;
             }
         }
         tx.commit().map_err(storage_error)?;
@@ -140,12 +142,13 @@ mod tests {
         store.remember_finished_calls(1, &[call(1), call(2), call(9)]);
         store.ledger.conn.lock().execute_batch(
             "INSERT INTO context_execution_revisions(binding_id,revision) VALUES('same',5),('changed',6)").unwrap();
-        let known = store.finished_calls(1, &[(session_id, 1, 2)]).unwrap();
+        let bindings = ["same".to_owned(), "changed".to_owned()];
+        let known = store.finished_calls(1, &[(session_id, 1, 2)], &bindings).unwrap();
         assert_eq!(known.get(session_id, 1, Some("same")), Some(&call(1)));
         assert_eq!(known.get(session_id, 1, None), Some(&call(1)));
         assert_eq!(known.get(session_id, 2, Some("changed")), None);
         assert_eq!(known.get(session_id, 9, None), None, "outside the range");
-        assert_eq!(store.finished_calls(2, &[(session_id, 1, 2)]).unwrap().get(session_id, 1, None), None);
+        assert_eq!(store.finished_calls(2, &[(session_id, 1, 2)], &bindings).unwrap().get(session_id, 1, None), None);
         // A write that finds the database taken is given up; the store stays usable.
         store.ledger.conn.lock().busy_timeout(std::time::Duration::ZERO).unwrap();
         let other = rusqlite::Connection::open(root.join("shenko.db")).unwrap();
@@ -153,13 +156,13 @@ mod tests {
         store.remember_finished_calls(1, &[call(20)]);
         other.execute_batch("ROLLBACK").unwrap();
         store.remember_finished_calls(1, &[call(21)]);
-        let known = store.finished_calls(1, &[(session_id, 20, 21)]).unwrap();
+        let known = store.finished_calls(1, &[(session_id, 20, 21)], &[]).unwrap();
         assert_eq!((known.get(session_id, 20, None), known.get(session_id, 21, None)), (None, Some(&call(21))));
         // So is one that the database refuses.
         store.ledger.conn.lock().execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON local_finished_calls
             BEGIN SELECT RAISE(ABORT, 'refused'); END").unwrap();
         store.remember_finished_calls(1, &[call(22)]);
-        assert!(store.finished_calls(1, &[(session_id, 22, 22)]).unwrap().get(session_id, 22, None).is_none());
+        assert!(store.finished_calls(1, &[(session_id, 22, 22)], &[]).unwrap().get(session_id, 22, None).is_none());
         assert!(store.ledger.writer_is_open());
         store.commit(shenko_types::store::WriteBatch::new()).unwrap();
         drop(store);

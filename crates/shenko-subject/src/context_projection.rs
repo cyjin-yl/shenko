@@ -3246,7 +3246,7 @@ fn prepare_context_inner(
         None => (None, Vec::new(), Vec::new(), 0),
     };
     let mut selection = ContextSelection::Retained;
-    let mut adopted = switched && window.policy_id.is_some();
+    let mut adopted = switched && window.is_adopted();
     let mut trigger_at_entry = None;
     // A burst of large images can make the fresh input exceed the admitted
     // context by itself: the policy window replaces history but never the
