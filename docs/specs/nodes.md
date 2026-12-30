@@ -493,7 +493,12 @@ factual projection supplies no new physical send permit.
 The other admission boundaries, including S0 request arming, other native claims,
 model-child/quota and publication T1, other trusted-executor T1 and publication T2, still
 carry original plans rather than this canonical transition. Calling their
-ordinary code on another ledger is not deterministic replication. When a
+ordinary code on another ledger is not deterministic replication. On the ledger
+that made the plan, the selected primary commits an S1, an S0 request arming, a
+native claim or the recovery of running tasks from its original plan when that
+ledger still stands where the plan left it. The rows are those of a process that
+stopped just after the commit, and nothing leaves the Store: the armed request
+is settled as never sent, and the claimed task returns to the queue. When a
 chosen plan cannot be materialized, the selected local primary retains its
 original plan and predecessor evidence, exposes durable reconciliation debt,
 and enters an actual availability branch before starting fresh consumers. It
@@ -639,7 +644,7 @@ The first native claim from a locally materialized canonical S1, under quorum
 choice or the existing local availability authority, has a separately bounded
 typed implementation. Its new grant-path journey passed in the same `9b5a6cb` CI; no new
 execution evidence covers grant-free availability.
-The remaining replay work includes S0 request arming, other native claims,
+The remaining replay work includes S0 request arming and other native claims on another ledger,
 model-child/quota and publication T1, other trusted-executor T1 and publication
 T2. They still carry original plans rather than canonical transitions, and
 general authoritative task predecessors remain a separate gap. The

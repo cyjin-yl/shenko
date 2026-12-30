@@ -26,8 +26,13 @@ impl Fixture {
     }
     fn dispatched(explicit_attempt: bool) -> Result<(Self, Arc<Store>, EntityId, SubjectRequestAttempt)> {
         let (fixture, store, agent) = Self::seeded()?;
+        let request = Self::arm(&store, agent, explicit_attempt)?;
+        store.mark_subject_request_dispatched(request.request_id)?;
+        Ok((fixture, store, agent, request))
+    }
+    fn arm(store: &Arc<Store>, agent: EntityId, explicit_attempt: bool) -> Result<SubjectRequestAttempt> {
         let (head, mut step) = store.load_subject(agent)?;
-        let plan = crate::recovery_integration_tests::prepare_fixture_s0(&store, &head, &step);
+        let plan = crate::recovery_integration_tests::prepare_fixture_s0(store, &head, &step);
         let old_revision = step.record_revision;
         step.state = SubjectStepState::Preparing;
         step.input_plan_ref = Some(plan.clone());
@@ -45,8 +50,7 @@ impl Fixture {
         step.active_attempt_id = explicit_attempt.then_some(request.attempt_id);
         step.record_revision = old_revision.next();
         store.upsert_step_arming_request(&step, &head, old_revision, None, &request)?;
-        store.mark_subject_request_dispatched(request.request_id)?;
-        Ok((fixture, store, agent, request))
+        Ok(request)
     }
     fn open(&self) -> Result<Arc<Store>> {
         Ok(Arc::new(Store::open(self.0.join("shenko.db"), self.0.join("cas"))?))
@@ -1130,6 +1134,67 @@ fn chosen_interrupted_wait_releases_sealed_parent_after_crash() -> Result<()> {
     Ok(())
 }
 
+/// A process that stops between the choice of an action and its Store commit
+/// goes on in the same history: the start finishes what was chosen, sends
+/// nothing and leaves the task to be claimed again.
+#[test]
+fn chosen_action_is_finished_after_a_crash_without_a_branch() -> Result<()> {
+    const HELPER: &str = "SHENKO_CHOSEN_ACTION_CRASH_HELPER";
+    if let Some(path) = std::env::var_os(HELPER) {
+        let path = PathBuf::from(path);
+        let store = Arc::new(Store::open(path.join("shenko.db"), path.join("cas"))?);
+        let runtime = runtime(&path, &store)?;
+        let (action, agent, task): (String, EntityId, EntityId) = serde_json::from_slice(&std::fs::read(path.join("action"))?)?;
+        let claim = || store.claim_native_task(task, store.get_task(task)?.context("crash task missing")?.implementation_ref, false);
+        if action == "recover" { claim()?.context("claimed task")?; }
+        store.attach_commit_authority(Arc::new(ExitAfterChosen { inner: runtime }))?;
+        match action.as_str() {
+            "arm" => { Fixture::arm(&store, agent, true)?; }
+            "claim" => { claim()?; }
+            _ => { store.recover_native_tasks()?; }
+        }
+        anyhow::bail!("fault injection never reached a durable chosen action");
+    }
+    for action in ["arm", "claim", "recover"] {
+        let (fixture, store, agent) = Fixture::seeded()?;
+        let (task, event) = pending(&store, agent, None)?;
+        store.admit_native_task(&task, &event)?;
+        std::fs::write(fixture.0.join("action"), serde_json::to_vec(&(action, agent, task.task_id))?)?;
+        let (head, planned) = store.load_subject(agent)?;
+        drop(store);
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "runtime_authority::tests::chosen_action_is_finished_after_a_crash_without_a_branch", "--nocapture"])
+            .env(HELPER, &fixture.0).status()?;
+        assert_eq!(status.code(), Some(71), "{action}");
+        let store = fixture.open()?;
+        assert!(store.subject_request_attempts_for_step(agent, planned.step_id)?.is_empty());
+        // A write that fails stops this start and leaves the action to the next one.
+        let disk = rusqlite::Connection::open(fixture.0.join("shenko.db"))?;
+        disk.execute_batch("CREATE TRIGGER write_fails BEFORE INSERT ON control_materializations
+            BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;")?;
+        let failed = runtime(&fixture.0, &store).err().context("a failed write was swallowed")?;
+        assert!(format!("{failed:#}").contains("fixture write failure"), "{action}: {failed:#}");
+        assert_eq!(store.load_subject(agent)?.0.branch_id, head.branch_id, "{action}");
+        assert!(store.pending_control_reconciliations(agent)?.is_empty(), "{action}");
+        disk.execute_batch("DROP TRIGGER write_fails;")?;
+        drop(store);
+        let store = fixture.open()?;
+        let authority = runtime(&fixture.0, &store)?;
+        let (reopened, step) = store.load_subject(agent)?;
+        assert_eq!((reopened.branch_id, step.step_id), (head.branch_id, planned.step_id), "{action}");
+        assert!(store.pending_control_reconciliations(agent)?.is_empty(), "{action}");
+        let attempts = store.subject_request_attempts_for_step(agent, step.step_id)?;
+        assert_eq!(attempts.iter().map(|attempt| (Some(attempt.request_id), attempt.state)).collect::<Vec<_>>(),
+            if action == "arm" { vec![(step.active_request_id, SubjectRequestState::Armed)] } else { Vec::new() });
+        let current = store.get_task(task.task_id)?.context("task missing")?;
+        assert_eq!(matches!(current.state, TaskState::Running { .. }), action == "claim", "{action}");
+        assert_eq!(store.recover_native_tasks()?, usize::from(action == "claim"), "{action}");
+        assert!(store.claim_native_task(task.task_id, current.implementation_ref, false)?.is_some(), "{action}");
+        assert!(!authority.recover_before_consumers()?);
+    }
+    Ok(())
+}
+
 #[test]
 fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown() -> Result<()> {
     const HELPER: &str = "SHENKO_AUTHORITY_CRASH_HELPER";
@@ -1140,7 +1205,7 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
         store.attach_commit_authority(Arc::new(ExitAfterChosen { inner: runtime }))?;
         let task_id: EntityId = std::fs::read_to_string(path.join("task-id"))?.parse()?;
         let task = store.get_task(task_id)?.context("crash task missing")?;
-        store.claim_native_task(task_id, task.implementation_ref, false)?;
+        store.park_native_task(task_id, task.record_revision, "handler_failed", "no recovery from its plan", true)?;
         anyhow::bail!("fault injection never reached a durable chosen action");
     }
     let (fixture, store, agent, original_request) = Fixture::dispatched(true)?;

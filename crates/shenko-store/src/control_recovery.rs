@@ -1,5 +1,7 @@
 //! Preserve a chosen control action without inventing a foreign Store commit.
 //! Frozen S1, native T1/dispatch and native T2 may materialize their exact predecessor.
+//! On its own ledger, a chosen S1, request arming, native claim or recovery of
+//! running tasks is committed from its plan.
 //! Other unapplied actions remain evidence for reconciliation; no replay here
 //! grants permission to execute an external attempt.
 use anyhow::{Context as _, Result, ensure};
@@ -9,12 +11,12 @@ use shenko_types::{
     authority::{CommitAdmission, CommitAdmissionObject, CommitAuthorityGrant},
     commit::CommitRef,
     error::ShenkoError,
-    ids::EntityId,
+    ids::{EntityId, RecordRevision},
     inbox::{InboxEvent, InboxEventKind},
     object::{Digest, ObjectRef},
     operation::EffectStatus,
     subject::{SubjectBranchHead, SubjectStep},
-    task::TaskRecord,
+    task::{ImplementationRef, TaskRecord},
 };
 
 use crate::{ControlPredecessorEvidence, Store, authority::{admission_applied, admission_materialized}};
@@ -42,6 +44,38 @@ struct AdmissionEnvelope {
     action: serde_json::Value,
 }
 
+/// A chosen action that [`Store::finish_chosen_action`] commits from its plan.
+enum ChosenAction {
+    RequestArm(Box<RequestArm>),
+    NativeClaim { task_id: EntityId, implementation: ImplementationRef, settlement_only: bool },
+    TaskRecovery { snapshot: serde_json::Value },
+}
+
+#[derive(Deserialize)]
+struct RequestArm {
+    step: SubjectStep,
+    expected_head: SubjectBranchHead,
+    expected_revision: RecordRevision,
+    claim_send: Option<EntityId>,
+    attempt: crate::SubjectRequestAttempt,
+}
+
+impl ChosenAction {
+    fn read(action: &serde_json::Value) -> Option<Self> {
+        if action.get("transition_ref").is_some() { return None; }
+        match action["kind"].as_str()? {
+            "subject.request_arm" => RequestArm::deserialize(action).ok().map(|arm| Self::RequestArm(Box::new(arm))),
+            "native.claim" => Some(Self::NativeClaim {
+                task_id: EntityId::deserialize(&action["task_id"]).ok()?,
+                implementation: ImplementationRef::deserialize(&action["implementation"]).ok()?,
+                settlement_only: action["settlement_only"].as_bool()?,
+            }),
+            "native.recover_batch" => Some(Self::TaskRecovery { snapshot: action.get("snapshot")?.clone() }),
+            _ => None,
+        }
+    }
+}
+
 enum ReplayAction {
     NativeClaim,
     NativeArm,
@@ -51,6 +85,15 @@ enum ReplayAction {
 }
 
 impl AdmissionEnvelope {
+    fn verified(bytes: &[u8], admission: &CommitAdmission) -> Result<Self> {
+        ensure!(bytes.len() as u64 == admission.payload_ref.bytes
+            && Digest::blake3(bytes) == admission.payload_ref.digest,
+            "chosen control envelope differs from its identity");
+        let envelope: Self = serde_json::from_slice(bytes)?;
+        envelope.validate_identity(admission)?;
+        Ok(envelope)
+    }
+
     fn validate_identity(&self, admission: &CommitAdmission) -> Result<()> {
         ensure!(self.schema_version == 1 && self.kind == "store.control_admission"
             && self.head.agent_id == admission.subject_id
@@ -535,12 +578,7 @@ impl Store {
             return Ok(None);
         }
         // 由调用方核验排序日志的根对象，避免本地 CAS 副本掩盖日志证据损坏。
-        let bytes = load_root()?;
-        ensure!(bytes.len() as u64 == grant.admission.payload_ref.bytes
-            && Digest::blake3(&bytes) == grant.admission.payload_ref.digest,
-            "chosen control envelope differs from its identity");
-        let envelope: AdmissionEnvelope = serde_json::from_slice(&bytes)?;
-        envelope.validate_identity(&grant.admission)?;
+        let envelope = AdmissionEnvelope::verified(&load_root()?, &grant.admission)?;
         // 所有可重放动作种类（含无冻结结果的 native.claim）都走完整路径核验前驱。
         if envelope.replay_action().is_some() {
             return Ok(None);
@@ -552,6 +590,53 @@ impl Store {
             "selected-plan recovery unavailable",
             Some("full predecessor closure not read: no applicable replay path".into()))?;
         Ok(Some(ControlRecoveryOutcome::ReconciliationRequired))
+    }
+
+    /// Finish a chosen action on the ledger that planned it, for the kinds that
+    /// read nothing beyond the rows their commit compares with the live ones.
+    /// None of them has an effect outside this Store: the process that chose the
+    /// action stopped before it could go on, so the rows are those of a process
+    /// that stopped just after the commit.
+    ///
+    /// `false` leaves the action to the other recovery paths: it is of another
+    /// kind, its evidence is not readable here, or it no longer fits. A failed
+    /// write or a refused authority is an error, so that a later start tries
+    /// again instead of giving up the branch.
+    pub fn finish_chosen_action(
+        &self, grant: &CommitAuthorityGrant, load_root: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<bool> {
+        let Ok(envelope) = load_root().and_then(|bytes| AdmissionEnvelope::verified(&bytes, &grant.admission)) else {
+            return Ok(false);
+        };
+        if envelope.source_ledger_id != self.ledger.ledger_id() || !self.cas.object_exists(&envelope.predecessor_ref.digest) {
+            return Ok(false);
+        }
+        let Some(action) = ChosenAction::read(&envelope.action) else { return Ok(false) };
+        let reservation = self.reserve_recovered_admission(grant.clone(),
+            envelope.expected_tasks.clone(), envelope.expected_steps.clone())?;
+        let finished = reservation.with_mutation(&self.ledger, || match &action {
+            // The subject settles the armed request as never sent.
+            ChosenAction::RequestArm(arm) => {
+                self.try_upsert_step(&arm.step, &arm.expected_head, arm.expected_revision, arm.claim_send,
+                    Some(&arm.attempt), &reservation)?;
+                Ok(true)
+            }
+            // Recovery of running tasks puts the claimed one back in the queue.
+            ChosenAction::NativeClaim { task_id, implementation, settlement_only } =>
+                Ok(self.apply_native_claim(*task_id, implementation, *settlement_only, &reservation)?.is_some()),
+            ChosenAction::TaskRecovery { snapshot } => {
+                self.apply_native_recovery(snapshot, &reservation)?;
+                Ok(true)
+            }
+        }, local_storage_failure);
+        match finished {
+            Err(error) if !local_storage_failure(&error) && error.downcast_ref::<ShenkoError>().is_none_or(|error|
+                matches!(error, ShenkoError::Conflict(_) | ShenkoError::NotFound(_) | ShenkoError::ResnapshotRequired { .. })) => {
+                tracing::warn!(grant_id = %grant.grant_id, ?error, "chosen action no longer fits its ledger");
+                Ok(false)
+            }
+            finished => finished,
+        }
     }
 
     fn retain_control_reconciliation(

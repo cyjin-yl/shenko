@@ -232,6 +232,9 @@ impl RuntimeAuthority {
                 None if !allow_preparation && current_branch && store.control_reconciliation_retained(&grant)? => {
                     shenko_store::ControlRecoveryOutcome::ReconciliationRequired
                 }
+                None if allow_preparation && selected_here && current_branch
+                    && store.finish_chosen_action(&grant, || node.admission_envelope(&grant.admission.payload_ref))? =>
+                    shenko_store::ControlRecoveryOutcome::RecoveredOriginal,
                 None => match store.reconcile_unreplayable_control_admission(&grant,
                     || node.admission_envelope(&grant.admission.payload_ref)) {
                     Ok(Some(outcome)) => outcome,
