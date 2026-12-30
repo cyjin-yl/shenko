@@ -537,6 +537,19 @@ impl CommitAuthorityProvider for RuntimeAuthority {
     }
 
     fn action_unmaterialized(&self, grant: &CommitAuthorityGrant) {
+        // An orderly shutdown has already revoked fresh admissions and is
+        // joining every writer. While the Store writer is still healthy, a
+        // chosen action that did not land is a durable Node control-log fact
+        // the next Start reconstructs; requesting recovery here would only
+        // relabel the clean stop as a failure and exit 1. A closed writer is
+        // a storage failure that still requires reconstruction.
+        if self.shutdown_requested.load(Ordering::Acquire)
+            && self.store.upgrade().is_none_or(|store| store.ledger.writer_is_open())
+        {
+            tracing::debug!(grant_id = %grant.grant_id,
+                "chosen action unapplied during orderly shutdown; next start reconstructs it");
+            return;
+        }
         self.request_recovery(format!(
             "chosen action {} has no local applied marker",
             grant.grant_id

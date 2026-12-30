@@ -486,6 +486,81 @@ fn shutdown_after_claim_order_materializes_without_granting_execution() -> Resul
     Ok(())
 }
 
+/// An orderly host shutdown revokes admissions and joins writers, so a
+/// canonical S1 chosen before the stop but still unwinding cannot land. Its
+/// admission is already a durable Node control-log fact; settling the clean
+/// stop with the existing recovery request would only relabel it as a failure
+/// and exit 1. The stop must settle with exit 0 and leave the committed,
+/// unapplied choice for the next Start to reconstruct.
+#[test]
+fn orderly_shutdown_unapplied_s1_settles_clean_and_awaits_reconstruction() -> Result<()> {
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+    let (expected, committed, next) = prepared_fixture_step(&store, agent)?;
+    let (chosen, release) = pausing(&store, authority.clone(), PausePoint::AfterOrder)?;
+    let committing = std::thread::spawn({
+        let store = store.clone();
+        let expected = expected.clone();
+        move || store.commit_step_and_advance_head(&committed, &expected, next)
+    });
+    chosen.recv_timeout(Duration::from_secs(20))?;
+    let node = crate::node_sync::open_node(&fixture.0, &store)?;
+    let grant = node.committed_admissions(0)?.last().context("chosen canonical S1 missing")?.clone();
+    assert!(!store.control_admission_applied_here(&grant.admission)?,
+        "S1 applied locally before the orderly stop");
+    assert!(store.ledger.writer_is_open(), "S1 commit left the writer unhealthy");
+
+    authority.request_shutdown();
+    release.send(())?;
+    let error = committing.join().map_err(|_| anyhow::anyhow!("canonical writer panicked"))?
+        .err().context("S1 unexpectedly applied during orderly shutdown")?;
+    assert!(error.is_runtime_admission_closed_for(store.capabilities().incarnation), "{error:#}");
+
+    // The stop settles with exit 0; the committed-but-unapplied choice is
+    // reconstruction debt, not a failed stop.
+    authority.finish_result(Ok(()))
+        .context("orderly shutdown requested reconstruction and would exit 1")?;
+    let node = crate::node_sync::open_node(&fixture.0, &store)?;
+    assert!(node.committed_admissions(0)?.iter().any(|g| g.grant_id == grant.grant_id),
+        "chosen S1 missing from the durable Node log");
+    assert!(!store.control_admission_applied_here(&grant.admission)?,
+        "S1 unexpectedly applied locally after the orderly stop");
+    Ok(())
+}
+
+/// The durable, unapplied choice an orderly stop leaves behind is not lost:
+/// the next Start's recovery replays the committed S1 admission from its
+/// original bytes, so a clean exit 0 costs no work.
+#[test]
+fn orderly_shutdown_unapplied_s1_is_reconstructed_by_next_start() -> Result<()> {
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+    let (expected, committed, next) = prepared_fixture_step(&store, agent)?;
+    let (chosen, release) = pausing(&store, authority.clone(), PausePoint::AfterOrder)?;
+    let committing = std::thread::spawn({
+        let store = store.clone();
+        let expected = expected.clone();
+        move || store.commit_step_and_advance_head(&committed, &expected, next)
+    });
+    chosen.recv_timeout(Duration::from_secs(20))?;
+    let node = crate::node_sync::open_node(&fixture.0, &store)?;
+    let grant = node.committed_admissions(0)?.last().context("chosen canonical S1 missing")?.clone();
+    assert!(!store.control_admission_applied_here(&grant.admission)?);
+    authority.request_shutdown();
+    release.send(())?;
+    let error = committing.join().map_err(|_| anyhow::anyhow!("canonical writer panicked"))?
+        .err().context("S1 unexpectedly applied during orderly shutdown")?;
+    assert!(error.is_runtime_admission_closed_for(store.capabilities().incarnation), "{error:#}");
+    authority.finish_result(Ok(()))?;
+
+    // The next Start reconstructs the durable, unapplied choice.
+    let successor = fixture.open()?;
+    runtime(&fixture.0, &successor)?;
+    assert!(successor.control_admission_applied_here(&grant.admission)?,
+        "next start did not reconstruct the chosen S1");
+    Ok(())
+}
+
 #[test]
 fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     use shenko_store::child::{NATIVE_DISPATCH, NativeDispatchTransition};
