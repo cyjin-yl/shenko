@@ -200,6 +200,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             "created_seq",
             "updated_seq",
             "result_ref",
+            "dispatch_attempted",
         ],
         local_seq: None,
         kind: RowKind::SubjectIntent,

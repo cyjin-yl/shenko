@@ -22,7 +22,8 @@ use crate::store::{Store, StorePublication};
 
 use super::admission::{
     LOCAL_CONTROL_CLASSES, archive_membership_gaps, check_archive_membership,
-    memory_intent_binding_gaps, migrate_legacy_rows, validate_cognition_rows,
+    memory_intent_binding_gaps, migrate_dispatch_evidence_rows, migrate_legacy_rows,
+    validate_cognition_rows,
 };
 use super::memory::apply_memory_pairs;
 use super::peers::{record_conflict, record_origin};
@@ -150,6 +151,9 @@ impl Store {
         // Schema 6 changes required semantics, not the schema-5 columns.
         if manifest.schema < 5 {
             legacy_gaps = migrate_legacy_rows(&mut manifest);
+        }
+        if manifest.schema < crate::cognition_archive::DISPATCH_EVIDENCE_SCHEMA {
+            migrate_dispatch_evidence_rows(&mut manifest);
         }
         validate_cognition_rows(&manifest)?;
         self.validate_obligation_rows(&manifest.rows)?;

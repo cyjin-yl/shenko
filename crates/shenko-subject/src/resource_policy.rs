@@ -6,7 +6,7 @@ use shenko_broker::{
     broker::BrokerHandle,
     kv::{AllocationPreferenceError, AutomaticAllocationPreferences},
 };
-use shenko_store::{Store, intents::RESOURCE_SHARE_CONTRACT};
+use shenko_store::{Store, intents::{IntentDispatchEvidence, RESOURCE_SHARE_CONTRACT}};
 use shenko_types::{
     error::ShenkoError,
     subject::{PolicyIntent, PolicyKind, ResourceShareChange},
@@ -22,14 +22,14 @@ fn settle(
     intent: &shenko_store::intents::CommittedIntent,
     state: &str,
     result: String,
-    attempted: bool,
+    dispatch_evidence: IntentDispatchEvidence,
 ) -> Result<()> {
     store.settle_resource_policy_intent(
         intent.intent_id,
         intent.revision,
         state,
         &result,
-        attempted,
+        dispatch_evidence,
     )
 }
 
@@ -76,7 +76,7 @@ pub(crate) fn dispatch_ready_resource_policies(
                 &intent,
                 "blocked",
                 "resource-share payload identity or kind differs from its committed intent".into(),
-                false,
+                IntentDispatchEvidence::PreDispatchRefused,
             )?;
             dispatched += 1;
             continue;
@@ -88,13 +88,13 @@ pub(crate) fn dispatch_ready_resource_policies(
                 "blocked",
                 "resource-share intent has no typed preferences; prose is not executable policy"
                     .into(),
-                false,
+                IntentDispatchEvidence::PreDispatchRefused,
             )?;
             dispatched += 1;
             continue;
         };
         if let Err(reason) = change.validate() {
-            settle(store, &intent, "blocked", reason.to_string(), false)?;
+            settle(store, &intent, "blocked", reason.to_string(), IntentDispatchEvidence::PreDispatchRefused)?;
             dispatched += 1;
             continue;
         }
@@ -105,7 +105,7 @@ pub(crate) fn dispatch_ready_resource_policies(
                 "blocked",
                 "capability not installed: resource-share dispatch requires an inference broker"
                     .into(),
-                false,
+                IntentDispatchEvidence::Unbound,
             )?;
             dispatched += 1;
             continue;
@@ -123,7 +123,7 @@ pub(crate) fn dispatch_ready_resource_policies(
                     "resource-share target revision changed: expected {expected}, actual {}",
                     snapshot.revision
                 ),
-                false,
+                IntentDispatchEvidence::PreDispatchRefused,
             )?;
             dispatched += 1;
             continue;
@@ -168,23 +168,22 @@ pub(crate) fn dispatch_ready_resource_policies(
                     applied.preferences.children_rebuild_weight,
                     applied.applicable
                 );
-                settle(store, &intent, "settled", result, true)?;
+                settle(store, &intent, "settled", result, IntentDispatchEvidence::DispatchedRefused)?;
             }
             Some(Err(reason)) => {
-                settle(
-                    store,
-                    &intent,
-                    "blocked",
-                    format!("resource-share refused: {reason}"),
-                    true,
-                )?;
+                let (evidence, detail) = if reason.starts_with("resource-share target revision changed:") {
+                    (IntentDispatchEvidence::PreDispatchRefused, reason)
+                } else {
+                    (IntentDispatchEvidence::DispatchedRefused, format!("resource-share refused: {reason}"))
+                };
+                settle(store, &intent, "blocked", detail, evidence)?;
             }
             None => settle(
                 store,
                 &intent,
                 "blocked",
                 "resource-share remained contended across bounded CAS retries".into(),
-                true,
+                IntentDispatchEvidence::DispatchedRefused,
             )?,
         }
         dispatched += 1;

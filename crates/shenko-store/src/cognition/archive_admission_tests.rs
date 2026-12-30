@@ -650,3 +650,160 @@ fn native_seven_format_refusal_precedes_payload_and_store_publication() -> Resul
     }
     Ok(())
 }
+
+
+#[test]
+fn dispatched_blocked_subject_intent_preserves_evidence_through_archive() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("shenko-cognition-dispatch-{}", EntityId::new()));
+    fs::create_dir(&root)?;
+    let source = Store::open(root.join("source.db"), root.join("source-cas"))?;
+    let agent = EntityId::new();
+    let branch = shenko_types::ids::BranchId::new();
+    let step = EntityId::new();
+    let attempted_id = EntityId::new();
+    let pre_refused_id = EntityId::new();
+    let unbound_id = EntityId::new();
+    let payload = serde_json::json!({"op":"set_target","target":0.5}).to_string();
+    let step_rec = shenko_types::subject::SubjectStep {
+        step_id: step,
+        branch_id: branch.clone(),
+        step_no: 1,
+        expected_parent_commit: shenko_types::commit::CommitRef::new(source.ledger.ledger_id(), LedgerSeq(0)),
+        controller_epoch: shenko_types::ids::ControllerEpoch(1),
+        software_generation: shenko_types::ids::RuntimeGeneration::new("test"),
+        state: SubjectStepState::Committed,
+        input_plan_ref: None,
+        context_revision: None,
+        active_request_id: None,
+        active_attempt_id: None,
+        model_result_ref: None,
+        model_outcome_ref: None,
+        decision_ref: None,
+        commit_ref: None,
+        retry_reason_ref: None,
+        record_revision: shenko_types::ids::RecordRevision(1),
+        created_by_step_id: None,
+    };
+    let step_json = serde_json::to_string(&step_rec)?;
+    let dec_obj = source.cas.seal_object(b"{}", "application/json", "test", "raw", 1)?.object;
+    let dec = serde_json::to_string(&dec_obj)?;
+    {
+        let conn = source.ledger.conn.lock();
+        conn.execute(
+            "INSERT INTO subject_steps (step_id,branch_id,step_no,state,record_revision,data,updated_commit_seq,created_at)
+             VALUES (?1,?2,1,'committed',1,?3,1,'2026-12-30T00:00:00Z')",
+            rusqlite::params![step.to_string(), branch.0.to_string(), step_json],
+        )?;
+        conn.execute(
+            "INSERT INTO subject_intents (intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,revision,created_seq,updated_seq,result_ref,dispatch_attempted)
+             VALUES (?1,?2,?3,'policy',?4,?5,?6,'blocked',1,1,1,'resource-share refused: capacity locked',1)",
+            rusqlite::params![attempted_id.to_string(), step.to_string(), agent.to_string(), crate::intents::RESOURCE_SHARE_CONTRACT, payload, dec],
+        )?;
+        conn.execute(
+            "INSERT INTO subject_intents (intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,revision,created_seq,updated_seq,result_ref,dispatch_attempted)
+             VALUES (?1,?2,?3,'policy',?4,?5,?6,'blocked',1,2,2,'resource-share target revision changed: expected 0, actual 1',2)",
+            rusqlite::params![pre_refused_id.to_string(), step.to_string(), agent.to_string(), crate::intents::RESOURCE_SHARE_CONTRACT, payload, dec],
+        )?;
+        conn.execute(
+            "INSERT INTO subject_intents (intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,revision,created_seq,updated_seq,result_ref,dispatch_attempted)
+             VALUES (?1,?2,?3,'policy',?4,?5,?6,'blocked',1,3,3,'capability not installed: resource-share dispatch requires an inference broker',0)",
+            rusqlite::params![unbound_id.to_string(), step.to_string(), agent.to_string(), crate::intents::RESOURCE_SHARE_CONTRACT, payload, dec],
+        )?;
+    }
+
+    let export = source.export_cognition(&Default::default())?;
+    assert_eq!(export.manifest.schema, ARCHIVE_SCHEMA);
+    let mut bytes = Vec::new();
+    export.write_archive(&mut bytes)?;
+
+    // 1. Current schema (18) preserves all three dispatch_attempted classes across archive replication.
+    let receiver = Store::open(root.join("receiver.db"), root.join("receiver-cas"))?;
+    let imported = receiver.import_cognition_archive(&bytes[..], &CognitionImportOptions::default())?;
+    assert!(imported.ack(EntityId::new()).verified);
+    let unbound = receiver.unbound_subject_intents(agent, 16)?;
+    let pre_refused = receiver.pre_dispatch_refused_subject_intents(agent, &branch, 16)?;
+    let attempted = receiver.attempted_but_blocked_subject_intents(agent, &branch, 16)?;
+    assert_eq!(unbound.len(), 1);
+    assert_eq!(unbound[0].intent_id, unbound_id);
+    assert_eq!(pre_refused.len(), 1);
+    assert_eq!(pre_refused[0].intent_id, pre_refused_id);
+    assert_eq!(attempted.len(), 1);
+    assert_eq!(attempted[0].intent_id, attempted_id);
+    assert_eq!(attempted[0].result_ref.as_deref(), Some("resource-share refused: capacity locked"));
+
+    // 2. Legacy schema 17 (12-column subject_intents without dispatch_attempted)
+    //    preserves reliable resource-share refusal evidence on import while
+    //    keeping capability-missing rows unbound, and passes control-manifest validation.
+    let mut legacy = source.export_cognition(&Default::default())?;
+    legacy.manifest.schema = 17;
+    for row in &mut legacy.manifest.rows {
+        if row.table == "subject_intents" {
+            row.values.retain(|(name, _)| name != "dispatch_attempted");
+        }
+    }
+    legacy.manifest.fingerprint = fingerprint_of_manifest(&legacy.manifest);
+    receiver.validate_control_manifest(&legacy.manifest)?;
+    let mut legacy_bytes = Vec::new();
+    legacy.write_archive(&mut legacy_bytes)?;
+    let legacy_receiver = Store::open(root.join("legacy.db"), root.join("legacy-cas"))?;
+    let legacy_imported =
+        legacy_receiver.import_cognition_archive(&legacy_bytes[..], &CognitionImportOptions::default())?;
+    assert!(legacy_imported.ack(EntityId::new()).verified);
+    assert_eq!(legacy_receiver.unbound_subject_intents(agent, 16)?.len(), 1);
+    assert_eq!(legacy_receiver.unbound_subject_intents(agent, 16)?[0].intent_id, unbound_id);
+    assert_eq!(legacy_receiver.pre_dispatch_refused_subject_intents(agent, &branch, 16)?.len(), 1);
+    assert_eq!(legacy_receiver.pre_dispatch_refused_subject_intents(agent, &branch, 16)?[0].intent_id, pre_refused_id);
+    assert_eq!(legacy_receiver.attempted_but_blocked_subject_intents(agent, &branch, 16)?.len(), 1);
+    assert_eq!(legacy_receiver.attempted_but_blocked_subject_intents(agent, &branch, 16)?[0].intent_id, attempted_id);
+
+    // 3. Schema 17 carrying dispatch_attempted is refused fail-closed.
+    let mut invalid = export;
+    invalid.manifest.schema = 17;
+    invalid.manifest.fingerprint = fingerprint_of_manifest(&invalid.manifest);
+    let mut invalid_bytes = Vec::new();
+    invalid.write_archive(&mut invalid_bytes)?;
+    let rejected_receiver = Store::open(root.join("rejected.db"), root.join("rejected-cas"))?;
+    let err = rejected_receiver
+        .import_cognition_archive(&invalid_bytes[..], &CognitionImportOptions::default())
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("schema 17 carrying dispatch_attempted must fail closed"))?;
+    assert!(err.to_string().contains("subject_intents.dispatch_attempted"), "{err:#}");
+
+    // 4. Legacy DB migration (pre-#248 SQLite without dispatch_attempted column)
+    //    backfills reliable resource-share refusal evidence on open without
+    //    duplicating rows or inventing evidence for unknown rows.
+    drop(source);
+    let legacy_db = root.join("legacy-pre248.db");
+    let legacy_cas = root.join("legacy-pre248-cas");
+    std::fs::copy(root.join("source.db"), &legacy_db)?;
+    {
+        let conn = rusqlite::Connection::open(&legacy_db)?;
+        conn.execute_batch(
+            "CREATE TABLE subject_intents_pre248 (
+                intent_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+                kind TEXT NOT NULL, contract TEXT NOT NULL, payload TEXT NOT NULL,
+                decision_ref TEXT NOT NULL, state TEXT NOT NULL, owner TEXT,
+                revision INTEGER NOT NULL, created_seq INTEGER NOT NULL,
+                updated_seq INTEGER NOT NULL, result_ref TEXT
+            );
+            INSERT INTO subject_intents_pre248
+                (intent_id, step_id, agent_id, kind, contract, payload, decision_ref, state, owner, revision, created_seq, updated_seq, result_ref)
+            SELECT intent_id, step_id, agent_id, kind, contract, payload, decision_ref, state, owner, revision, created_seq, updated_seq, result_ref
+              FROM subject_intents;
+            DROP TABLE subject_intents;
+            ALTER TABLE subject_intents_pre248 RENAME TO subject_intents;"
+        )?;
+    }
+    let migrated = Store::open(legacy_db, legacy_cas)?;
+    let mig_unbound = migrated.unbound_subject_intents(agent, 16)?;
+    let mig_pre = migrated.pre_dispatch_refused_subject_intents(agent, &branch, 16)?;
+    let mig_attempted = migrated.attempted_but_blocked_subject_intents(agent, &branch, 16)?;
+    assert_eq!(mig_unbound.len(), 1);
+    assert_eq!(mig_unbound[0].intent_id, unbound_id);
+    assert_eq!(mig_pre.len(), 1);
+    assert_eq!(mig_pre[0].intent_id, pre_refused_id);
+    assert_eq!(mig_attempted.len(), 1);
+    assert_eq!(mig_attempted[0].intent_id, attempted_id);
+    assert_eq!(mig_attempted[0].result_ref.as_deref(), Some("resource-share refused: capacity locked"));
+    Ok(())
+}

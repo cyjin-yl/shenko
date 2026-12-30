@@ -133,6 +133,28 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         "dispatch_attempted",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    // Preserve reliable refusal evidence from pre-#248 databases while leaving
+    // capability-missing or ambiguous rows at 0 (unbound / unknown).
+    conn.execute(
+        "UPDATE subject_intents
+            SET dispatch_attempted = 1
+          WHERE state = 'blocked'
+            AND dispatch_attempted = 0
+            AND contract = ?1
+            AND result_ref LIKE 'resource-share refused:%'",
+        rusqlite::params![crate::intents::RESOURCE_SHARE_CONTRACT],
+    )?;
+    conn.execute(
+        "UPDATE subject_intents
+            SET dispatch_attempted = 2
+          WHERE state = 'blocked'
+            AND dispatch_attempted = 0
+            AND contract = ?1
+            AND (result_ref LIKE 'resource-share target revision changed:%'
+                 OR result_ref LIKE 'resource-share intent has no typed preferences%'
+                 OR result_ref LIKE 'resource-share payload identity or kind differs%')",
+        rusqlite::params![crate::intents::RESOURCE_SHARE_CONTRACT],
+    )?;
     conn.execute_batch(crate::capability::SCHEMA)?;
     // Step 4 (memory v3): open knowledge kinds separate from the operation
     // kind, provenance/applicability/confidence, supersession, Git knowledge

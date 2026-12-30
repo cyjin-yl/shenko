@@ -30,6 +30,54 @@ CREATE TABLE IF NOT EXISTS subject_dispatch_owner(singleton INTEGER PRIMARY KEY 
 "#;
 
 /// Automatic KV resource-share policy dispatched by the subject runtime.
+/// Distinguishes why a `subject_intents` row is `blocked` (#248):
+/// - `Unbound` (0): no bound dispatcher / capability not installed; never dispatched.
+/// - `DispatchedRefused` (1): dispatched to an executor/broker and refused after attempt.
+/// - `PreDispatchRefused` (2): bound executor rejected invalid payload or stale revision
+///   before applying any external mutation (tool is installed; no mutation occurred).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntentDispatchEvidence {
+    Unbound = 0,
+    DispatchedRefused = 1,
+    PreDispatchRefused = 2,
+}
+
+impl IntentDispatchEvidence {
+    pub const fn as_sql_i64(self) -> i64 {
+        self as i64
+    }
+
+    pub const fn as_archive_str(self) -> &'static str {
+        match self {
+            Self::Unbound => "0",
+            Self::DispatchedRefused => "1",
+            Self::PreDispatchRefused => "2",
+        }
+    }
+
+    /// Infer reliable dispatch evidence for legacy rows/archives that predate
+    /// the `dispatch_attempted` column. When evidence is absent or ambiguous,
+    /// stay conservative (`Unbound`) rather than inventing a refusal fact.
+    pub fn from_legacy_blocked(contract: &str, result_ref: Option<&str>) -> Self {
+        if contract != RESOURCE_SHARE_CONTRACT {
+            return Self::Unbound;
+        }
+        let Some(reason) = result_ref else {
+            return Self::Unbound;
+        };
+        if reason.starts_with("resource-share refused:") {
+            Self::DispatchedRefused
+        } else if reason.starts_with("resource-share target revision changed:")
+            || reason.starts_with("resource-share intent has no typed preferences")
+            || reason.starts_with("resource-share payload identity or kind differs")
+        {
+            Self::PreDispatchRefused
+        } else {
+            Self::Unbound
+        }
+    }
+}
+
 pub const RESOURCE_SHARE_CONTRACT: &str = "shenko.policy/resource-share/1";
 pub const TASK_CANCEL_CONTRACT: &str = "shenko.task-cancel/1";
 
@@ -1284,33 +1332,50 @@ impl Store {
             .collect()
     }
 
-    /// Intents this installation really dispatched and that did not take
-    /// effect. They are blocked for a concrete reason the dispatcher observed,
-    /// so they must never be projected as "never executed, external impact
-    /// unknown": the dispatch evidence and the refusal reason are the fact.
-    pub fn attempted_but_blocked_subject_intents(
+    /// Blocked intents on `branch` carrying the requested dispatch evidence
+    /// classification, ordered newest-first so older failures or other branches
+    /// cannot crowd out current branch receipts (#248).
+    pub fn blocked_subject_intents_for_branch(
         &self,
         agent_id: EntityId,
+        branch: &shenko_types::ids::BranchId,
+        evidence: IntentDispatchEvidence,
         limit: usize,
     ) -> Result<Vec<CommittedIntent>> {
         let limit = i64::try_from(limit)
-            .map_err(|_| anyhow::anyhow!("attempted intent limit is too large"))?;
+            .map_err(|_| anyhow::anyhow!("blocked intent limit is too large"))?;
         let c = self.ledger.conn.lock();
-        let mut q = c.prepare("SELECT intent_id,step_id,kind,contract,payload,state,owner,revision,result_ref FROM subject_intents WHERE agent_id=?1 AND state='blocked' AND dispatch_attempted=1 AND kind IN ('dialogue','policy','memory') ORDER BY created_seq,intent_id LIMIT ?2")?;
+        let mut q = c.prepare(
+            "SELECT i.intent_id,i.step_id,i.kind,i.contract,i.payload,i.state,i.owner,i.revision,i.result_ref
+             FROM subject_intents i
+             JOIN subject_steps s ON s.step_id=i.step_id
+             WHERE i.agent_id=?1 AND s.branch_id=?2 AND i.state='blocked'
+               AND i.dispatch_attempted=?3 AND i.kind IN ('dialogue','policy','memory')
+             ORDER BY i.updated_seq DESC, i.created_seq DESC, i.intent_id DESC
+             LIMIT ?4",
+        )?;
         let rows = q
-            .query_map(params![agent_id.to_string(), limit], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, u64>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                ))
-            })?
+            .query_map(
+                params![
+                    agent_id.to_string(),
+                    branch.0.to_string(),
+                    evidence.as_sql_i64(),
+                    limit
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, u64>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                    ))
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
             .map(
@@ -1321,6 +1386,38 @@ impl Store {
                 },
             )
             .collect()
+    }
+
+    /// Intents on `branch` this installation really dispatched and that did not
+    /// take effect, ordered newest-first.
+    pub fn attempted_but_blocked_subject_intents(
+        &self,
+        agent_id: EntityId,
+        branch: &shenko_types::ids::BranchId,
+        limit: usize,
+    ) -> Result<Vec<CommittedIntent>> {
+        self.blocked_subject_intents_for_branch(
+            agent_id,
+            branch,
+            IntentDispatchEvidence::DispatchedRefused,
+            limit,
+        )
+    }
+
+    /// Intents on `branch` whose installed dispatcher rejected invalid arguments
+    /// or a stale target revision before applying any external mutation.
+    pub fn pre_dispatch_refused_subject_intents(
+        &self,
+        agent_id: EntityId,
+        branch: &shenko_types::ids::BranchId,
+        limit: usize,
+    ) -> Result<Vec<CommittedIntent>> {
+        self.blocked_subject_intents_for_branch(
+            agent_id,
+            branch,
+            IntentDispatchEvidence::PreDispatchRefused,
+            limit,
+        )
     }
 
     pub fn settled_resource_policy_receipts(&self, branch: &shenko_types::ids::BranchId, limit: u32)
@@ -1434,7 +1531,7 @@ impl Store {
         expected_revision: u64,
         state: &str,
         result_ref: &str,
-        dispatch_attempted: bool,
+        dispatch_evidence: IntentDispatchEvidence,
     ) -> anyhow::Result<()> {
         if !matches!(state, "settled" | "blocked") {
             return Err(ShenkoError::conflict(
@@ -1461,7 +1558,7 @@ impl Store {
                         result_ref,
                         RESOURCE_SHARE_CONTRACT,
                         expected_revision,
-                        i64::from(dispatch_attempted)
+                        dispatch_evidence.as_sql_i64()
                     ],
                 )?;
                 if updated != 1 {

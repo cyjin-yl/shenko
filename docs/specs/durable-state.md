@@ -128,7 +128,7 @@ and it gets slower with every action.
 
 ## Cognition archive ([§5.4](nodes.md#spec-5-4)、[§36](durable-state.md#spec-36))
 
-`ARCHIVE_SCHEMA` is 17. Readers recognize exactly versions 2–7 and 10–17 and apply the
+`ARCHIVE_SCHEMA` is 18. Readers recognize exactly versions 2–7 and 10–18 (schema 18 adds `subject_intents.dispatch_attempted` so dispatched-but-refused intents keep their dispatch evidence across replication and archive recovery, while versions ≤17 default missing `dispatch_attempted` to `0`) and apply the
 original version's format and fact ownership before reporting recovery. Two
 historical writers independently used 7: one declares both `dialogue_endpoints`
 and `dialogue_messages`, the other both `subject_branch_forks` and
