@@ -351,6 +351,7 @@ impl NativeTaskHandler for BaselineHistoryHandler {
             }
             props.remove("conversation_id");
             props.remove("audience");
+            props.remove("account");
             props.remove("before_seq");
             props.remove("include_outbound");
         }

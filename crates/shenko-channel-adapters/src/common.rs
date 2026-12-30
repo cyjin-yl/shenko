@@ -38,6 +38,24 @@ pub enum QuotedAuthor<'a> {
     Other(&'a str),
 }
 
+/// How the owning connector determines whether a platform mention targets the
+/// bot itself.
+///
+/// Connectors whose mention IDs live in a different namespace from their
+/// application-level `account_scope` (such as Feishu, where `account_scope` is
+/// `feishu:<app_id>` while `mentions` carry user `open_id`s) must not compare
+/// mention IDs against the `account_scope` suffix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotMentionIdentity<'a> {
+    /// The connector normalizes self-mentions in `envelope.content.mentions`
+    /// to this exact identifier.
+    ResolvedId(&'a str),
+    /// Only an application-level account scope is available, so non-empty
+    /// mention targets cannot reliably be classified as mentioning or not
+    /// mentioning the bot.
+    Unknown,
+}
+
 /// Optional verified projection facts supplied alongside a [`ChannelEnvelope`]
 /// when rendering its model-facing staged text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -45,6 +63,7 @@ pub struct StagedMessageOptions<'a> {
     pub audience: Option<&'a str>,
     pub verified_identity: Option<&'a str>,
     pub quoted_author: Option<QuotedAuthor<'a>>,
+    pub bot_mention_identity: Option<BotMentionIdentity<'a>>,
 }
 
 /// Format a speaker's display name, optional group alias and stable platform id
@@ -86,6 +105,7 @@ pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> Str
             audience,
             verified_identity: None,
             quoted_author: None,
+            bot_mention_identity: None,
         },
     )
 }
@@ -113,7 +133,7 @@ pub fn staged_message_with_options(
         (Some(person), false) => who.push_str(&format!("【已核实：{person}】")),
         (None, false) => {}
     }
-    if let Some(mentions) = mention_note(envelope) {
+    if let Some(mentions) = mention_note(envelope, options.bot_mention_identity) {
         who.push_str(&format!(" · {mentions}"));
     }
     let mut text = match (&envelope.reply_target, options.audience) {
@@ -171,7 +191,10 @@ pub fn staged_message_with_options(
 
 /// Whom the platform says the message mentions. Written in the header, because
 /// anybody can type an `@name` in the body.
-fn mention_note(envelope: &ChannelEnvelope) -> Option<String> {
+fn mention_note(
+    envelope: &ChannelEnvelope,
+    bot_mention_identity: Option<BotMentionIdentity<'_>>,
+) -> Option<String> {
     let mentions = &envelope.content.mentions;
     let is_group = envelope
         .reply_target
@@ -189,8 +212,19 @@ fn mention_note(envelope: &ChannelEnvelope) -> Option<String> {
         .map(str::trim)
         .collect();
     let paired_names = names.len() == mentions.len();
-    let account = envelope.account.split_once(':').map(|(_, id)| id);
-    let own = |id: &String| Some(id.as_str()) == account;
+    let resolved_bot_id = match bot_mention_identity {
+        Some(BotMentionIdentity::ResolvedId(id)) => {
+            let id = id.trim();
+            (!id.is_empty()).then_some(id)
+        }
+        Some(BotMentionIdentity::Unknown) => None,
+        None => envelope
+            .account
+            .strip_prefix("qq:")
+            .map(str::trim)
+            .filter(|id| !id.is_empty()),
+    };
+    let own = |id: &String| resolved_bot_id.is_some_and(|bot_id| id.as_str() == bot_id);
     let targets: Vec<_> = mentions
         .iter()
         .enumerate()
@@ -208,7 +242,8 @@ fn mention_note(envelope: &ChannelEnvelope) -> Option<String> {
             }
         })
         .collect();
-    let others_only = !mentions.iter().any(|id| id == "all" || own(id));
+    let others_only =
+        resolved_bot_id.is_some() && !mentions.iter().any(|id| id == "all" || own(id));
     Some(format!(
         "@ 了{}{}",
         targets.join("、"),
@@ -1285,6 +1320,7 @@ mod tests {
                 audience: Some("QQ 群「测试群」"),
                 verified_identity: Some("林青（owner）"),
                 quoted_author: None,
+                bot_mention_identity: None,
             },
         );
         assert_eq!(
@@ -1309,6 +1345,7 @@ mod tests {
                 audience: Some("QQ 群「测试群」"),
                 verified_identity: Some("小舟"),
                 quoted_author: Some(QuotedAuthor::OwnAccount),
+                bot_mention_identity: None,
             },
         );
         assert!(other_mention.contains("【已核实：小舟】 · @ 了成员 UID_ZHOUMING，没有 @ 你"), "{other_mention}");
@@ -1327,6 +1364,7 @@ mod tests {
                 audience: None,
                 verified_identity: None,
                 quoted_author: Some(QuotedAuthor::OwnAccount),
+                bot_mention_identity: None,
             },
         );
         assert!(q_own.ends_with("（引用了你之前的原话：「前文原话」）"), "{q_own}");
@@ -1337,12 +1375,84 @@ mod tests {
                 audience: None,
                 verified_identity: None,
                 quoted_author: Some(QuotedAuthor::Other("周明（ID UID_ZHOUMING）")),
+                bot_mention_identity: None,
             },
         );
         assert!(q_other.ends_with("（引用了 周明（ID UID_ZHOUMING） 的原话：「前文原话」）"), "{q_other}");
 
         let q_unknown = staged_message(&peer, None);
         assert!(q_unknown.ends_with("（引用的原话，原作者待核对：「前文原话」）"), "{q_unknown}");
+    }
+
+    #[test]
+    fn staged_message_feishu_mentions_never_falsely_claim_not_at_bot() {
+        let mut target = test_reply_target();
+        target.kind = "feishu-chat".into();
+        target.id = "oc_group_1".into();
+        target.label = "群 oc_group_1".into();
+        target.account = "feishu:cli_app123".into();
+        target.shape = Some(AudienceShape::Group);
+
+        // Feishu group message mentioning the bot by open_id with no mention segments.
+        let mut feishu_at_bot = test_envelope(None, "@_user_1 帮我看下这个报错", Some(target.clone()), vec![]);
+        feishu_at_bot.provider = "feishu".into();
+        feishu_at_bot.account = "feishu:cli_app123".into();
+        feishu_at_bot.actor.platform_id = "ou_sender_1".into();
+        feishu_at_bot.content.mentions = vec!["ou_bot_open_id".into()];
+
+        let default_rendered = staged_message(&feishu_at_bot, None);
+        assert!(
+            default_rendered.contains("@ 了成员 ou_bot_open_id") && !default_rendered.contains("没有 @ 你"),
+            "Feishu open_id mention must not falsely assert 没有 @ 你: {default_rendered}"
+        );
+
+        let unknown_rendered = staged_message_with_options(
+            &feishu_at_bot,
+            &StagedMessageOptions {
+                bot_mention_identity: Some(BotMentionIdentity::Unknown),
+                ..Default::default()
+            },
+        );
+        assert!(
+            unknown_rendered.contains("@ 了成员 ou_bot_open_id") && !unknown_rendered.contains("没有 @ 你"),
+            "explicit Unknown bot mention identity must not falsely assert 没有 @ 你: {unknown_rendered}"
+        );
+
+        // When connector explicitly supplies the bot's resolved open_id, self-mention resolves to 你.
+        let resolved_rendered = staged_message_with_options(
+            &feishu_at_bot,
+            &StagedMessageOptions {
+                bot_mention_identity: Some(BotMentionIdentity::ResolvedId("ou_bot_open_id")),
+                ..Default::default()
+            },
+        );
+        assert!(
+            resolved_rendered.contains("@ 了你") && !resolved_rendered.contains("没有 @ 你"),
+            "resolved bot open_id should identify self-mention: {resolved_rendered}"
+        );
+
+        // Unmentioned Feishu group message (empty mentions) still accurately marks group chatter.
+        let mut feishu_plain = feishu_at_bot.clone();
+        feishu_plain.content.mentions.clear();
+        let plain_rendered = staged_message(&feishu_plain, None);
+        assert!(plain_rendered.contains("群里普通发言，没有 @ 你"), "{plain_rendered}");
+
+        // QQ Official group message mentioning another member still preserves 没有 @ 你.
+        let mut qq_peer = test_envelope(Some("林青"), "你看看", Some(target), vec![]);
+        qq_peer.provider = "qq-official".into();
+        qq_peer.account = "qq:90001".into();
+        qq_peer.content.mentions = vec!["UID_OTHER".into()];
+        let qq_rendered = staged_message_with_options(
+            &qq_peer,
+            &StagedMessageOptions {
+                bot_mention_identity: Some(BotMentionIdentity::ResolvedId("90001")),
+                ..Default::default()
+            },
+        );
+        assert!(
+            qq_rendered.contains("@ 了成员 UID_OTHER，没有 @ 你"),
+            "QQ Official peer mention must retain 没有 @ 你: {qq_rendered}"
+        );
     }
 
     fn test_attachment(bytes: Option<u64>) -> ChannelAttachment {

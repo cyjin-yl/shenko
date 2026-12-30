@@ -28,8 +28,8 @@ use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
 
 use crate::common::{
-    ChannelHealth, HealthState, QuotedAuthor, ReplyContextCache, StagedMessageOptions,
-    format_speaker_label, staged_message_with_options,
+    BotMentionIdentity, ChannelHealth, HealthState, QuotedAuthor, ReplyContextCache,
+    StagedMessageOptions, format_speaker_label, staged_message_with_options,
 };
 use crate::ingress::{SharedAdapterIngress, StoredAdapterEvent};
 
@@ -1423,6 +1423,9 @@ impl ChannelPlugin for QqOfficialChannel {
                 audience: audience.as_deref(),
                 verified_identity: None,
                 quoted_author,
+                bot_mention_identity: Some(BotMentionIdentity::ResolvedId(
+                    self.config.app_id.trim(),
+                )),
             },
         )
     }
