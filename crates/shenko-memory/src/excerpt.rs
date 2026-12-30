@@ -31,19 +31,7 @@ pub struct MatchExcerpt {
 /// * ASCII queries also try a case-insensitive linear scan: the FTS index
 ///   can serve matches whose case differs from the stored text.
 pub fn excerpt_for(text: &str, query: &str) -> MatchExcerpt {
-    let query = query.trim();
-    let located: Option<(usize, usize)> = if query.is_empty() {
-        None
-    } else {
-        locate_span(text, query).or_else(|| {
-            // Multi-word searches match separated terms; center on the earliest
-            // matching term so the caller sees a real match in the preview.
-            shenko_store::memory::search_terms(query)
-                .into_iter()
-                .filter_map(|term| locate_span(text, term))
-                .min_by_key(|(offset, _)| *offset)
-        })
-    };
+    let located = locate_match(text, query);
     let match_chars = located.map_or(0, |(_, len)| len);
     let left_context = MAX_PREVIEW_CHARS.saturating_sub(match_chars).min(100);
     let start_char = located.map_or(0, |(offset, _)| offset.saturating_sub(left_context));
@@ -60,6 +48,17 @@ pub fn excerpt_for(text: &str, query: &str) -> MatchExcerpt {
         truncated_after,
         match_visible,
     }
+}
+
+/// 返回原文中的字符起点与长度，优先完整短语，其次取最早命中的搜索词。
+pub(crate) fn locate_match(text: &str, query: &str) -> Option<(usize, usize)> {
+    let query = query.trim();
+    locate_span(text, query).or_else(|| {
+        shenko_store::memory::search_terms(query)
+            .into_iter()
+            .filter_map(|term| locate_span(text, term))
+            .min_by_key(|(offset, _)| *offset)
+    })
 }
 
 fn locate_span(text: &str, needle: &str) -> Option<(usize, usize)> {

@@ -2530,7 +2530,7 @@ pub(super) fn append_step_context(
             "\n\n下面这些事发出去后断了信，还不确定有没有做成（不算成功，也不算失败，系统也不会自己重发）：\n",
         );
         for entry in &state.reconciliation_docket {
-            let view = serde_json::json!({
+            let mut view = serde_json::json!({
                 "case_id": entry.case.case_id,
                 "operation": entry.operation_name,
                 "operation_state": entry.operation_state,
@@ -2538,6 +2538,11 @@ pub(super) fn append_step_context(
                 "reason": entry.case.reason,
                 "evidence_refs": entry.case.evidence_refs,
             });
+            if let Some(diagnostic) = &entry.diagnostic
+                && let Ok(value) = serde_json::to_value(diagnostic)
+            {
+                view["diagnostic"] = value;
+            }
             prompt.text.push_str("- ");
             prompt.text.push_str(&serde_json::to_string(&view).expect("docket view serializes"));
             prompt.text.push('\n');
@@ -2880,11 +2885,14 @@ async fn execute_step_with_hooks(
     // sealing an S0 was indistinguishable from a step that did nothing; this
     // bound is what makes "the subject spent five minutes and never dispatched"
     // visible.
-    let _step = shenko_store::timing::Span::bound("subject.step", shenko_store::timing::Binding {
+    use shenko_store::timing::{Binding, Phase, Span};
+    let binding = Binding {
         subject_id: Some(state.agent_id),
         operation_id: Some(state.step.step_id),
         ..Default::default()
-    });
+    };
+    let _step = Span::bound("subject.step", binding);
+    let start = Phase::bound("subject.step_start", binding);
     state.refresh_contributions()?;
     let store = Arc::clone(&state.store);
     // Pin one graph through all phases of this invocation. A hot swap must not
@@ -2900,7 +2908,9 @@ async fn execute_step_with_hooks(
         ));
     }
     let resumed_input = validate_resume(&store, &step)?;
+    drop(start);
     let mut input = if step.state == SubjectStepState::Planned {
+        let identity = Phase::bound("subject.identity_and_hooks", binding);
         let identity_service = state
             .plugin_context
             .try_service::<IdentityService>()
@@ -2919,6 +2929,8 @@ async fn execute_step_with_hooks(
         // Active waits retain their durable original model, while an ended or
         // expired wait lets the next S0 use the current routing policy.
         state.semantic_wait = store.observe_semantic_wait(&state.head)?;
+        drop(identity);
+        let routing = Span::bound("subject.route", binding);
         let route = if let Some(wait) = state.semantic_wait.as_ref().filter(|wait| wait.is_active()) {
             let mut route = semantic_wait_route(&store, state.broker.as_ref(), wait)?;
             let remaining = (wait.deadline_at - chrono::Utc::now()).to_std().unwrap_or_default();
@@ -2992,6 +3004,8 @@ async fn execute_step_with_hooks(
             .map_err(|error| ShenkoError::conflict(format!("invalid installed child routes: {error}")))?;
         let mut input_provider_selection = provider_selection(input_binding.as_ref());
         input_provider_selection.quota = route.selection;
+        drop(routing);
+        let docket = Phase::bound("subject.attention_and_docket", binding);
         // Durable obligations and the attention decision travel with the
         // request: a commitment the subject already took is part of what it
         // is thinking about, not a note in a later prompt.
@@ -3005,6 +3019,7 @@ async fn execute_step_with_hooks(
             state.agent_id, shenko_store::reconcile::RECONCILIATION_DOCKET_ITEMS,
         )?;
         state.reconciliation_docket = reconciliation_docket.clone();
+        drop(docket);
         let prepared = match prepare_context_with_hooks(state, events, hooks_ref).await {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
@@ -4297,6 +4312,7 @@ async fn execute_step_with_hooks(
     match committed {
         Ok(receipt) => {
             // 只在提交明确成功后采用内存状态并发布。
+            let adopt = Phase::bound("subject.adopt_commit", binding);
             let (head, successor) = store.load_subject(state.agent_id)?;
             state.head = head;
             state.step = successor;
@@ -4376,7 +4392,9 @@ async fn execute_step_with_hooks(
                 .ok_or_else(|| ShenkoError::conflict("S1 identity receipt missing"))?;
             let identity_revision = identity_receipt.outcome.revision();
             state.identity_receipt = Some(identity_receipt);
+            drop(adopt);
 
+            let publish = Phase::bound("subject.publish", binding);
             // Outbound path — publish ONLY after the S1 commit succeeded.
             // Committed-only publication: never show a thought
             // that is not durably recorded, or a retried step could show a
@@ -4408,8 +4426,10 @@ async fn execute_step_with_hooks(
                 );
             }
 
+            drop(publish);
             // Hook: PostEffect. Fires after S1 is durably committed.
             if let Some(reg) = hooks_ref {
+                let _post = Span::bound("subject.post_effect", binding);
                 let dispatch = reg
                     .dispatch(&HookPayload::AfterOperation {
                         operation_id: step_id,
@@ -4420,14 +4440,19 @@ async fn execute_step_with_hooks(
                 debug!(seq, hooks=%dispatch.results.len(), graph=%reg.graph_digest(), "PostEffect hooks ran");
             }
 
+            let cancellations = Phase::bound("subject.task_cancellations", binding);
             let native = state.plugin_context.try_service::<crate::NativeChildService>().ok();
             crate::NativeChildService::dispatch_ready_task_cancellations(&store, native.as_ref())
                 .map_err(|error| ShenkoError::other(format!("task cancellation dispatch failed: {error:#}")))?;
+            drop(cancellations);
+            let resources = Phase::bound("subject.resource_policies", binding);
             crate::resource_policy::dispatch_ready_resource_policies(
                 &store,
                 state.broker.as_ref(),
             )
             .map_err(|error| ShenkoError::other(format!("{error:#}")))?;
+            drop(resources);
+            let _interrupt = Phase::bound("subject.interrupt_policy", binding);
             crate::interrupt_policy::observe_and_propose(
                 &store,
                 state.broker.as_ref(),

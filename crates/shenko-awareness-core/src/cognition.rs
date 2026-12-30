@@ -509,6 +509,10 @@ pub fn seed_packages() -> Result<Vec<CognitionPackage>> {
             include_str!("../seed-awareness/worth-mending/AWARENESS.md"),
         ),
         (
+            "seed-awareness/reading-the-room/AWARENESS.md",
+            include_str!("../seed-awareness/reading-the-room/AWARENESS.md"),
+        ),
+        (
             "seed-awareness/general-principles/AWARENESS.md",
             include_str!("../seed-awareness/general-principles/AWARENESS.md"),
         ),
@@ -2251,6 +2255,43 @@ mod tests {
         let tool_read = catalog.read("constitution.99-long-chapter", "0.2.0")?;
         assert!(tool_read.body_truncated);
         assert!(tool_read.body.len() <= MAX_BODY_BYTES);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn reading_the_room_seed_parses_and_installs_cleanly() -> Result<()> {
+        let pkg = seed_packages()?
+            .into_iter()
+            .find(|unit| unit.unit_id == "awareness.reading-the-room")
+            .expect("awareness.reading-the-room must be shipped in seed_packages()");
+        assert_eq!(pkg.revision, "0.1.0");
+        assert_eq!(pkg.kind, UnitKind::Awareness);
+        assert!(pkg.enabled);
+        assert!(pkg.provenance_refs.iter().any(|p| p == "docs/specs/cognition-units.md#reading-the-room-20261229"));
+        assert!(!pkg.capability_card.trim().is_empty());
+        assert!(!pkg.cues.is_empty());
+        assert!(!pkg.negative_cues.is_empty());
+        assert!(!pkg.body.trim().is_empty());
+
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-reading-the-room-seed-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let root = dir.join("cognition");
+        std::fs::create_dir_all(&root)?;
+        let node = Arc::new(Mutex::new(Node::open(&dir.join("node"))?));
+        let catalog = CognitionCatalog::new(node);
+        catalog.install(&pkg, &root)?;
+
+        let installed = catalog
+            .units()?
+            .into_iter()
+            .find(|unit| unit.unit_id == "awareness.reading-the-room")
+            .expect("installed unit should be discoverable");
+        assert!(installed.enabled);
+        assert_eq!(installed.revision, "0.1.0");
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

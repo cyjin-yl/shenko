@@ -277,6 +277,19 @@ objects remain until a later proven root-specific reclamation, so retention is
 conservative. Repeating the command is the migration procedure for an existing
 large object store and has bounded memory and disk staging requirements.
 
+Set `SHENKO_SHUTDOWN_GC_MIN_STEPS` to a positive integer to request one pass
+on clean shutdown after worker and heartbeat teardown. Unset or zero disables
+automatic maintenance. The threshold counts terminal steps with input plans
+outside the 64-step window on a single branch, excluding existing retirements.
+This pass considers at most 64 candidates, releases at most 512 MiB and yields
+to active CAS writers immediately. Checking references still scans the ledger
+and CAS, so enabling the pass can increase shutdown time. Disabling it stops
+future passes and cannot restore bytes already released.
+
+Inspect reports `input_plan_pruned` for a matching retirement. The decision
+retains the seal identity and direct input IDs. Grants require complete input
+ancestry, and obligation settlements retain their original S0 for validation.
+
 Snapshots and closure discovery interpret retirement rows as lifecycle facts:
 they omit only the retired input field while retaining every result, decision,
 receipt and other row reference. Recovery of a retained or active step still
