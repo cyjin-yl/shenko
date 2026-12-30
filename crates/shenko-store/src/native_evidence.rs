@@ -433,7 +433,7 @@ impl Store {
     /// verified and in memory. A new process otherwise reads all of it while
     /// that result waits. Nothing is decided here: every check stays where it
     /// is and compares the files again. Returns whether a history was checked.
-    pub fn warm_native_history(&self, cancelled: &dyn Fn() -> bool) -> anyhow::Result<bool> {
+    pub fn warm_native_history(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> anyhow::Result<bool> {
         let _phase = crate::timing::Phase::new("native.history_warm");
         let arm = {
             let reader = self.open_reader()?;
@@ -449,6 +449,9 @@ impl Store {
             })
         };
         let Some(arm) = arm else { return Ok(false) };
+        // The check follows one reference after the other, which on a hard disk
+        // is one seek after the other.
+        crate::history_read_ahead::read_ahead(&self.cas, &arm.admission.payload_ref, cancelled);
         crate::roots::verified_predecessors_gated(&self.cas, std::slice::from_ref(&arm.admission.payload_ref),
             crate::roots::ClosureGate::new(Some(cancelled), None))?;
         Ok(true)

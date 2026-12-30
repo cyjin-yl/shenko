@@ -821,14 +821,13 @@ impl Store {
             let result_commit = transition.rows.result_commit;
             let bytes = serde_json::to_vec(&transition)?;
             if bytes.len() > MAX_IMAGE_BYTES { return Err(conflict("native T2 exceeds the 64 MiB admission budget")); }
-            let transition_ref = self.cas.seal_object(&bytes, "application/json", "commit-authority", CODEC,
-                if evidence_fact.is_some() { DIRECT_COMPLETION_CODEC_MAJOR } else { 5 })?.object;
-            let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
+            let codec_major = if evidence_fact.is_some() { DIRECT_COMPLETION_CODEC_MAJOR } else { 5 };
+            let (transition_ref, payload_ref) = self.cas.seal_action(CODEC, codec_major, &bytes, |transition_ref| Ok(serde_json::to_vec(&serde_json::json!({
                 "schema_version":1,"kind":"store.control_admission","head":head,
                 "source_ledger_id":self.ledger.ledger_id(),"predecessor_ref":predecessor_ref,
                 "expected_tasks":position.expected_tasks,"snapshot_tasks":position.snapshot_tasks,"expected_steps":position.expected_steps,
                 "action":{"kind":plan.phase.kind(),"task_id":plan.task.task_id,"transition_ref":transition_ref},
-            }))?, "application/json", "commit-authority", "commit-admission", 1)?.object;
+            }))?))?;
             let admission = CommitAdmission {
                 schema_version:1, subject_id:head.agent_id, branch_id:head.branch_id.clone(), action_id,
                 conflict_key:position.key.clone(), conflict_aliases:position.aliases.clone(), required_unconsumed:position.reads.clone(),
