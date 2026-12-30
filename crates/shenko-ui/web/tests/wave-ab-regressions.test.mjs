@@ -404,8 +404,8 @@ test('step inputs show the model-visible staged text and actor labels with histo
     },
   }));
   assert.ok(html.includes(modelText), html);
-  assert.ok(html.includes('发言者 示例群友'), html);
-  assert.ok(html.includes('群名片 小例'), html);
-  assert.ok(html.includes('群 示例群'), html);
+  assert.ok(html.includes('<span class="muted inspect-actor-tag">Speaker 示例群友</span>'), html);
+  assert.ok(html.includes('<span class="muted inspect-actor-tag">Group alias 小例</span>'), html);
+  assert.ok(html.includes('<span class="muted inspect-actor-tag">Group 示例群</span>'), html);
   assert.ok(html.includes('历史记录正文'), html);
 });
