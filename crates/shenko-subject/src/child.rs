@@ -48,6 +48,9 @@ use std::{
 /// A slow child may keep a bounded number of managed executions alive; the
 /// dispatcher itself is never one of them.
 const MAX_INFLIGHT_EXECUTIONS: usize = 8;
+/// Upper bound on armed-or-queued model children swept when an interactive
+/// request asks the background to yield.
+const YIELD_SCAN_LIMIT: usize = 256;
 
 enum WorkerJob {
     /// Fresh T1 claim: run the handler, then settle the resolved operation.
@@ -309,6 +312,7 @@ pub struct NativeChildService {
     scan: std::sync::Mutex<ScanState>,
     // 容量耗尽可暂停派发游标，不能同时暂停超时和交付检查。
     sweep: parking_lot::Mutex<ScanState>,
+    yield_scan_cursor: parking_lot::Mutex<Option<(String, EntityId)>>,
     tool_timeout: std::time::Duration,
     worker_runtime: OnceLock<tokio::runtime::Handle>,
 }
@@ -334,6 +338,7 @@ impl NativeChildService {
             executions: parking_lot::Mutex::new(Executions::default()),
             scan: std::sync::Mutex::new(ScanState::default()),
             sweep: Default::default(),
+            yield_scan_cursor: parking_lot::Mutex::new(None),
             tool_timeout: std::time::Duration::from_secs(std::env::var("SHENKO_NATIVE_TOOL_TIMEOUT_SECS")
                 .ok().and_then(|v| v.parse().ok()).filter(|v| (1..=86400).contains(v)).unwrap_or(900)),
             worker_runtime: OnceLock::new(),
@@ -445,15 +450,30 @@ impl NativeChildService {
     /// the original request keeps its inference lease until E1 exists, and the
     /// child then settles a terminal cancellation receipt at the safe boundary.
     pub fn request_model_child_yield(&self, reason: &str) -> Result<usize> {
-        let active: Vec<EntityId> = self
+        let mut targets: Vec<EntityId> = self
             .executions
             .lock()
             .workers
             .keys()
             .copied()
             .collect();
+        // A child that is armed or queued holds a durable budget reservation
+        // without a live worker. Yielding only the in-flight workers would
+        // leave it parked in front of the interactive request, so the
+        // interruption would be invisible exactly where it matters most.
+        let cursor = self.yield_scan_cursor.lock().clone();
+        let (scanned, next_cursor) = self.store.active_model_child_ids_after(
+            cursor.as_ref().map(|(created, id)| (created.as_str(), *id)),
+            YIELD_SCAN_LIMIT,
+        )?;
+        *self.yield_scan_cursor.lock() = next_cursor;
+        for task_id in scanned {
+            if !targets.contains(&task_id) {
+                targets.push(task_id);
+            }
+        }
         let mut requested = 0;
-        for task_id in active {
+        for task_id in targets {
             let task = self.store.external_task(task_id)?;
             if task.kind == crate::model_child::MODEL_CHILD_KIND
                 && self.store.request_native_generation_yield(task_id, EntityId::new(), reason)?
@@ -479,7 +499,7 @@ impl NativeChildService {
                     already_terminal: vec![],
                 });
             }
-            if self.store.native_generation_yield_request(task_id)?.is_some() {
+            if task.is_running() && self.store.native_generation_yield_request(task_id)?.is_some() {
                 return Ok(TaskCancellation {
                     cancelled: vec![task_id],
                     already_terminal: vec![],
