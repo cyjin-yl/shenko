@@ -495,15 +495,17 @@ impl Node {
     /// sender need not read such a subtree again to order another action.
     pub fn admission_subtree_held(&self, reference: &ObjectRef) -> Result<bool> {
         if self.seen.closure_seen(reference)? { return Ok(true); }
-        // Bytes that are not JSON have nothing below them.
-        let held = if is_json_reference(reference) {
-            self.control_closure_present(reference)?
-        } else {
-            self.conn.prepare_cached("SELECT length(bytes) FROM objects WHERE digest=?1")?
-                .query_row([&reference.digest.0], |row| row.get::<_, u64>(0)).optional()?
-                == Some(reference.bytes)
-        };
-        if held { self.seen.remember_closures(vec![reference.clone()]); }
+        if self.control_closure_present(reference)? {
+            self.seen.remember_closures(vec![reference.clone()]);
+            return Ok(true);
+        }
+        if is_json_reference(reference) { return Ok(false); }
+        // Bytes that are not JSON have nothing below them. They need no second
+        // copy, but their first admission still has to check the digest.
+        let held = self.conn.prepare_cached("SELECT length(bytes) FROM objects WHERE digest=?1")?
+            .query_row([&reference.digest.0], |row| row.get::<_, u64>(0)).optional()?
+            == Some(reference.bytes);
+        if held { self.seen.remember_held(std::iter::once(reference.digest.clone())); }
         Ok(held)
     }
 
@@ -1570,6 +1572,16 @@ mod admission_object_tests {
         // A sender may skip a verified subtree, but not one whose root alone arrived.
         assert!(node.admission_subtree_held(&first).unwrap() && node.admission_subtree_held(&leaf).unwrap());
         assert!(!node.admission_subtree_held(&second).unwrap());
+        // A leaf that no admission has verified yet: its length proves nothing.
+        let damaged = object_reference(&node.conn, b"fresh", "text/plain");
+        node.conn.execute("UPDATE objects SET bytes=x'0000000000' WHERE digest=?1", [&damaged.digest.0]).unwrap();
+        assert!(node.admission_subtree_held(&damaged).unwrap());
+        let body = serde_json::to_vec(&serde_json::json!({"leaf": damaged})).unwrap();
+        let third = object_reference(&node.conn, &body, "application/json");
+        let tx = node.conn.transaction().unwrap();
+        assert!(Node::verify_unseen_closure_tx(&tx, &third, &node.seen).is_err());
+        tx.commit().unwrap();
+        assert!(!node.control_closure_present(&third).unwrap());
         for references in [batch(0, MAX_SEEN_OBJECTS + 1), batch(MAX_SEEN_OBJECTS + 1, 2)] {
             node.seen.remember_closures(references);
             let seen = node.seen.seen();
