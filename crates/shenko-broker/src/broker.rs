@@ -195,8 +195,8 @@ struct AccountedRequest {
 enum RequestCharge {
     Worker,
     Unknown(Option<AdmissionGuard>),
-    /// The outcome stays unknown, but the engine's own figures show that the
-    /// request no longer runs there.
+    /// The outcome stays unknown, but the request no longer holds the engine:
+    /// its own figures say so, or it has none and was waited for long enough.
     EngineIdle(Vec<String>),
 }
 
@@ -233,6 +233,27 @@ fn ended_debts(observed: Vec<(crate::capability::EngineLoad, Debts)>) -> Vec<Idl
     }
     ended
 }
+
+/// Since when an engine has told nothing about the load a debt stands for.
+type Unread = Arc<Mutex<HashMap<EntityId, tokio::time::Instant>>>;
+
+/// The debts of an engine that gives no reading, once that has lasted longer
+/// than this process waits for a silent stream. Not every engine reports its
+/// load, and a hosted one never does. The connection of these requests is gone,
+/// so nobody can still receive their answer; holding the slot forever would
+/// silence the subject for good.
+fn outwaited(unread: &Unread, debts: Debts) -> Option<(crate::capability::EngineLoad, Debts)> {
+    let patience = crate::compat::stream_idle_window(None);
+    let mut unread = unread.lock().ok()?;
+    let now = tokio::time::Instant::now();
+    let old: Debts = debts
+        .into_iter()
+        .filter(|(id, _)| now.duration_since(*unread.entry(*id).or_insert(now)) >= patience)
+        .collect();
+    let sample = format!("the engine gave no load reading for {} s after the connection was gone", patience.as_secs());
+    (!old.is_empty()).then(|| (crate::capability::EngineLoad { in_flight: 0, engine_in_flight: 0, samples: vec![sample] }, old))
+}
+
 type DomainKvAllocators = Arc<Mutex<HashMap<String, Arc<KvAllocator>>>>;
 
 fn lock_broker_state<'a, T>(state: &'a Mutex<T>, name: &str) -> Result<MutexGuard<'a, T>> {
@@ -1403,6 +1424,7 @@ impl Broker {
         &self,
         workers: &tokio_util::task::TaskTracker,
         in_flight: &Arc<Mutex<std::collections::HashSet<String>>>,
+        unread: &Unread,
     ) {
         struct IdleProbeFlight {
             in_flight: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -1428,6 +1450,9 @@ impl Broker {
                 })
                 .collect::<Vec<_>>()
         };
+        if let Ok(mut unread) = unread.lock() {
+            unread.retain(|id, _| pending.iter().any(|(debt, ..)| debt == id));
+        }
         // One group per distinct endpoint set, so a shared engine behind many
         // debts is read once per model and check, never once per debt, and a
         // slow probe does not overlap with the next periodic check.
@@ -1461,12 +1486,13 @@ impl Broker {
                 IdleProbeFlight { in_flight: Arc::clone(in_flight), key }
             };
             let sample_tx = self.idle_samples.clone();
+            let unread = Arc::clone(unread);
             let stop = self.stop.clone();
             let ledger = self.ended_inferences.read().clone();
             workers.spawn(async move {
                 let _flight = flight;
                 let probe = futures::future::join_all(models.into_iter().map(|(model, debts)| {
-                    let runtimes = &runtimes;
+                    let (runtimes, unread) = (&runtimes, &unread);
                     async move {
                         let combined = async {
                             let mut total: Option<crate::capability::EngineLoad> = None;
@@ -1484,7 +1510,11 @@ impl Broker {
                             }
                             total
                         };
-                        let load = tokio::time::timeout(std::time::Duration::from_secs(3), combined).await.ok()??;
+                        let load = tokio::time::timeout(std::time::Duration::from_secs(3), combined).await.ok().flatten();
+                        let Some(load) = load else { return outwaited(unread, debts) };
+                        if let Ok(mut unread) = unread.lock() {
+                            debts.iter().for_each(|(id, _)| { unread.remove(id); });
+                        }
                         Some((load, debts))
                     }
                 }));
@@ -1530,6 +1560,7 @@ impl Broker {
         let mut prefer_input = false;
         let workers = tokio_util::task::TaskTracker::new();
         let in_flight_idle_probes = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let unread = Unread::default();
         let mut stopping = false;
         let mut next_compute_check = tokio::time::Instant::now();
         enum Event {
@@ -1701,7 +1732,7 @@ impl Broker {
                     }
                 }
                 Event::CheckUnknownCompute => {
-                    self.observe_blocked_compute(&workers, &in_flight_idle_probes).await;
+                    self.observe_blocked_compute(&workers, &in_flight_idle_probes, &unread).await;
                     next_compute_check = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 }
                 Event::AccountingChanged => {}
@@ -2709,29 +2740,43 @@ mod tests {
                 .unwrap_err();
         assert_eq!(error.code(), WireErrorCode::ForbiddenSampling);
 
-        // The fixture is gone. Transport failure is unknown and keeps C=1 charged;
-        // a later request cannot silently acquire that physical slot.
+        // The fixture is gone. A refused connection carried nothing away, so it
+        // holds no slot.
         let unknown_payload = InferencePayload {
             native_options: BTreeMap::new(),
             ..payload.clone()
         };
-        let (result_tx, result_rx) = oneshot::channel();
-        handle
-            .submit(InferenceRequest {
-                request_id: EntityId::new(),
-                agent_id: EntityId::new(),
-                conversation_id: EntityId::new(),
-                provider_binding: binding.clone(),
-                priority: InferencePriority::Subject,
-                epoch: ControllerEpoch(1),
-                payload: unknown_payload.clone(),
-                result_tx,
-            })
-            .unwrap();
-        let unknown = tokio::time::timeout(Duration::from_secs(3), result_rx)
-            .await
-            .unwrap()
-            .unwrap();
+        let ask = || {
+            let (result_tx, result_rx) = oneshot::channel();
+            handle
+                .submit(InferenceRequest {
+                    request_id: EntityId::new(),
+                    agent_id: EntityId::new(),
+                    conversation_id: EntityId::new(),
+                    provider_binding: binding.clone(),
+                    priority: InferencePriority::Subject,
+                    epoch: ControllerEpoch(1),
+                    payload: unknown_payload.clone(),
+                    result_tx,
+                })
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), result_rx)
+        };
+        let refused = ask().await.unwrap().unwrap();
+        assert_eq!(refused.status, InferenceStatus::Unavailable);
+        assert_eq!(refused.termination.kind, TerminationKind::NeverDispatched);
+        assert_eq!(handle.active_count(), 0);
+
+        // An engine that took the request and hung up may still run it. That is
+        // unknown and keeps C=1 charged; a later request cannot silently
+        // acquire that physical slot.
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0_u8; 1024]).await;
+            }
+        });
+        let unknown = ask().await.unwrap().unwrap();
         assert_eq!(unknown.status, InferenceStatus::Failed);
         assert_eq!(health.0.lock().unwrap().last().unwrap().2, crate::health::BindingUsability::Unknown);
         assert_eq!(unknown.termination.kind, TerminationKind::Unknown);
@@ -2756,6 +2801,13 @@ mod tests {
                 .await
                 .is_err()
         );
+        // This engine reports no load, so only time can end the debt. Without
+        // that, one lost connection would silence the subject forever.
+        tokio::time::pause();
+        let waited = tokio::time::Instant::now();
+        let asked = tokio::time::timeout(Duration::from_secs(400), &mut queued_rx).await.unwrap().unwrap();
+        assert_eq!(asked.termination.kind, TerminationKind::Unknown);
+        assert!(waited.elapsed() >= Duration::from_secs(230));
         let observer = handle.clone();
         drop(handle);
         run.abort();

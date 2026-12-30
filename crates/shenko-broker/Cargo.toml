@@ -31,3 +31,6 @@ dashmap = { workspace = true }
 cordis-core = { workspace = true }
 [lints.rust]
 edition_2024_expr_fragment_specifier = "allow"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

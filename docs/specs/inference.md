@@ -54,7 +54,7 @@ SSE 心跳、空增量和 usage 帧都不能续期。非流式请求使用同一
 
 历史 revision 4 的显式绑定保留总 HTTP 时限。历史 revision 3 本地绑定继续
 使用原有 180,000 ms 总时限。变更期限或绑定版本只影响新封存的请求。所有版本在
-没有远端终局证据时都记录 `Unknown`，保留原 request、回执和容量欠账。诊断日志按
+没有远端终局证据时都记录 `Unknown`，保留原 request、回执和容量欠账。连接没有建立起来不属于这种情况：请求正文没有离开本进程，记 `Unavailable` 与 `NeverDispatched`，不留欠账。诊断日志按
 实际原因区分流式空闲超时和总 HTTP 超时。观察时限独立于模型输出 token 预算。
 
 生产 pi-ai 桥使用 `scripts/providers/package-lock.json` 固定的 SDK。工具调用的参数增量、终局的调用 ID 和名称、原始 HTTP 响应各自留存。历史调用及工具回执以 `toolCall`、`toolResult` 交给 SDK。桥禁用 SDK 自动重试，重试次数与未知结果沿用 Shenko 原请求的账本。`SHENKO_PI_AI_TIMEOUT_MS` 可覆盖本地观察窗口，正文、思考和有效工具增量都会续期。
@@ -86,6 +86,12 @@ provider 的执行 future 若以 Rust unwind 结束，broker 将该原请求记�
 接收任何新 dispatch。历史 conclusive 回执按原 binding/payload 对账，未知
 回执与原始 send marker 不能因换 runtime 而获得新的发送许可。
 
+`Unknown` 欠账占着计算席位，直到引擎自己的负载读数说明它不在跑了，或引擎的端口
+已经没有程序在听。有的引擎不提供负载读数，托管服务从不提供；这样的欠账在读不到
+负载、连接也早已断开的情况下，等满一个流式空闲时限（`SHENKO_STREAM_IDLE_TIMEOUT_MS`，
+默认 240 秒）后让出席位。结果仍记 `Unknown`，不重发原请求。不这样做，一次断线
+就会让只有一个席位的主体永远沉默。
+
 ### 四个原生后端
 
 NInfer、Strata、vLLM、1Cat-vLLM 各自有 profile 构造器（`profile::native_backends::*`）与原生命名空间（`native.ninfer`、`native.strata`、`native.vllm`、`native.1cat`）。命名空间本身不是能力保证：`BackendCapabilitySnapshot` 里的每个 operation 只有在**探测响应里被后端自己声明**时才是 `Available`，否则是带原因的 `Unknown`。1Cat 的 `/v1/sm70/acceleration` 诊断响应与 `/v1/models` 元数据都作为原始证据保留。
@@ -102,7 +108,7 @@ NInfer、Strata、vLLM、1Cat-vLLM 各自有 profile 构造器（`profile::nativ
 - 身份由部署给出：`ResourceDomainIdentity { domain_id, engine_identity, engine_incarnation, epoch }`。URL 不是身份：同一 resident engine 的多个 URL、模型别名、Chat/Responses/Anthropic 入口必须绑定同一 `domain_id`（`ResourceDomainRegistry::bind_alias`）。
 - 显式别名优先于 profile 自带的 `resource_domain_id`，所以第二个 URL 拿不到第二份满额预算。
 - `engine_incarnation` 在相同 `engine_identity` 范围内唯一（供应商范围内的字符串，不是全局身份）：同一范围内把它声明给第二个 domain 会在 `register` / `resolve` / `observe_incarnation` 处被拒绝（"engine incarnation … is already bound to resource domain …"），并由 `incarnation_conflicts()` 报告。
-- 未知结果被隔离而不是释放：`ResourceDomain::quarantine` 记录欠账；被隔离的额度仍算在途，`effective_compute_capacity` 从可用预算里扣掉在途额度与可强制的外部预留，而这个数值就是 `ResourceDomain::try_admit` 在真实派发路径上执行的同一预算（`compute_budget()` 给出分解）；原始终止证据通过 `reconcile_recorded` 归还额度。引擎自报的在途请求数也是证据：引擎正在跑 N 个请求时，未知欠账里最多 N 笔还可能在跑，超出的部分归还计算额度，推理结果仍记为未知。引擎读不到或数据不完整时全部保留。归还时把请求与引擎原始数据写入本地表 `local_ended_inferences`，重启后这些请求不再占用计算额度。
+- 未知结果被隔离而不是释放：`ResourceDomain::quarantine` 记录欠账；被隔离的额度仍算在途，`effective_compute_capacity` 从可用预算里扣掉在途额度与可强制的外部预留，而这个数值就是 `ResourceDomain::try_admit` 在真实派发路径上执行的同一预算（`compute_budget()` 给出分解）；原始终止证据通过 `reconcile_recorded` 归还额度。引擎自报的在途请求数也是证据：引擎正在跑 N 个请求时，未知欠账里最多 N 笔还可能在跑，超出的部分归还计算额度，推理结果仍记为未知。目标机器明确拒绝连接（端口上没有程序在听）也是证据：原来那个引擎已经不在，欠账全部归还。超时、域名解析失败、引擎读不到或数据不完整时全部保留。归还时把请求与引擎原始数据写入本地表 `local_ended_inferences`，重启后这些请求不再占用计算额度。
 
 ## 计算与驻留分开
 
