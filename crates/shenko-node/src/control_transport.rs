@@ -1548,6 +1548,62 @@ mod admission_object_tests {
         }
     }
 
+    /// Schema 9 kept the objects of an admission inside its log entry. The
+    /// upgrade stores them, for a committed and for an accepted one.
+    #[test]
+    fn objects_inside_schema_9_admissions_survive_the_upgrade() {
+        use shenko_types::{authority::CommitAdmission, ids::{BranchId, ControllerEpoch, EntityId, RuntimeGeneration}};
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().join("node");
+        let mut node = Node::open(&dir).unwrap();
+        let bodies = ["committed", "accepted"].map(|name|
+            serde_json::to_vec(&serde_json::json!({"name": name, "text": "again ".repeat(1000)})).unwrap());
+        let entry = |index: u64, bytes: &Vec<u8>| {
+            let reference = object_reference(&Connection::open_in_memory().and_then(|conn| {
+                conn.execute_batch("CREATE TABLE objects(digest TEXT PRIMARY KEY,bytes BLOB NOT NULL)")?;
+                Ok(conn)
+            }).unwrap(), bytes, "application/json");
+            let admission = CommitAdmission {
+                schema_version: 1, subject_id: EntityId::new(), branch_id: BranchId::new(),
+                conflict_key: format!("schema-9/{index}"), conflict_aliases: vec![], required_unconsumed: vec![],
+                action_id: EntityId::new(), expected_parent: None, expected_head_revision: None,
+                controller_epoch: ControllerEpoch(1), software_generation: RuntimeGeneration::default(),
+                operation_id: None, attempt_id: None, payload_ref: reference.clone(),
+            };
+            let payload = crate::ControlAdmissionPayload {
+                admission, objects: vec![CommitAdmissionObject { reference: reference.clone(), bytes: bytes.clone() }],
+            };
+            (reference.digest, ControlEntry { schema: 3, index, term: 1, kind: crate::ControlKind::Admission,
+                payload: serde_json::to_value(payload).unwrap(), durability: None })
+        };
+        let (committed, first) = entry(1, &bodies[0]);
+        let (accepted, second) = entry(2, &bodies[1]);
+        let tx = node.conn.transaction().unwrap();
+        tx.execute("INSERT INTO node_control_log(idx,term,kind,data) VALUES(1,1,'admission',?1)",
+            [serde_json::to_string(&first).unwrap()]).unwrap();
+        crate::election::set_state(&tx, "commit_index", &"1".to_string()).unwrap();
+        let proposer = EntityId::new();
+        let value = crate::AcceptedControl { ballot: crate::ControlBallot { term: 1, proposer }, configuration_revision: 1,
+            configuration_digest: committed.clone(), prefix_digest: committed.clone(), entry: second };
+        tx.execute("INSERT INTO node_control_acceptances VALUES(2,1,?1,?2,?3)",
+            params![proposer.to_string(), accepted.0, serde_json::to_string(&value).unwrap()]).unwrap();
+        tx.execute_batch("DROP TABLE node_control_closures; DROP TABLE node_control_object_chunks;
+            DROP TABLE node_control_object_closures; DROP TABLE node_control_prefixes; DROP TABLE node_control_admission_keys;
+            DROP INDEX node_control_kind_index; DROP INDEX node_control_admission_index;
+            DROP INDEX node_control_acknowledgement_slot; ALTER TABLE objects DROP COLUMN compressed;
+            PRAGMA user_version=9;").unwrap();
+        tx.commit().unwrap();
+        drop(node);
+
+        for _ in 0..2 {
+            let node = Node::open(&dir).unwrap();
+            for (digest, body) in [(&committed, &bodies[0]), (&accepted, &bodies[1])] {
+                assert_eq!(objects::read(&node.conn, digest).unwrap().as_ref(), Some(body));
+                assert_eq!(&Digest::blake3(body), digest);
+            }
+        }
+    }
+
     #[test]
     fn a_marker_written_before_the_upgrade_still_counts() {
         let dir = tempfile::tempdir().unwrap();
