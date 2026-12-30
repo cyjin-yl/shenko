@@ -5,6 +5,8 @@
 //! * `perception.publication-hygiene` — surfaces recent E1-confirmed outbound
 //!   publications and unreconciled `Unknown` outbound sends via
 //!   `ContributionRegistry`.
+//! * `perception.own-interests` — while nobody is waiting for an answer, where
+//!   the subject left its own open interests.
 //!
 //! Each unit is governed by the Node installation authority (K7/K8): enabling,
 //! disabling, or updating its JSON configuration takes effect live without
@@ -19,6 +21,10 @@ use serde_json::Value;
 use shenko_exec_host::inflight_tasks_contribution::{
     InFlightTasksConfig, InFlightTasksContributionPlugin, InFlightTasksPluginConfig,
     UNIT_ID as INFLIGHT_TASKS_UNIT_ID,
+};
+use shenko_exec_host::own_interests_contribution::{
+    OwnInterestsConfig, OwnInterestsPlugin, OwnInterestsPluginConfig,
+    UNIT_ID as OWN_INTERESTS_UNIT_ID,
 };
 use shenko_exec_host::publication_hygiene_contribution::{
     PublicationHygieneConfig, PublicationHygieneContributionPlugin, PublicationHygienePluginConfig,
@@ -44,6 +50,12 @@ const UNITS: &[Unit] = &[
         provides: &["perception.publication-hygiene"],
         summary: "Surfaces bounded E1-confirmed outbound publication receipts and separates unreconciled Unknown sends via ContributionRegistry.",
         default_config: PublicationHygieneConfig::default_config,
+    },
+    Unit {
+        unit_id: OWN_INTERESTS_UNIT_ID,
+        provides: &["perception.own-interests"],
+        summary: "While no message is waiting, tells the subject where it left each interest it keeps open under /memory/interests.",
+        default_config: OwnInterestsConfig::default_config,
     },
 ];
 
@@ -100,6 +112,10 @@ pub(super) async fn spawn_resident(
                     config: parsed,
                 },
             ).await
+        }
+        OWN_INTERESTS_UNIT_ID => {
+            let config = OwnInterestsConfig::config_from_json(config).map_err(anyhow::Error::msg)?;
+            plugins.spawn(OwnInterestsPlugin, OwnInterestsPluginConfig { store: Arc::clone(store), agent_id, config }).await
         }
         other => anyhow::bail!("unknown runtime hygiene unit {other}"),
     }
