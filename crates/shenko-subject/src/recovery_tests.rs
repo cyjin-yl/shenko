@@ -7085,10 +7085,14 @@ async fn a_chosen_quiet_lasts_until_something_happens() -> anyhow::Result<()> {
     assert_eq!(subject.semantic_wait.as_ref().unwrap().deadline_at, deadline);
 
     // An answer on the web is an action: another thought comes first.
-    let answer = recorded_decision_output(&store, &subject);
-    let mut web = chatter.clone();
-    web.source = "web_ui".into();
-    assert!(crate::own_time::settles(&answer, &[chatter]) && !crate::own_time::settles(&answer, &[web]));
+    // It may come in a later round that has only a tool's result.
+    let committed = store.get_step(&subject.head.branch_id, subject.head.committed_step_id.unwrap())?.unwrap();
+    let next = std::mem::replace(&mut subject.step, committed);
+    let mut answer = recorded_decision_output(&store, &subject);
+    subject.step = next;
+    assert!(crate::own_time::settles(&answer, std::slice::from_ref(&chatter)));
+    answer.direct_input_ids = vec![chatter.event_id];
+    assert!(!crate::own_time::settles(&answer, &[]));
 
     // Ending the wait ends the quiet, too.
     let call = message("噗噗在吗");
