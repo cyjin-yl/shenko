@@ -814,11 +814,13 @@ impl ModelChildSpec {
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispositionSpec {
-    /// 单个事件 ID（与 event_ids 至少传一个）。
+    /// 单个事件 ID（完整 UUID 或 8 位以上无歧义前缀，与 event_ids 至少传一个）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
     pub event_id: Option<EntityId>,
-    /// 批量处置的事件 ID 数组。
+    /// 批量处置的事件 ID 数组（每项可为完整 UUID 或 8 位以上无歧义前缀）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<String>")]
     pub event_ids: Vec<EntityId>,
     /// The disposition the subject authored for this event. Only the four
     /// authored values are ever offered here; the value that exists only to
@@ -849,6 +851,88 @@ impl DispositionSpec {
         }
         ids
     }
+}
+
+/// Resolve a full UUID or an unambiguous 8–35 character hex/hyphen prefix
+/// against the visible candidate event IDs of the current step.
+///
+/// Full UUID strings parse directly without consulting `candidates` so later
+/// checks can still distinguish unselected or already-settled durable events.
+pub fn resolve_event_id_prefix(raw: &str, candidates: &[EntityId]) -> Result<EntityId, String> {
+    let trimmed = raw.trim();
+    if let Ok(full) = trimmed.parse::<EntityId>() {
+        return Ok(full);
+    }
+    let valid_prefix = (8..=35).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        && trimmed.bytes().any(|byte| byte.is_ascii_hexdigit());
+    if !valid_prefix {
+        return Err(format!(
+            "无效的事件 ID {trimmed:?}：请提供完整 UUID 或 8 位以上十六进制前缀"
+        ));
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let has_hyphen = needle.contains('-');
+    let mut matches: Vec<EntityId> = Vec::new();
+    for candidate in candidates {
+        if matches.contains(candidate) {
+            continue;
+        }
+        let matched = if has_hyphen {
+            candidate.to_string().starts_with(&needle)
+        } else {
+            candidate.as_uuid().simple().to_string().starts_with(&needle)
+        };
+        if matched {
+            matches.push(*candidate);
+        }
+    }
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(format!(
+            "事件 ID 前缀 {trimmed:?} 未匹配本轮任何待处置事件（当前可选 {} 条）",
+            candidates.len()
+        )),
+        many => {
+            let conflicts: Vec<String> = many.iter().map(EntityId::to_string).collect();
+            Err(format!(
+                "事件 ID 前缀 {trimmed:?} 存在歧义，匹配到 {} 个本轮事件（{}），请提供更长前缀或完整 event_id",
+                many.len(),
+                conflicts.join("、")
+            ))
+        }
+    }
+}
+
+/// Resolve any short `event_id` / `event_ids` prefixes inside raw `dispose`
+/// tool arguments against `candidates`, returning full canonical UUID strings
+/// while leaving all other fields untouched for typed validation.
+pub fn resolve_disposition_args(
+    mut value: serde_json::Value,
+    candidates: &[EntityId],
+) -> Result<serde_json::Value, String> {
+    let Some(obj) = value.as_object_mut() else {
+        return Ok(value);
+    };
+    if let Some(event_id) = obj.get_mut("event_id")
+        && let Some(raw) = event_id.as_str()
+    {
+        let resolved = resolve_event_id_prefix(raw, candidates)?;
+        *event_id = serde_json::Value::String(resolved.to_string());
+    }
+    if let Some(event_ids) = obj.get_mut("event_ids")
+        && let Some(items) = event_ids.as_array_mut()
+    {
+        for item in items {
+            if let Some(raw) = item.as_str() {
+                let resolved = resolve_event_id_prefix(raw, candidates)?;
+                *item = serde_json::Value::String(resolved.to_string());
+            }
+        }
+    }
+    Ok(value)
 }
 
 /// The disposition language a model may author. `Disposition` carries one
@@ -1159,4 +1243,48 @@ pub struct ParsedOutput {
     /// Natural-language text, with active control syntax removed. No rewriting.
     pub text: String,
     pub controls: Vec<OutputControl>,
+}
+
+#[cfg(test)]
+mod disposition_prefix_tests {
+    use super::{resolve_disposition_args, resolve_event_id_prefix};
+    use crate::ids::EntityId;
+
+    #[test]
+    fn dispose_short_prefix_resolution_covers_full_unique_ambiguous_missing_and_mixed_batch() {
+        let a: EntityId = "d60fa98d-1111-4111-8111-111111111111".parse().unwrap();
+        let b: EntityId = "d60fa98d-2222-4222-8222-222222222222".parse().unwrap();
+        let c: EntityId = "a1b2c3d4-3333-4333-8333-333333333333".parse().unwrap();
+        let outside: EntityId = "ffffffff-4444-4444-8444-444444444444".parse().unwrap();
+        let candidates = [a, b, c];
+
+        // Full UUID always parses directly (even outside candidates).
+        assert_eq!(resolve_event_id_prefix(&outside.to_string(), &candidates).unwrap(), outside);
+        // 8-char unique prefix (lower and upper) resolves to full EntityId.
+        assert_eq!(resolve_event_id_prefix("a1b2c3d4", &candidates).unwrap(), c);
+        assert_eq!(resolve_event_id_prefix("A1B2C3D4", &candidates).unwrap(), c);
+        // Longer hyphenated prefix disambiguates otherwise colliding 8-char prefixes.
+        assert_eq!(resolve_event_id_prefix("d60fa98d-1111", &candidates).unwrap(), a);
+        assert_eq!(resolve_event_id_prefix("d60fa98d-2222", &candidates).unwrap(), b);
+        // Ambiguous 8-char prefix returns clear rejection listing conflicts.
+        let ambiguous = resolve_event_id_prefix("d60fa98d", &candidates).unwrap_err();
+        assert!(ambiguous.contains("歧义") && ambiguous.contains(&a.to_string()) && ambiguous.contains(&b.to_string()), "{ambiguous}");
+        // Non-existent 8-char prefix fails clearly.
+        let missing = resolve_event_id_prefix("deadbeef", &candidates).unwrap_err();
+        assert!(missing.contains("未匹配"), "{missing}");
+        // Too short (<8) or non-hex fails clearly.
+        assert!(resolve_event_id_prefix("a1b2c3d", &candidates).is_err());
+        assert!(resolve_event_id_prefix("not-a-hex-id", &candidates).is_err());
+
+        // Mixed event_ids array (short prefix + full UUID) resolves both to canonical UUIDs.
+        let resolved = resolve_disposition_args(
+            serde_json::json!({
+                "event_ids": ["a1b2c3d4", a.to_string()],
+                "disposition": "acknowledged",
+            }),
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!(resolved["event_ids"], serde_json::json!([c.to_string(), a.to_string()]));
+    }
 }

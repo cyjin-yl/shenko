@@ -165,7 +165,7 @@ struct WaitToolInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     condition: Option<String>,
-    /// start/replace 必填（1–600）。
+    /// start 必填（1–600）；replace 可选，省略时沿用当前等待的时长上限（不延长原截止时间）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u64")]
     max_wait_secs: Option<u64>,
@@ -173,7 +173,7 @@ struct WaitToolInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     quiet: Option<bool>,
-    /// 仅 end/replace 必填。
+    /// end/replace 必填；continue 可选。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     reason: Option<String>,
@@ -312,7 +312,7 @@ fn argument<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
 pub struct DecisionContext<'a> {
     pub child_only: &'a [(String, u32)],
     pub channels: &'a ChannelRegistry,
-    pub wait: Option<EntityId>,
+    pub wait: Option<&'a SemanticWait>,
     pub events: &'a [shenko_types::inbox::InboxEvent],
     pub store: &'a shenko_store::Store,
     pub source: &'a shenko_store::raw_session::SubjectContextRef,
@@ -436,7 +436,18 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                         }
                     }
                 }
-                "dispose" => Ok(OutputAction::Dispose { spec: crate::authored_controls::parse_disposition(&arguments, call).map_err(diagnostic)? }),
+                "dispose" => {
+                    let candidates: Vec<EntityId> =
+                        ctx.events.iter().map(|event| event.event_id).collect();
+                    Ok(OutputAction::Dispose {
+                        spec: crate::authored_controls::parse_disposition_with_candidates(
+                            &arguments,
+                            call,
+                            &candidates,
+                        )
+                        .map_err(diagnostic)?,
+                    })
+                }
                 "obligation" => Ok(OutputAction::Obligation { spec: crate::authored_controls::parse_obligation(&arguments, call).map_err(diagnostic)? }),
                 "obligation_terminal" => Ok(OutputAction::ObligationTerminal { change: crate::authored_controls::parse_obligation_terminal(&arguments, call).map_err(diagnostic)? }),
                 "dialogue" => Ok(OutputAction::Dialogue { spec: crate::authored_controls::parse_dialogue(&arguments, call).map_err(diagnostic)? }),
@@ -474,49 +485,62 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                     Ok(OutputAction::TaskCancel { spec })
                 }
                 "semantic_wait" => {
-                    let wait_id = || wait.ok_or_else(|| "本轮没有活动的语义等待。如需开始等待，可用 action=\"start\" 并提供 condition、max_wait_secs（1 至 600 秒）。".to_owned());
+                    let no_active_wait = || {
+                        "本轮没有活动的语义等待。如需开始等待，可用 action=\"start\" 并提供 condition、max_wait_secs（1 至 600 秒）。".to_owned()
+                    };
+                    let active_wait = || wait.filter(|w| w.is_active()).ok_or_else(no_active_wait);
+                    let continuable_wait = || {
+                        wait.filter(|w| {
+                            w.is_active()
+                                || matches!(
+                                    w.status,
+                                    shenko_types::subject::SemanticWaitStatus::Expired { .. }
+                                )
+                        })
+                        .ok_or_else(no_active_wait)
+                    };
                     let secs = |n: u64| if (1..=SemanticWait::MAX_WAIT_SECS).contains(&n) { Ok(n) } else { Err("等待时长须为 1 至 600 秒".to_owned()) };
                     let input: WaitToolInput = argument(value)?;
                     let (change, quiet) = match input.action {
                         WaitAction::Start => {
                             let condition = text(input.condition.ok_or_else(|| "semantic_wait start 需要 condition".to_owned())?)?;
                             let max_wait_secs = secs(input.max_wait_secs.ok_or_else(|| "semantic_wait start 需要 max_wait_secs（1 至 600）".to_owned())?)?;
-                            if let Some(active_id) = wait {
-                                if let Ok(Some(active)) = ctx.store.semantic_wait_by_id(active_id) {
-                                    let remaining = (active.deadline_at - chrono::Utc::now()).num_seconds().max(0);
-                                    let summary: String = active.condition.chars().take(80).collect();
-                                    return Err(format!(
-                                        "已有活动的语义等待（wait_id={}，截止 {} UTC，剩余约 {} 秒，条件：{}）。不能重复 start；请用 action=\"continue\" 继续当前等待，action=\"replace\"（需 condition、max_wait_secs、reason）更换条件，或 action=\"end\"（需 reason）结束它。",
-                                        active.wait_id,
-                                        active.deadline_at.format("%H:%M:%S"),
-                                        remaining,
-                                        summary,
-                                    ));
-                                }
+                            if let Some(active) = wait.filter(|w| w.is_active()) {
+                                let remaining = (active.deadline_at - active.last_observed_at).num_seconds().max(1);
+                                let summary: String = active.condition.chars().take(80).collect();
                                 return Err(format!(
-                                    "已有活动的语义等待（wait_id={active_id}）；不能重复 start，请改用 action=\"continue\"、action=\"replace\"（需 condition、max_wait_secs、reason）或 action=\"end\"（需 reason）"
+                                    "本轮开始时已有活动的语义等待（wait_id={}，截止 {} UTC，当时剩余约 {} 秒，条件：{}）。等待活动期间不能重复 start；请用 action=\"continue\" 继续当前等待，action=\"replace\"（需 condition、reason，max_wait_secs 可选）更换条件，或 action=\"end\"（需 reason）结束它；若已到期，请在下一轮看到过期后再 start。",
+                                    active.wait_id,
+                                    active.deadline_at.format("%H:%M:%S"),
+                                    remaining,
+                                    summary,
                                 ));
                             }
                             (SemanticWaitChange::Start { condition, max_wait_secs, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
                         }
                         WaitAction::Continue => {
-                            if input.condition.is_some() || input.max_wait_secs.is_some() || input.reason.is_some() {
-                                return Err("semantic_wait continue 只接受可选参数 quiet 和 wake_filter".into());
+                            if input.condition.is_some() || input.max_wait_secs.is_some() {
+                                return Err("semantic_wait continue 只接受可选参数 quiet、wake_filter 和 reason".into());
                             }
-                            (SemanticWaitChange::Continue { wait_id: wait_id()?, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
+                            let target = continuable_wait()?;
+                            (SemanticWaitChange::Continue { wait_id: target.wait_id, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
                         }
                         WaitAction::End => {
                             if input.condition.is_some() || input.max_wait_secs.is_some() || input.quiet.is_some() || input.wake_filter.is_some() {
                                 return Err("semantic_wait end 只接受 reason".into());
                             }
                             let reason = text(input.reason.ok_or_else(|| "semantic_wait end 需要 reason".to_owned())?)?;
-                            (SemanticWaitChange::End { wait_id: wait_id()?, reason }, false)
+                            (SemanticWaitChange::End { wait_id: active_wait()?.wait_id, reason }, false)
                         }
                         WaitAction::Replace => {
+                            let active = active_wait()?;
                             let condition = text(input.condition.ok_or_else(|| "semantic_wait replace 需要 condition".to_owned())?)?;
-                            let max_wait_secs = secs(input.max_wait_secs.ok_or_else(|| "semantic_wait replace 需要 max_wait_secs（1 至 600）".to_owned())?)?;
+                            let max_wait_secs = match input.max_wait_secs {
+                                Some(n) => secs(n)?,
+                                None => shenko_store::semantic_wait::inherited_replace_wait_secs(active),
+                            };
                             let reason = text(input.reason.ok_or_else(|| "semantic_wait replace 需要 reason".to_owned())?)?;
-                            (SemanticWaitChange::Replace { wait_id: wait_id()?, condition, max_wait_secs, reason, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
+                            (SemanticWaitChange::Replace { wait_id: active.wait_id, condition, max_wait_secs, reason, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
                         }
                     };
                     Ok(OutputAction::SemanticWait { change, quiet })

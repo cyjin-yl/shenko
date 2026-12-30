@@ -794,24 +794,55 @@ pub fn restore_inference_accounting(store: &Arc<shenko_store::Store>, agent_id: 
 /// disposition. The projection recognises it to tell the subject that a
 /// returning event was deferred by the system, not by the subject.
 pub(crate) const AUTO_DEFER_REASON: &str = "上一轮没来得及处理，先替你留着，不算忽略";
+pub(crate) const LEGACY_AUTO_DEFER_REASON: &str =
+    "本轮未明确处置；系统保留待复查，未推定主体决定忽略";
+pub(crate) const DIRECT_NATIVE_TOOL_RESULT_SETTLED_REASON: &str =
+    "直接原生工具回执已在本轮作为 tool_result 交付，自动完结";
+
+pub(crate) fn is_system_auto_defer_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(AUTO_DEFER_REASON) | Some(LEGACY_AUTO_DEFER_REASON)
+    )
+}
 
 fn dispositions_for_events(
     events: &[InboxEvent],
     authored: &mut std::collections::HashMap<EntityId, EventDisposition>,
     auto_defer_review_after: Option<chrono::DateTime<chrono::Utc>>,
+    auto_acknowledge: impl Fn(&InboxEvent) -> bool,
+    preserved_deferrals: &std::collections::HashMap<EntityId, EventDisposition>,
 ) -> Vec<EventDisposition> {
     events
         .iter()
         .map(|event| {
-            authored
-                .remove(&event.event_id)
-                .unwrap_or(EventDisposition {
-                    event_id: event.event_id.clone(),
-                    disposition: Disposition::Deferred,
-                    reason: Some(AUTO_DEFER_REASON.to_string()),
-                    priority: None,
-                    review_after: auto_defer_review_after,
-                })
+            authored.remove(&event.event_id).unwrap_or_else(|| {
+                if let Some(prior) = preserved_deferrals.get(&event.event_id) {
+                    EventDisposition {
+                        event_id: event.event_id,
+                        disposition: Disposition::Deferred,
+                        reason: prior.reason.clone(),
+                        priority: prior.priority,
+                        review_after: auto_defer_review_after,
+                    }
+                } else if auto_acknowledge(event) {
+                    EventDisposition {
+                        event_id: event.event_id,
+                        disposition: Disposition::Acknowledged,
+                        reason: Some(DIRECT_NATIVE_TOOL_RESULT_SETTLED_REASON.to_string()),
+                        priority: None,
+                        review_after: None,
+                    }
+                } else {
+                    EventDisposition {
+                        event_id: event.event_id,
+                        disposition: Disposition::Deferred,
+                        reason: Some(AUTO_DEFER_REASON.to_string()),
+                        priority: None,
+                        review_after: auto_defer_review_after,
+                    }
+                }
+            })
         })
         .collect()
 }
@@ -1069,6 +1100,8 @@ pub struct SubjectLoopState {
     prepared_model: Option<PreparedSubjectModel>,
     pub(super) context_registry: Arc<shenko_context_policy::PolicyRegistry>,
     pub(super) context_preparer: Option<ContextPreparer>,
+    pub(super) preparation_stop: tokio_util::sync::CancellationToken,
+    pub(super) subject_stop: tokio_util::sync::CancellationToken,
     pub(super) context_history_cache: Arc<shenko_context_policy::HistoryProjectionCache>,
     /// Pinned for one step, after replaying all accepted S0 usage into this
     /// service instance. A hot replacement must replay before collection.
@@ -1107,6 +1140,7 @@ pub struct SubjectLoopState {
     /// backoff an expiry applies before the step is re-run.
     pub(super) context_preparer_watchdog: crate::observability::ContextPreparerWatchdog,
     pub(super) context_preparer_backoff: std::time::Duration,
+    pub(super) context_preparer_shutdown_wait: std::time::Duration,
     pub(super) recent_rounds: crate::own_time::RecentRounds,
     /// Optional explicit override for constitution projection mode. When `None`,
     /// the subject reads the latest adopted `shenko.subject/constitution_mode`
@@ -1200,6 +1234,8 @@ impl SubjectLoopState {
             model_capabilities: None,
             context_registry,
             context_preparer: None,
+            preparation_stop: tokio_util::sync::CancellationToken::new(),
+            subject_stop: tokio_util::sync::CancellationToken::new(),
             context_history_cache: Arc::new(shenko_context_policy::HistoryProjectionCache::default()),
             contribution_registry: None,
             goals: vec![],
@@ -1217,6 +1253,7 @@ impl SubjectLoopState {
             log_throttle: crate::observability::SubjectLogThrottle::from_env(),
             context_preparer_watchdog: crate::observability::ContextPreparerWatchdog::from_env(),
             context_preparer_backoff: std::time::Duration::ZERO,
+            context_preparer_shutdown_wait: std::time::Duration::from_millis(500),
             recent_rounds: crate::own_time::RecentRounds::default(),
             constitution_mode: None,
             quiet: None,
@@ -1242,6 +1279,18 @@ impl SubjectLoopState {
         }
         self.contribution_registry = current;
         Ok(())
+    }
+
+    /// 即使运行时正在同步读取，也能从宿主信号线程取消准备器。
+    pub fn with_preparation_stop(mut self, stop: tokio_util::sync::CancellationToken) -> Self {
+        self.preparation_stop = stop;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_context_preparer_shutdown_wait(mut self, wait: std::time::Duration) -> Self {
+        self.context_preparer_shutdown_wait = wait;
+        self
     }
 
     pub fn with_broker(mut self, broker: shenko_broker::broker::BrokerHandle) -> Self {
@@ -1755,7 +1804,9 @@ async fn run_subject_loop_owned(
         // Execute one subject step (S0 → AwaitingModel → Committed)
         let retry_seal_at_entry = state.step.retry_reason_ref.clone();
         let executed_step_id = state.step.step_id;
-        let outcome = execute_step_with_hooks(seq, &events, &mut state, &cancel, hooks_ref.as_ref()).await;
+        let outcome = Box::pin(execute_step_with_hooks(
+            seq, &events, &mut state, &cancel, hooks_ref.as_ref(),
+        )).await;
         if !model_eligible() {
             break outcome.map(|_| ());
         }
@@ -1861,6 +1912,8 @@ async fn run_subject_loop_owned(
         tokio::task::yield_now().await;
     };
 
+    // 先取消仍在为后续步骤预备的只读工作，再做退出记录与收件箱结算。
+    crate::context_projection::stop_context_preparer(&mut state).await;
     // A Store boundary can refuse an in-progress pass after this writer's
     // owner explicitly closed admission. Preserve the durable step as-is;
     // cancellation alone, another writer's closure, an Unknown result or a
@@ -2851,6 +2904,7 @@ async fn execute_step_with_hooks(
     cancel: &tokio_util::sync::CancellationToken,
     hooks_ref: Option<&HookSnapshot>,
 ) -> Result<Option<CommitRef>, ShenkoError> {
+    state.subject_stop = cancel.clone();
     // The whole step is one reported phase. A step that returned without
     // sealing an S0 was indistinguishable from a step that did nothing; this
     // bound is what makes "the subject spent five minutes and never dispatched"
@@ -3514,7 +3568,7 @@ async fn execute_step_with_hooks(
                 .unwrap_or_default();
             crate::native_output::parse(step_id, outcome.result_ref.clone(), visible, &outcome, tools,
                 &crate::native_output::DecisionContext { channels: &state.channels, events: &input.events, store: &store,
-                    child_only: &child_only, source: &input.context.source, wait: input.semantic_wait.as_ref().filter(|wait| wait.is_active()).map(|wait| wait.wait_id) },
+                    child_only: &child_only, source: &input.context.source, wait: input.semantic_wait.as_ref() },
                 input.context.payload_layout.as_ref().is_some_and(|layout| layout.require_output_end))
                 .map(|mut output| { output.direct_input_ids.clone_from(&input.direct_input_ids); output })
         } else {
@@ -4109,10 +4163,35 @@ async fn execute_step_with_hooks(
     // preserving Decision 0011 §4 (`Deferred`, never silently ignored).
     let events = input.events.as_slice();
     let auto_defer_review_after = (!publication_intents.is_empty()).then_some(review_at);
+    let direct_tool_ids: Vec<EntityId> = events
+        .iter()
+        .filter(|event| store.is_direct_native_tool_result(event))
+        .map(|event| event.event_id)
+        .collect();
+    let preserved_direct_deferrals: std::collections::HashMap<EntityId, EventDisposition> =
+        if direct_tool_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            store
+                .prior_deferral_dispositions(state.agent_id, &direct_tool_ids)?
+                .into_iter()
+                .filter(|prior| !is_system_auto_defer_reason(prior.reason.as_deref()))
+                .map(|prior| (prior.event_id, prior))
+                .collect()
+        };
     let mut event_dispositions = Vec::with_capacity(events.len());
     let mut skipped_prior_dispositions = 0usize;
     let subject_authored: std::collections::HashSet<EntityId> = authored.keys().copied().collect();
-    for disposition in dispositions_for_events(events, &mut authored, auto_defer_review_after) {
+    for disposition in dispositions_for_events(
+        events,
+        &mut authored,
+        auto_defer_review_after,
+        |event| {
+            store.is_direct_native_tool_result(event)
+                && !preserved_direct_deferrals.contains_key(&event.event_id)
+        },
+        &preserved_direct_deferrals,
+    ) {
         if store
             .event_disposition_commit(state.agent_id, disposition.event_id)?
             .is_some()
@@ -4463,7 +4542,7 @@ pub(super) async fn execute_step(
         .clone()
         .or_else(|| state.plugin_context.try_service::<HookRegistry>().ok());
     let hooks = registry.as_ref().map(|registry| registry.snapshot());
-    execute_step_with_hooks(seq, events, state, cancel, hooks.as_ref()).await
+    Box::pin(execute_step_with_hooks(seq, events, state, cancel, hooks.as_ref())).await
 }
 
 /// A protocol rejection is conclusive, unlike an unknown provider outcome.
@@ -5077,7 +5156,13 @@ mod output_budget_tests {
             },
         );
         let review_at = chrono::Utc::now() + chrono::Duration::seconds(20);
-        let out = dispositions_for_events(&[e1.clone(), e2.clone()], &mut authored, Some(review_at));
+        let out = dispositions_for_events(
+            &[e1.clone(), e2.clone()],
+            &mut authored,
+            Some(review_at),
+            |_| false,
+            &std::collections::HashMap::new(),
+        );
         let auto = out.iter().find(|d| d.event_id == e1.event_id).unwrap();
         let explicit = out.iter().find(|d| d.event_id == e2.event_id).unwrap();
         assert_eq!(auto.disposition, Disposition::Deferred);

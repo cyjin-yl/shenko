@@ -79,7 +79,7 @@ pub struct HistoryProjectionCache {
 
 #[derive(Default)]
 struct ProjectionIndex {
-    binding: Option<(usize, EntityId)>,
+    binding: Option<(EntityId, EntityId)>,
     leaf: Option<u64>,
     revision: Option<u64>,
     calls: BTreeMap<u64, IndexedCall>,
@@ -278,7 +278,9 @@ impl StoreHistory {
     }
 
     fn advance_from_rows(&self, index: &mut ProjectionIndex, through: u64) -> Result<(), StorageError> {
-        let binding = (Arc::as_ptr(&self.store) as usize, self.session_id);
+        // 同一次打开派生的独立只读连接共享缓存，重开则换代。
+        crate::preparation::check_preparation()?;
+        let binding = (self.store.capabilities.incarnation, self.session_id);
         if index.binding != Some(binding) {
             *index = ProjectionIndex { binding: Some(binding), ..Default::default() };
         }
@@ -289,6 +291,7 @@ impl StoreHistory {
             *index = ProjectionIndex { binding: Some(binding), ..Default::default() };
         }
         for binding in changed {
+            crate::preparation::check_preparation()?;
             let sequences = index.by_binding.get(&binding).cloned().unwrap_or_default();
             for seq in sequences {
                 if let Some(call) = index.calls.get(&seq) {
@@ -317,6 +320,7 @@ impl StoreHistory {
         // SQLite selects call/result rows over original ancestral segments.
         // Fixed bounds and a global row limit avoid loading ordinary bodies.
         while from <= through {
+            crate::preparation::check_preparation()?;
             let page = self.store.branch_history_call_page(self.session_id,
                 i64::try_from(from).map_err(storage)?, i64::try_from(through).map_err(storage)?, 512)
                 .map_err(storage)?;
@@ -499,6 +503,7 @@ impl StoreHistory {
     }
 
     fn item_with(&self, event: StoredSessionEvent, outcome: Option<Outcome>) -> Result<HistoryItem, StorageError> {
+        crate::preparation::check_preparation()?;
         let seq = u64::try_from(event.seq)
             .map_err(|_| StorageError(format!("event {} has negative seq", event.event_id)))?;
         let readable_in_full = event.readable_in_full();
@@ -838,6 +843,7 @@ fn storage(error: impl std::fmt::Display) -> StorageError {
 
 impl HistorySource for StoreHistory {
     fn read_range(&self, from: u64, to: u64) -> Result<Vec<HistoryItem>, StorageError> {
+        crate::preparation::check_preparation()?;
         let to = i64::try_from(to).unwrap_or(i64::MAX);
         let from = i64::try_from(from).map_err(storage)?;
         self.store
@@ -849,6 +855,7 @@ impl HistorySource for StoreHistory {
     }
 
     fn read_event(&self, event_id: EntityId) -> Result<Option<HistoryItem>, StorageError> {
+        crate::preparation::check_preparation()?;
         self.store
             .branch_history_event(self.session_id, event_id)
             .map_err(storage)?

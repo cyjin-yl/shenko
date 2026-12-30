@@ -197,15 +197,54 @@ impl Store {
                     if encoded["kind"].as_str() != Some(&call.name) || call.name == "remember" { return Err(invalid()); }
                     let mut arguments = args;
                     let mut candidate = serde_json::json!({ "kind": call.name });
+                    if call.name == "dispose" {
+                        let candidates: Vec<EntityId> =
+                            plan.events.iter().map(|event| event.event_id).collect();
+                        arguments = shenko_types::output::resolve_disposition_args(
+                            arguments,
+                            &candidates,
+                        )
+                        .map_err(|_| invalid())?;
+                    }
                     if call.name == "semantic_wait" {
                         // Being quiet belongs to the choice, not to the wait it changes.
                         if let Some(quiet) = arguments.as_object_mut().and_then(|arguments| arguments.remove("quiet")) {
                             candidate["quiet"] = quiet;
                         }
-                        let wait = plan.semantic_wait.as_ref().filter(|wait| wait.is_active());
-                        match (arguments["action"].as_str(), wait) {
-                            (Some("start"), None) => {},
-                            (Some("continue" | "end" | "replace"), Some(wait)) => {
+                        let active_wait = plan.semantic_wait.as_ref().filter(|wait| wait.is_active());
+                        let continuable_wait = plan.semantic_wait.as_ref().filter(|wait| {
+                            wait.is_active()
+                                || matches!(
+                                    wait.status,
+                                    shenko_types::subject::SemanticWaitStatus::Expired { .. }
+                                )
+                        });
+                        match arguments["action"].as_str() {
+                            Some("start") => {}
+                            Some("continue") => {
+                                let wait = continuable_wait.ok_or_else(invalid)?;
+                                if let Some(obj) = arguments.as_object_mut() {
+                                    if let Some(reason) = obj.get("reason")
+                                        && !reason.is_string()
+                                        && !reason.is_null()
+                                    {
+                                        return Err(invalid());
+                                    }
+                                    obj.remove("reason");
+                                }
+                                arguments["wait_id"] = serde_json::to_value(wait.wait_id)?;
+                            }
+                            Some("end") => {
+                                let wait = active_wait.ok_or_else(invalid)?;
+                                arguments["wait_id"] = serde_json::to_value(wait.wait_id)?;
+                            }
+                            Some("replace") => {
+                                let wait = active_wait.ok_or_else(invalid)?;
+                                if arguments.get("max_wait_secs").is_none_or(Value::is_null) {
+                                    arguments["max_wait_secs"] = serde_json::to_value(
+                                        crate::semantic_wait::inherited_replace_wait_secs(wait),
+                                    )?;
+                                }
                                 arguments["wait_id"] = serde_json::to_value(wait.wait_id)?;
                             }
                             _ => return Err(invalid()),

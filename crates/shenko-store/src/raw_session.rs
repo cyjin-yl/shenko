@@ -423,6 +423,23 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
                    SELECT 1 FROM web_input_withdrawals w
                    WHERE w.agent_id=i.agent_id AND w.event_id=i.event_id
                      AND w.result='\"withdrawn_before_presentation\"')
+               AND NOT (
+                   i.kind='task_result' AND i.source='native-child'
+                   AND COALESCE(
+                       json_type(d.disposition)='object'
+                       AND json_extract(d.disposition,'$.disposition')='deferred'
+                       AND json_extract(d.disposition,'$.reason') IN (
+                           '上一轮没来得及处理，先替你留着，不算忽略',
+                           '本轮未明确处置；系统保留待复查，未推定主体决定忽略'
+                       ),
+                       0
+                   )
+                   AND EXISTS (
+                       SELECT 1 FROM tasks t
+                       WHERE t.task_id=json_extract(i.data,'$.task_id')
+                         AND COALESCE(json_extract(t.data,'$.kind'),'')<>'model.child'
+                   )
+               )
                AND (i.consumed=0 OR i.event_id IN (SELECT value FROM json_each(?3)) OR d.disposition='\"deferred\"'
                     OR json_extract(d.disposition,'$.disposition')='deferred')
                AND (d.disposition IS NULL OR d.disposition='\"deferred\"'
@@ -1565,6 +1582,28 @@ impl Store {
         self.quiet_subject_has_news_with_filter(agent_id, branch, after_seq, since, None)
     }
 
+    /// Whether `event` is a direct native tool's `task_result` (such as
+    /// `context.notebook`, `bash`, `memory.query`, or `issue.submit`) rather
+    /// than an asynchronous `model.child` run or external inbound event.
+    ///
+    /// Direct native tool results are delivered to the model as native
+    /// `tool_result` messages paired with their `tool_call`, so they do not
+    /// require manual `dispose` and settle automatically on S1 commit.
+    pub fn is_direct_native_tool_result(&self, event: &shenko_types::inbox::InboxEvent) -> bool {
+        if event.kind != shenko_types::inbox::InboxEventKind::TaskResult
+            || event.source != "native-child"
+        {
+            return false;
+        }
+        let Ok(result) =
+            serde_json::from_value::<shenko_types::task::TaskResult>(event.payload.clone())
+        else {
+            return false;
+        };
+        self.external_task(result.task_id)
+            .is_ok_and(|task| task.kind != crate::external::MODEL_CHILD_KIND)
+    }
+
     /// Same quiet wakeup rule as `quiet_subject_has_news`, with an optional
     /// subject-chosen `wake_filter` over pending input rows. When `wake_filter`
     /// is `None` (or unconstrained), the SQL and verdict are byte-for-byte the
@@ -1578,9 +1617,22 @@ impl Store {
         let conn = self.ledger.conn.lock();
         let input: bool = match wake_filter.filter(|f| !f.is_unconstrained()) {
             None => conn.prepare_cached(&format!("{PENDING_INBOX_ELIGIBLE}
-                SELECT EXISTS(SELECT 1 FROM eligible e JOIN effective_disp d ON d.event_id=e.event_id
-                    WHERE d.commit_seq IS NULL
-                       OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4))"))
+                SELECT EXISTS(SELECT 1 FROM eligible e
+                    JOIN effective_disp d ON d.event_id=e.event_id
+                    JOIN inbox_events i ON i.event_id=e.event_id
+                    WHERE (
+                        (d.commit_seq IS NULL
+                         AND NOT (
+                             i.kind='task_result' AND i.source='native-child'
+                             AND COALESCE(json_extract(i.data,'$.outcome'),'')='succeeded'
+                             AND EXISTS (
+                                 SELECT 1 FROM tasks t
+                                 WHERE t.task_id=json_extract(i.data,'$.task_id')
+                                   AND COALESCE(json_extract(t.data,'$.kind'),'')<>'model.child'
+                             )
+                         ))
+                        OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4)
+                    ))"))
                 .and_then(|mut stmt| stmt.query_row(
                     params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", since.to_rfc3339()], |row| row.get(0)))
                 .map_err(storage_error)?,
@@ -1589,8 +1641,19 @@ impl Store {
                     SELECT e.source, i.data FROM eligible e
                     JOIN effective_disp d ON d.event_id=e.event_id
                     JOIN inbox_events i ON i.event_id=e.event_id
-                    WHERE d.commit_seq IS NULL
-                       OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4)"))
+                    WHERE (
+                        (d.commit_seq IS NULL
+                         AND NOT (
+                             i.kind='task_result' AND i.source='native-child'
+                             AND COALESCE(json_extract(i.data,'$.outcome'),'')='succeeded'
+                             AND EXISTS (
+                                 SELECT 1 FROM tasks t
+                                 WHERE t.task_id=json_extract(i.data,'$.task_id')
+                                   AND COALESCE(json_extract(t.data,'$.kind'),'')<>'model.child'
+                             )
+                         ))
+                        OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4)
+                    )"))
                     .map_err(storage_error)?;
                 let mut rows = stmt.query(
                     params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", since.to_rfc3339()])
@@ -2182,6 +2245,10 @@ impl Store {
                     }
                     OutputAction::SemanticWait { change, quiet } => {
                         let (state, reference): (String, Option<String>) = tx.query_row("SELECT state,result_ref FROM subject_intents WHERE intent_id=?1", [action.to_string()], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
+                        let expired = reference
+                            .as_deref()
+                            .is_some_and(|r| r.starts_with("semantic-wait:expired:"));
+                        let effective_quiet = *quiet && !expired;
                         let filter = match change {
                             shenko_types::subject::SemanticWaitChange::Start { wake_filter, .. }
                             | shenko_types::subject::SemanticWaitChange::Continue { wake_filter, .. }
@@ -2189,10 +2256,14 @@ impl Store {
                             shenko_types::subject::SemanticWaitChange::End { .. } => None,
                         };
                         serde_json::json!({
-                            "status":state,
-                            "receipt":reference.map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))),
-                            "quiet": quiet,
-                            "effective_wakeup_rule": shenko_types::subject::wakeup_rule_note(*quiet, filter),
+                            "status": state,
+                            "receipt": reference.map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))),
+                            "quiet": effective_quiet,
+                            "effective_wakeup_rule": if expired {
+                                "该语义等待已到时限自然结束，本轮不再保持静默；如需继续等待可用 action=\"start\" 开启新的等待。".to_owned()
+                            } else {
+                                shenko_types::subject::wakeup_rule_note(*quiet, filter)
+                            },
                         })
                     }
                     OutputAction::Reconcile { spec } => {

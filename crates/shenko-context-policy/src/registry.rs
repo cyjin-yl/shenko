@@ -681,6 +681,7 @@ impl PolicyRegistry {
         let mut attempts = Vec::new();
         let mut reserve_candidate = None;
         for (policy, manifest, epoch) in self.candidates() {
+            crate::preparation::check_preparation()?;
             if let Availability::Unavailable(reason) = policy.availability(caps) {
                 attempts.push(Attempt {
                     policy: manifest.id,
@@ -690,6 +691,7 @@ impl PolicyRegistry {
             }
             let input =
                 ContextInput { base: self.base(items, epoch)?, items, reserved, caps, used_tokens, rollover };
+            crate::preparation::check_preparation()?;
             let result = policy.prepare(&input).and_then(|window| {
                 let actual = entry_tokens(&window.entries);
                 if actual != u64::from(window.cost.window_tokens) {
