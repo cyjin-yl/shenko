@@ -1701,13 +1701,6 @@ fn self_owned_subject_root_admission_commits_without_duplicate_identity() -> Res
     Ok(())
 }
 
-/// A start reads a decision again only when the step's own S1 did not mark it.
-fn require_decision_read(ledger: &std::path::Path, step: EntityId) -> Result<()> {
-    rusqlite::Connection::open(ledger)?.execute(
-        "UPDATE subject_intent_steps SET migration='historical-reconcile' WHERE step_id=?1", [step.to_string()])?;
-    Ok(())
-}
-
 #[test]
 fn heartbeat_renews_while_dispatcher_validation_reads_cold_cas() -> Result<()> {
     use shenko_node::{ModelEligibility, ModelUsabilityEvidence, ModelUsabilityOutcome, ModelUsabilitySource};
@@ -1716,7 +1709,6 @@ fn heartbeat_renews_while_dispatcher_validation_reads_cold_cas() -> Result<()> {
     let (head, step, next) = prepared_fixture_step(&store, agent)?;
     let decision_ref = step.decision_ref.clone().context("decision ref")?;
     store.commit_step_and_advance_head(&step, &head, next)?;
-    require_decision_read(&fixture.0.join("shenko.db"), step.step_id)?;
 
     // Block the real CAS decision read used by dispatcher obligation
     // validation until this test releases it.
@@ -1800,7 +1792,6 @@ fn heartbeat_renews_while_second_dispatcher_pass_reads_cold_cas() -> Result<()> 
     let (head, step, next) = prepared_fixture_step(&store, agent)?;
     let decision_ref = step.decision_ref.clone().context("decision ref")?;
     store.commit_step_and_advance_head(&step, &head, next)?;
-    require_decision_read(&fixture.0.join("shenko.db"), step.step_id)?;
 
     // Block the real CAS decision read used by dispatcher obligation
     // validation, serving the FIFO twice: the invalidated first pass and the

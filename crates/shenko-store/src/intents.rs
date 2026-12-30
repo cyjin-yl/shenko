@@ -657,7 +657,7 @@ impl Store {
                 if historical {
                     "historical-reconcile"
                 } else {
-                    crate::subject_state::NATIVE_S1
+                    "S1-native-v1"
                 }
             ],
         )
@@ -1086,8 +1086,8 @@ impl Store {
     /// Called once before releasing the recovered subject. Invalidates only
     /// dispatch authority; old callbacks can still enter EvidenceIngress.
     ///
-    /// Obligation validation authenticates the CAS decision of each step that
-    /// an obligation names. Those reads may be slow on a cold disk, so it runs
+    /// Obligation validation authenticates a CAS decision object for every
+    /// committed step. That read may take minutes on a cold disk, so it runs
     /// on a read snapshot before the writer reservation and installation
     /// permit are acquired, streaming each object straight from CAS: no
     /// object bytes are cached and nothing is read under the permit. The
@@ -1163,7 +1163,7 @@ impl Store {
         if old_steps.is_empty() {
             // Nothing is written before validation, so validate the snapshot
             // now; no object bytes survive into the write transaction.
-            self.validate_own_obligation_rows(&rows)?;
+            self.validate_obligation_rows(&rows)?;
         } else {
             // Historical steps are materialized by the write transaction,
             // but their validation must not read CAS under the installation
@@ -1173,7 +1173,7 @@ impl Store {
             // calls to the same state, and the snapshot check above proves
             // that state is still current at write time.
             let projected = self.project_dispatcher_old_steps(&old_steps)?;
-            self.validate_own_obligation_rows(&projected)?;
+            self.validate_obligation_rows(&projected)?;
         }
         Ok(SubjectDispatcherPlan { rows, old_steps })
     }

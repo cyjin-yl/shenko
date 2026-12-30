@@ -825,8 +825,6 @@ fn parse_timestamp(value: &str) -> Result<chrono::DateTime<chrono::Utc>, ShenkoE
 
 
 pub(crate) const OBLIGATION_TERMINAL_CONTRACT: &str = "subject/obligation-terminal/1";
-/// Marks a step whose intents and obligations its own S1 wrote.
-pub(crate) const NATIVE_S1: &str = "S1-native-v1";
 
 /// Bind the parsed action to exactly one policy, rejecting duplicate targets.
 pub(crate) fn obligation_requests(
@@ -995,36 +993,6 @@ impl Store {
         &self,
         rows: &[crate::cognition_archive::CognitionRow],
     ) -> anyhow::Result<()> {
-        self.validate_obligations(rows, |_| true)
-    }
-
-    /// The same facts for this store's own rows at a start. S1 writes a
-    /// step's obligations, their settlements and its marker in one
-    /// transaction, so a marked step that no obligation row names made none,
-    /// and its decision is not read again. Rows from elsewhere get no such
-    /// credit.
-    pub(crate) fn validate_own_obligation_rows(
-        &self,
-        rows: &[crate::cognition_archive::CognitionRow],
-    ) -> anyhow::Result<()> {
-        let mut complete: HashSet<&str> = rows.iter()
-            .filter(|row| row.table == "subject_intent_steps" && row.value("migration") == Some(NATIVE_S1))
-            .map(|row| row.key.as_str()).collect();
-        for row in rows {
-            if row.table == "subject_obligations" || (row.table == "subject_intents"
-                && row.value("contract") == Some(OBLIGATION_TERMINAL_CONTRACT))
-            {
-                complete.remove(row.value("step_id").unwrap_or_default());
-            }
-        }
-        self.validate_obligations(rows, |step| !complete.contains(step))
-    }
-
-    fn validate_obligations(
-        &self,
-        rows: &[crate::cognition_archive::CognitionRow],
-        reads_decision_of: impl Fn(&str) -> bool,
-    ) -> anyhow::Result<()> {
         let read = |object: &shenko_types::object::ObjectRef| self.obligation_object_bytes(object);
         use anyhow::{Context, ensure};
         use std::collections::HashMap;
@@ -1112,7 +1080,7 @@ impl Store {
         let mut applied: HashMap<String, (ObligationTerminalState, BranchId, u64)> = HashMap::new();
         let mut rejected = Vec::new();
         let mut bound_intents = HashSet::new();
-        for step_row in steps.values().filter(|row| reads_decision_of(&row.key)) {
+        for step_row in steps.values() {
             // Unrelated legacy steps may predate the typed decision shape.
             // Only decisions claiming an obligation fact enter this contract.
             let step: SubjectStep = match step_row.value("data").map(serde_json::from_str).transpose() {
@@ -1170,7 +1138,7 @@ impl Store {
             let committed_at = step.commit_ref.context("terminal step commit missing")?;
             let marker = rows.iter().find(|row| row.table == "subject_intent_steps" && row.key == step_row.key)
                 .context("terminal step is missing intent materialization")?;
-            ensure!(marker.value("migration") == Some(NATIVE_S1), "terminal step has no native S1 materialization");
+            ensure!(marker.value("migration") == Some("S1-native-v1"), "terminal step has no native S1 materialization");
             let sealed = self.sealed_obligations_with(&decision, &read)?;
             for (id, change) in requests {
                 let target = change.obligation_id.to_string();
