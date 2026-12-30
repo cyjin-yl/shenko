@@ -2196,7 +2196,7 @@ async fn child_contributions_survive_registry_replacement_and_reopen_without_reu
             .unwrap();
     let context = cordis_core::Context::new();
     let restored = Arc::new(ContributionRegistry::new());
-    context.provide(restored.clone()).unwrap();
+    let _ = context.provide(restored.clone()).unwrap();
     publish(&restored, vec![item.clone(), fresh]);
     let _reader = ModelChildHandler::new(reopened, handle, context).unwrap();
     assert!(restored.collect(&scope, 3).contributions.is_empty());
@@ -2693,10 +2693,16 @@ async fn owner_message_reaches_a_running_child_and_is_settled_once() {
         rendered.iter().any(|content| content == &turn),
         "the running child never read the owner message: {rendered:?}"
     );
+    assert!(
+        rendered
+            .last()
+            .is_some_and(|content| content.starts_with("[remaining_budget] ")),
+        "the ephemeral budget note stays at the very tail so the prefix remains stable: {rendered:?}"
+    );
     assert_eq!(
-        rendered.last().map(String::as_str),
+        rendered.iter().rev().nth(1).map(String::as_str),
         Some(turn.as_str()),
-        "a delivered message is the newest user turn of the same discussion"
+        "a delivered message is the newest discussion turn right before the ephemeral budget note"
     );
 
     let result = store.native_task_result(task.task_id).unwrap().unwrap();
@@ -2738,13 +2744,17 @@ async fn owner_message_reaches_a_running_child_and_is_settled_once() {
         sealed["dialogue"][0]["target_task_id"],
         serde_json::json!(task.task_id)
     );
-    let sealed_turn = &sealed["payload"]["messages"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap()["parts"][0];
+    let sealed_messages = sealed["payload"]["messages"].as_array().unwrap();
+    assert!(sealed_messages.len() >= 2);
+    let sealed_turn = &sealed_messages[sealed_messages.len() - 2]["parts"][0];
     assert_eq!(sealed_turn["type"], "text");
     assert_eq!(sealed_turn["text"], serde_json::json!(turn));
+    assert!(sealed_messages
+        .last()
+        .unwrap()["parts"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("[remaining_budget]"));
     assert_eq!(
         store
             .external_operation_attempts(steps[1].operation_id)
@@ -3966,7 +3976,7 @@ async fn team_members_talk_directly_and_share_one_prompt_prefix() {
     };
     assert!(extends("甲", a[0], a[1]) > 0);
     for pair in b.windows(2) {
-        extends("乙", &pair[0], &pair[1]);
+        extends("乙", pair[0], pair[1]);
     }
 
     // 甲's message reached 乙 without the subject, and 乙's answer reached 甲.
