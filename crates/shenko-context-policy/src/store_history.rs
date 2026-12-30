@@ -36,7 +36,7 @@ use crate::notes::{
     RolloverJournal,
 };
 use crate::RolloverRequest;
-use crate::policy::{Derivative, WINDOW_BODY_VERSION};
+use crate::policy::{Derivative, WINDOW_BODY_VERSION, WindowEntry};
 use crate::window::{CommittedWindow, WindowAppend, WindowLedger, WindowLog};
 
 #[derive(Clone, Default, Deserialize)]
@@ -1028,10 +1028,28 @@ impl StoreWindowLog {
                 if window.holds_images() { return Ok(None); }
                 let ledger = WindowLedger::new(Arc::new(log));
                 let states = ledger.baseline(&window)?.states().clone();
-                return Ok(Some(window.forked(states)));
+                let mut window = window.forked(states);
+                self.show_current_note(&mut window)?;
+                return Ok(Some(window));
             }
         }
         Ok(None)
+    }
+
+    /// The cut shows the notebook as it was then. The journal of this branch
+    /// has what the notebook became until the fork.
+    fn show_current_note(&self, window: &mut CommittedWindow) -> Result<(), StorageError> {
+        let Some(at) = window.entries.iter().position(|entry| matches!(entry, WindowEntry::Note { .. })) else { return Ok(()) };
+        match StoreNotesJournal::new(Arc::clone(&self.store), self.scope_id).visible().map_err(storage)?
+            .filter(|note| !note.text.trim().is_empty())
+        {
+            Some(note) => window.entries[at] = WindowEntry::Note {
+                revision: note.revision, source: note.source, tokens: crate::estimate_tokens(&note.text), text: note.text },
+            None => { window.entries.remove(at); }
+        }
+        window.cost.window_tokens = window.entries.iter().map(WindowEntry::tokens).sum();
+        window.cost.recompute_tokens = window.cost.window_tokens;
+        Ok(())
     }
 
     /// Bounded page of committed window metadata, newest generation first:
@@ -1152,7 +1170,8 @@ impl WindowLog for StoreWindowLog {
             current == generation_u64 && profile.as_str() == profile_digest) {
             return Ok(());
         }
-        let next = current.rebound(generation_u64);
+        let mut next = current.rebound(generation_u64);
+        WindowLedger::new(Arc::new(Self::new(Arc::clone(&self.store), self.scope_id))).bound_rebind(&current, &mut next)?;
         match self.store.rebind_context_model_generation(self.scope_id, current.id,
             i64::try_from(current.model_generation).map_err(storage)?, generation, profile_digest,
             &Self::encode(&next)?).map_err(storage)? {
@@ -1883,20 +1902,27 @@ mod projection_index_tests {
         let parent_history = StoreHistory::new(store.clone(), parent_scope, Arc::new(crate::estimate_tokens));
         let parent_ledger = WindowLedger::new(parent.clone());
         let entry = crate::WindowEntry::Pointer { from: 0, to: 1, note: "archived".into(), tokens: 1 };
+        let notes = StoreNotesJournal::new(store.clone(), parent_scope);
+        notes.replace(0, "cleared before the fork", NoteSource::Tool).unwrap();
+        let written = WindowEntry::Note { revision: 1, source: NoteSource::Tool,
+            text: "cleared before the fork".into(), tokens: 5 };
         let cut = parent_ledger.commit(crate::PreparedWindow {
             base: crate::WindowBase { source_window: parent_ledger.current().unwrap().id, leaf_seq: 1,
                 model_generation: 0, policy_epoch: 0 },
-            policy: crate::PolicyManifest::default(), entries: vec![entry.clone()],
+            policy: crate::PolicyManifest::default(), entries: vec![written, entry.clone()],
             carried_calls: vec![], derivatives: vec![], cost: crate::CostReport::default(),
         }, &parent_history).unwrap();
-        parent.rebind_model(1, "other tools").unwrap();
+        for generation in 1..=6 { parent.rebind_model(generation, &format!("other tools {generation}")).unwrap(); }
         let kept = parent.head().unwrap();
-        assert_eq!((kept.entries, kept.covers_through), (vec![entry.clone()], Some(1)));
+        assert_eq!((kept.entries, kept.covers_through), (cut.entries.clone(), Some(1)));
+        assert!(parent.all().unwrap().iter().skip(2).any(|window| !window.call_states_delta),
+            "rebinds keep the limit on what a cold fold reads");
+        notes.clear(1).unwrap();
         let fork = store.fork_subject_branch(&head, BranchId(scope.0), "projection cache ancestry").unwrap();
         assert_eq!(fork.parent_history_leaf, Some(1));
         let first = StoreWindowLog::new(store.clone(), scope).head().unwrap();
         assert_eq!((first.entries, first.covers_through, first.generation), (vec![entry], Some(1), 0),
-            "a fork starts from the cut of its parent, not from the whole raw history");
+            "a fork starts from the cut of its parent with its own notebook, not from the whole raw history");
         assert_eq!(first.call_states, cut.call_states);
         assert!(!first.call_states_delta);
         let cache = Arc::new(HistoryProjectionCache::default());
@@ -1963,8 +1989,11 @@ mod projection_index_tests {
                 data: serde_json::json!({"v":1,"call_id":format!("later-{seq}"),"operation_id":operation}).to_string() });
         }
         store.commit(more).unwrap();
-        history.call_items(last).unwrap();
-        drop(history);
+        // The preparer warms the shared index through a view that only reads.
+        let warm = StoreHistory::with_cache(store.cancellable_history_view(|| false).unwrap(), scope,
+            Arc::new(crate::estimate_tokens), cache.clone());
+        warm.call_items(last).unwrap();
+        drop((warm, history));
         drop(store);
         let reopened = Arc::new(Store::open(db, cas).unwrap());
         let history = StoreHistory::new(reopened, scope, Arc::new(crate::estimate_tokens));

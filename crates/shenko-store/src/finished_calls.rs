@@ -6,9 +6,9 @@
 //! execution clock it was read at: when the binding of its call changed later,
 //! the reader asks for the facts again.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
-use rusqlite::{ErrorCode, TransactionBehavior, params};
+use rusqlite::{ErrorCode, Transaction, TransactionBehavior, params};
 use shenko_types::{error::ShenkoError, ids::EntityId};
 
 use crate::store::{Store, storage_error};
@@ -86,37 +86,44 @@ impl Store {
         Ok(found)
     }
 
-    /// Keeps the outcomes for the next start. Losing them only costs that
-    /// start the reads, so a failure is reported and does not stop the caller.
+    /// Keeps the outcomes for the next start.
     pub fn remember_finished_calls(&self, rules: u32, calls: &[FinishedCall]) {
-        if let Err(error) = self.write_finished_calls(rules, calls) {
-            tracing::warn!(%error, calls = calls.len(), "outcomes of past calls were not kept");
-        }
+        self.remember("outcomes of past calls", |tx| {
+            let mut insert = tx.prepare_cached(
+                "INSERT OR REPLACE INTO local_finished_calls VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
+            for call in calls {
+                insert.execute(params![call.session_id.to_string(), call.seq, rules, call.revision, call.ok,
+                    call.operation_id, call.task_kind])?;
+            }
+            Ok(())
+        });
     }
 
-    fn write_finished_calls(&self, rules: u32, calls: &[FinishedCall]) -> Result<(), ShenkoError> {
-        let busy = std::cell::Cell::new(false);
-        let failed = |error: rusqlite::Error| {
-            busy.set(matches!(error.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)));
-            storage_error(error)
+    /// Writes local rows that can be rebuilt. Losing them only costs another
+    /// read, so a failure is reported and does not stop the caller. A read
+    /// view hands them to the store that it was opened from.
+    pub(crate) fn remember(&self, what: &str, write: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()>) {
+        let ledger = match &self.writer {
+            None => Arc::clone(&self.ledger),
+            Some(writer) => match writer.upgrade() { Some(ledger) => ledger, None => return },
         };
-        self.ledger.with_mutation(
+        // The writer closes only when the database itself is in doubt, not
+        // for rows that were taken back completely.
+        let taken_back = std::cell::Cell::new(false);
+        let result = ledger.with_mutation(
             || {
-                let mut conn = self.ledger.conn.lock();
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
-                {
-                    let mut insert = tx.prepare_cached(
-                        "INSERT OR REPLACE INTO local_finished_calls VALUES (?1,?2,?3,?4,?5,?6,?7)").map_err(failed)?;
-                    for call in calls {
-                        insert.execute(params![call.session_id.to_string(), call.seq, rules, call.revision, call.ok,
-                            call.operation_id, call.task_kind]).map_err(failed)?;
-                    }
-                }
-                tx.commit().map_err(failed)
+                let mut conn = ledger.conn.lock();
+                let result = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+                    .and_then(|tx| { write(&tx)?; tx.commit() });
+                result.map_err(|error| {
+                    taken_back.set(conn.is_autocommit() && !matches!(error.sqlite_error_code(),
+                        Some(ErrorCode::SystemIoFailure | ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)));
+                    storage_error(error)
+                })
             },
-            // Another writer holding the database is no reason to close this one.
-            |error: &ShenkoError| matches!(error, ShenkoError::Storage(_)) && !busy.get(),
-        )
+            |_: &ShenkoError| !taken_back.get(),
+        );
+        if let Err(error) = result { tracing::warn!(%error, "{what} were not kept"); }
     }
 }
 
@@ -130,7 +137,7 @@ mod tests {
         let store = Store::open(root.join("shenko.db"), root.join("cas")).unwrap();
         let session_id = EntityId::new();
         let call = |seq| FinishedCall { session_id, seq, revision: 5, ok: true, operation_id: None, task_kind: None };
-        store.write_finished_calls(1, &[call(1), call(2), call(9)]).unwrap();
+        store.remember_finished_calls(1, &[call(1), call(2), call(9)]);
         store.ledger.conn.lock().execute_batch(
             "INSERT INTO context_execution_revisions(binding_id,revision) VALUES('same',5),('changed',6)").unwrap();
         let known = store.finished_calls(1, &[(session_id, 1, 2)]).unwrap();
@@ -145,9 +152,16 @@ mod tests {
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         store.remember_finished_calls(1, &[call(20)]);
         other.execute_batch("ROLLBACK").unwrap();
-        store.write_finished_calls(1, &[call(21)]).unwrap();
+        store.remember_finished_calls(1, &[call(21)]);
         let known = store.finished_calls(1, &[(session_id, 20, 21)]).unwrap();
         assert_eq!((known.get(session_id, 20, None), known.get(session_id, 21, None)), (None, Some(&call(21))));
+        // So is one that the database refuses.
+        store.ledger.conn.lock().execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON local_finished_calls
+            BEGIN SELECT RAISE(ABORT, 'refused'); END").unwrap();
+        store.remember_finished_calls(1, &[call(22)]);
+        assert!(store.finished_calls(1, &[(session_id, 22, 22)]).unwrap().get(session_id, 22, None).is_none());
+        assert!(store.ledger.writer_is_open());
+        store.commit(shenko_types::store::WriteBatch::new()).unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(root);
     }

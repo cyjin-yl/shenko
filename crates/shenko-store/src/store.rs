@@ -77,6 +77,8 @@ pub struct Store {
     /// classifies every assistant item; the outcome object (with the raw
     /// provider response) is content-addressed, so its verdict never changes
     /// and need not be re-read and re-parsed.
+    /// Set on a read view: the ledger that takes local rows found by its reads.
+    pub(crate) writer: Option<std::sync::Weak<Ledger>>,
     pub(crate) reasoning_memo: Mutex<crate::raw_session::ReasoningMemo>,
     pub(crate) fork_bounds: Mutex<std::collections::HashMap<EntityId, crate::subject_branches::ForkBounds>>,
 }
@@ -286,6 +288,7 @@ impl Store {
             db_path: db_path.clone(),
             private_history: false,
             snapshot_reader: Mutex::new(None),
+            writer: None,
             reasoning_memo: Mutex::new(Default::default()),
             fork_bounds: Mutex::new(Default::default()),
         };
@@ -302,7 +305,7 @@ impl Store {
     /// A handle for display reads with a connection of its own. Every writer
     /// shares `ledger.conn` and can hold it for seconds; in WAL mode a second
     /// connection reads the last committed state meanwhile. The view refuses
-    /// every mutation. A database that no second connection can share is
+    /// every mutation; local rows that can be rebuilt go to the writer. A database that no second connection can share is
     /// returned unchanged.
     pub fn read_view(self: &Arc<Self>) -> Arc<Self> {
         let path = self.db_path.as_os_str();
@@ -317,6 +320,7 @@ impl Store {
         Ok(Arc::new(Self {
             document_reservation: None,
             ledger: Arc::new(self.ledger.read_view(self.open_reader()?)),
+            writer: Some(self.writer.clone().unwrap_or_else(|| Arc::downgrade(&self.ledger))),
             private_history,
             cas: Arc::clone(&self.cas),
             capabilities: self.capabilities.clone(),

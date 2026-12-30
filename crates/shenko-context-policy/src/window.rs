@@ -550,6 +550,17 @@ impl WindowLedger {
         Ok(Some(FoldedBaseline { window: window.id, states, complete_len, chain_bytes }))
     }
 
+    /// Applies the same limit to the successor of a rebind, which repeats the
+    /// call facts of its source: without it each rebind would add one more
+    /// body that a cold fold has to read.
+    pub(crate) fn bound_rebind(&self, source: &CommittedWindow, next: &mut CommittedWindow) -> Result<(), StorageError> {
+        if !next.call_states_delta { return Ok(()); }
+        let source = self.baseline(source)?;
+        next.call_states = source.states().clone();
+        next.call_states_delta = false;
+        Self::represent(next, &source).map(drop)
+    }
+
     /// The committed head. The request path reads it several times per
     /// step; its body carries every call state of the branch, so it is
     /// decoded once per head identity instead of once per read.
