@@ -312,7 +312,17 @@ impl Store {
         operation: OperationRecord,
         attempt: AttemptRecord,
     ) -> Result<NativeDispatchTransition, ShenkoError> {
-        crate::native_transition::with_current_head(|| self.dispatch_at_current_head(invocation, operation.clone(), attempt.clone()))
+        use shenko_types::error::ControlPreparationRecord::{SubjectHead, Task};
+        // 只重备尚未排序的读集。每轮仍须核对原 invocation、operation 和 attempt。
+        let mut retries = 3;
+        loop {
+            match self.dispatch_at_current_head(invocation, operation.clone(), attempt.clone()) {
+                Err(ShenkoError::ControlPreparationChanged { record, record_id, .. })
+                    if retries > 0 && (matches!(record, SubjectHead)
+                        || (matches!(record, Task) && record_id != invocation.task_id)) => retries -= 1,
+                result => return result,
+            }
+        }
     }
 
     fn dispatch_at_current_head(
@@ -450,6 +460,20 @@ impl Store {
         }
         crate::child::ensure_owner_active(tx, &task, head)
             .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?;
+        Self::check_dispatch_originals(tx, plan)?;
+        let task = plan.projection(commit)?;
+        crate::child::write_task(tx, &task)
+            .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?;
+        Ok((
+            vec![UpdatedEntity {
+                entity_id: task.task_id,
+                record_revision: task.record_revision,
+            }],
+            (),
+        ))
+    }
+
+    fn check_dispatch_originals(tx: &Transaction<'_>, plan: &DispatchPlan) -> Result<(), ShenkoError> {
         for (sql, id, original) in [
             (
                 "SELECT data FROM operations WHERE operation_id=?1",
@@ -476,16 +500,7 @@ impl Store {
                 ));
             }
         }
-        let task = plan.projection(commit)?;
-        crate::child::write_task(tx, &task)
-            .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?;
-        Ok((
-            vec![UpdatedEntity {
-                entity_id: task.task_id,
-                record_revision: task.record_revision,
-            }],
-            (),
-        ))
+        Ok(())
     }
 
     fn read_dispatch_transition(
@@ -564,16 +579,34 @@ impl Store {
                         Some(admission.subject_id),
                     )?,
                     DispatchApplyMode::Current => {
-                        authority.check(
-                            &tx,
-                            self.capabilities.incarnation,
-                            Some(admission.subject_id),
-                        )?;
+                        let plan = &transition.plan;
+                        let local = authority.grant().is_none();
+                        let checked = authority.check_read_set(
+                            &tx, self.capabilities.incarnation, Some(admission.subject_id),
+                            local.then_some(plan.task.task_id),
+                        );
                         if transition.rows.source_ledger_id != self.ledger.ledger_id() {
                             return Err(invalid(
                                 "fresh dispatch is not its original source ledger",
                             ));
                         }
+                        if local && let Err(change @ ShenkoError::ControlPreparationChanged { .. }) = checked {
+                            // 祖先在封存后推进。仅撤销本次未排序的准备，不动已选或历史派发。
+                            if !self.native_invocation_current_tx(&tx, &plan.task, &plan.invocation)
+                                .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?
+                            {
+                                return Err(conflict("dispatch invocation changed before local order"));
+                            }
+                            Self::check_dispatch_originals(&tx, plan)?;
+                            let deleted = tx.execute(
+                                "DELETE FROM control_prepared_transitions WHERE action_id=?1 AND admission=?2 AND transition_ref=?3",
+                                params![admission.action_id.to_string(), serde_json::to_string(admission)?, serde_json::to_string(reference)?],
+                            ).map_err(storage_error)?;
+                            if deleted != 1 { return Err(conflict("local dispatch preparation changed")); }
+                            crate::timing::measure("sqlite.commit", || tx.commit()).map_err(storage_error)?;
+                            return Err(change);
+                        }
+                        checked?;
                         let task = crate::child::read_task(&tx, transition.plan.task.task_id)
                             .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?
                             .ok_or_else(|| conflict("current dispatch task disappeared"))?;

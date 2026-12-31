@@ -1755,6 +1755,13 @@ impl NativeChildService {
             settle_not_executed(&self.store, &claim, not_executed::delegation(task, &claim), &reason);
             return Ok(Visit::Progressed);
         }
+        // 换版导致的运行终止由上面的 never_runs 独立结算。原实现等待步骤 E1
+        // 时只读账本，不重新领取并重置停放期限。迟到的结果在下轮扫描可见。
+        if existing.is_none() && task.kind == crate::model_child::MODEL_CHILD_KIND
+            && memo_flag(task, NATIVE_CHILD) && self.store.has_unresolved_model_child_step(task.task_id)?
+        {
+            return Ok(Visit::Skipped);
+        }
         let registered = match self.frozen_handler(task) {
             Some(registered) => Some(registered),
             None => match existing.as_ref() {
@@ -2127,8 +2134,14 @@ async fn drive_execution(
                 }) {
                 Ok(operation) => operation,
                 Err(error) => {
-                    let has_operation = match store.find_external_operation(claim.operation_id) {
-                        Ok(operation) => operation.is_some(),
+                    // 整次运行尚无结果 operation，并不能证明它没有武装步骤。
+                    let has_operation = match store.find_external_operation(claim.operation_id).and_then(|operation| {
+                        if operation.is_none() && claim.task.kind == crate::model_child::MODEL_CHILD_KIND {
+                            return store.has_unresolved_model_child_step(task_id);
+                        }
+                        Ok(operation.is_some())
+                    }) {
+                        Ok(armed) => armed,
                         Err(read_error) => {
                             tracing::warn!(task_id=%task_id, %read_error,
                                 "cannot prove that nothing was armed; retaining the durable claim for recovery");

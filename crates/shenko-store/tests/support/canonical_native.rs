@@ -104,6 +104,8 @@ pub struct NativeT2AuthorityState {
     pub supersede_on_acquire: bool,
     /// 读取前驱后、准备事务取得本地授权前推进一次任务。
     pub before_prepare: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
+    /// 隔离分支在准备封存后推进祖先，原动作尚未在本地排序。
+    pub before_local_order: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
     /// Interleave after the retained choice, immediately before materializing
     /// it. Release the fixture lock before entering the real Store or SQLite.
     pub before_materialize: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
@@ -128,6 +130,11 @@ impl shenko_types::authority::CommitAuthorityProvider for NativeT2Authority {
         shenko_types::error::ShenkoError,
     > {
         let mut state = self.state.lock();
+        if let Some(advance) = state.before_local_order.take() {
+            drop(state);
+            advance().map_err(|error| shenko_types::error::ShenkoError::other(error.to_string()))?;
+            return Ok(None);
+        }
         if std::mem::take(&mut state.fail_before_choose) {
             return Err(shenko_types::error::ShenkoError::AdmissionNotSubmitted(Box::new(
                 shenko_types::error::ShenkoError::conflict("fixture failed before choosing dispatch"),

@@ -413,6 +413,13 @@ OneBot 双工，provider 仍是脚本；不是实际 QQ、真实模型或掉电�
 | 配额 | 每一步都走共享 quota gate；step 的配额预留只属于那一步 |
 | 重复身份 | 同一 `(task_id, step_index)` 的 operation 与同一 `call_id` 的工具子任务都是幂等读取，不是第二次执行 |
 
+步骤的 `model.child.generate.v1` 与整次运行的 `model.child.result.v1` 各有自己的
+operation。运行结果尚未登记时，若已有未决步骤，执行失败后停放原任务，不用旧 claim
+补写“未执行”。同一实现的 dispatcher 在停放到期后只读检查这些步骤，重开也一样。
+没有确定证据时不领取、不刷新任务修订，保留原 attempt、Unknown 回执和容量债务。
+原步骤后来收到确定 E1，下一轮扫描才按原历史继续或结算。实现更换可以独立结束旧运行，
+该任务的失败结果不改变旧步骤的未知效果，迟到的 E1 仍可追加。
+
 **主体换分支时**：未完成的 child 不随主体转移。它名下没有未决 operation 时就此取消，主体收到一条
 `child_abandoned` 说明，不再等待；已结束的 operation 保留各自结果，未决的仍是未知。名下还有未决 operation
 的 child 保留原记录，主体在历史里看到这次调用“没有等到结果”（[上下文策略](context-policies.md)），也不再等待。
@@ -461,6 +468,10 @@ owner、controller generation 与可执行状态；晚到的模型 E1 不因此�
 operation 的任务归属、attempt 的 operation/invocation/epoch 和当前执行权限。一个
 attempt 只有一个调用者能获得发送权；同一 invocation 的下一模型步使用自己的
 operation/attempt，不会被前一步的发送记录误判为重发。
+
+若授权源在排序前明确拒绝已过期的计划，Store 撤销该准备后，模型步可再尝试至多三次
+相同 operation 与 attempt 的派发围栏。只有 `Won` 才能发送。重备耗尽、无法核实围栏
+或已提交过派发时保留 Unknown，不能由此次检查失败推断从未发送。
 
 task memo 中 schema 2 的发送记录保留每个 attempt 的绑定和提交位置，不删除前一步
 记录，也不伪造 provider 已接收的事实。已经提交的 attempt 即使随后被取消，重复

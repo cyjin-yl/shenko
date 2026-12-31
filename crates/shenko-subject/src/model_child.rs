@@ -2767,6 +2767,15 @@ impl ModelChildHandler {
             Ok(operation) => operation,
             Err(error) => {
                 let reason = format!("nested model child failed: {error}");
+                if self.store.has_unresolved_model_child_step(tool_task_id)? {
+                    let task = self.store.external_task(tool_task_id)?;
+                    if matches!(task.state, TaskState::Running { invocation_id, .. }
+                        if invocation_id == claim.invocation.invocation_id) && task.abort_request.is_none()
+                    {
+                        self.store.park_native_task(tool_task_id, task.record_revision, "reconciling", &reason, true)?;
+                    }
+                    return Ok(self.nested_outcome(call, tool_task_id));
+                }
                 if self.store.get_operation(claim.operation_id)?.is_none() {
                     crate::child::settle_not_executed(&self.store, &claim, invocation.authority.clone(), &reason);
                 }
@@ -3403,9 +3412,19 @@ impl InferenceReceiptSink for ChildStepSink {
         // task is fenced before any send; a committed dispatch is reported as
         // unknown so the original attempt stays recoverable and is never
         // re-sent or marked never-dispatched.
-        Ok(dispatch_fence(self.store.commit_native_dispatch(
-            &self.invocation, self.operation.operation_id, self.attempt.attempt_id,
-        )?))
+        // 仅对 Store 已撤销的排序拒绝重备同一派发。未取得 Won 前没有发送权，
+        // 其余错误及重备耗尽仍交给 broker 记录 Unknown。
+        let mut retries = 3;
+        loop {
+            match self.store.commit_native_dispatch(
+                &self.invocation, self.operation.operation_id, self.attempt.attempt_id,
+            ) {
+                Err(error) if retries > 0 && matches!(error.downcast_ref(),
+                    Some(cause @ shenko_types::error::ShenkoError::Conflict(_))
+                        if shenko_store::authority::is_superseded_plan(cause)) => retries -= 1,
+                result => return Ok(dispatch_fence(result?)),
+            }
+        }
     }
 
     fn record(&self, result: &InferenceResult) -> Result<()> {
