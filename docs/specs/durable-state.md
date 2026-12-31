@@ -507,7 +507,14 @@ recovered node replays the same units instead of re-streaming.
   祖先链，仍须使用原任务修订和同一停放位置。获选后的授权与写入不在重试范围内。
   原 claim 改变、重试耗尽或停放未确认时，同步结算仍以 `NativeClaimNeedsRecovery`
   报告失败，不能据此重发外部调用或消除 Unknown。
-- A native task parked `reconciling` is queried again when its wait ends. Each
+- `native.dispatch` 仅在本次新建、未获选的本地准备遇到上述有效祖先推进时，才可在
+  原事务中复核派发持有者、原 invocation、operation 和 attempt，精确移除匹配的准备。
+  捕获前驱时的祖先或主体头推进、本地排序前的祖先推进，以及模型步骤新准备被明确
+  拒绝排序，三者合计至多再准备三次。目标变更、
+  既有准备、已选授权、取消及恢复仍保留原围栏。重备不产生新 attempt 或发送许可。
+- 模型子任务尚无运行结果 operation、仅等待步骤 E1 时，停放到期后只读原步骤，
+  不再以新 claim 或停放写入延长等待。见[模型子任务恢复](model-children.md)。
+- A native task with a run operation parked `reconciling` is queried again when its wait ends. Each
   query without a settlement doubles the wait, from 1 second up to 60; a claim
   starts the count again. The current wait is `retry_after_secs` in the task's
   `native_diagnostic`.

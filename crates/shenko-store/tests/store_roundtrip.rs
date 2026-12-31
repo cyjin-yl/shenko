@@ -5977,6 +5977,36 @@ fn canonical_native_dispatch_retains_one_live_permit_through_prepare_learn_and_r
 }
 
 #[test]
+fn native_dispatch_refreshes_only_an_unordered_ancestor_and_sends_once() -> Result<()> {
+    use shenko_store::child::NativeDispatchTransition::{AlreadyCommitted, Won};
+    use shenko_types::ids::EntityId;
+    let fixture = NativeT2Fixture::new(true)?;
+    let store = &fixture.store;
+    let ctx = &fixture.child.as_ref().context("child claim")?.invocation;
+    let (op, attempt) = arm_dispatch_probe(store, ctx, "ancestor-race");
+    let parent = fixture.parent.task.task_id;
+    let advancing = Arc::clone(store);
+    fixture.state.lock().before_local_order = Some(Box::new(move || {
+        assert!(advancing.request_native_generation_yield(parent, EntityId::new(), "concurrent yield")?);
+        Ok(())
+    }));
+    assert_eq!(store.commit_native_dispatch(ctx, op, attempt)?, Won);
+    let current = store.external_task(parent)?;
+    let admission = fixture.chosen()?.admission;
+    assert_eq!(admission.attempt_id, Some(attempt));
+    assert!(admission.required_unconsumed.contains(&format!("task/{parent}/revision/{}", current.record_revision.0)));
+    assert_eq!(store.commit_native_dispatch(ctx, op, attempt)?, AlreadyCommitted);
+    assert_eq!(store.external_operation_attempts(op)?.len(), 1);
+
+    let (op, attempt) = arm_dispatch_probe(store, ctx, "after-choice");
+    fixture.state.lock().supersede_on_acquire = true;
+    let error = store.commit_native_dispatch(ctx, op, attempt).unwrap_err();
+    assert!(error.downcast_ref().is_some_and(shenko_types::authority::is_authority_fenced), "{error:#}");
+    assert_eq!(store.commit_native_dispatch(ctx, op, attempt)?, AlreadyCommitted);
+    Ok(())
+}
+
+#[test]
 fn native_park_refreshes_ancestor_before_snapshot_but_never_retries_a_grant() -> Result<()> {
     use shenko_types::ids::EntityId;
     let fixture = NativeT2Fixture::with_tasks(true, true)?;

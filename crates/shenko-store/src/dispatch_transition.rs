@@ -312,47 +312,59 @@ impl Store {
         operation: OperationRecord,
         attempt: AttemptRecord,
     ) -> Result<NativeDispatchTransition, ShenkoError> {
-        crate::native_transition::with_current_head(|| self.dispatch_at_current_head(invocation, operation.clone(), attempt.clone()))
-    }
-
-    fn dispatch_at_current_head(
-        &self, invocation: &TaskInvocation, operation: OperationRecord, attempt: AttemptRecord,
-    ) -> Result<NativeDispatchTransition, ShenkoError> {
-        let _phase = crate::timing::Phase::bound("native.dispatch_commit", crate::timing::Binding {
-            task_id: Some(invocation.task_id), operation_id: Some(operation.operation_id),
-            attempt_id: Some(attempt.attempt_id), ..Default::default()
-        });
-        let (head, mut position) =
-            self.task_admission_position(invocation.task_id, String::new())?;
-        let task = position
-            .expected_tasks
-            .first()
-            .cloned()
-            .ok_or_else(|| conflict("task missing"))?;
-        let plan = DispatchPlan {
-            invocation: invocation.clone(),
-            task,
-            operation,
-            attempt,
-        };
-        plan.validate(&head)
-            .map_err(|error| conflict(format!("source precondition changed: {error}")))?;
-        position.key = plan.position();
-        position.operation_id = Some(plan.operation.operation_id);
-        position.attempt_id = Some(plan.attempt.attempt_id);
-        let expected = position.expected_tasks.clone();
-        let (prepared, fresh_preparation) =
-            self.prepare_dispatch_transition(&head, plan, position)?;
-        let authority = self.reserve_sealed_admission(prepared.admission, expected, Vec::new())?;
-        self.apply_dispatch_transition(
-            &prepared.transition_ref,
-            &authority,
-            if fresh_preparation {
-                DispatchApplyMode::Current
+        use shenko_types::error::ControlPreparationRecord::{SubjectHead, Task};
+        // 主体头、祖先和模型步骤的明确排序拒绝共用三次额外准备。
+        let mut retries = 3;
+        let mut target_revision = None;
+        loop {
+            let _phase = crate::timing::Phase::bound("native.dispatch_commit", crate::timing::Binding {
+                task_id: Some(invocation.task_id), operation_id: Some(operation.operation_id),
+                attempt_id: Some(attempt.attempt_id), ..Default::default()
+            });
+            let (head, mut position) = self.task_admission_position(invocation.task_id, String::new())?;
+            let task = position.expected_tasks.first().ok_or_else(|| conflict("task missing"))?;
+            // 授权源拒绝排序并不说明哪个前驱变了。重备不能跨过目标自己的修订。
+            if *target_revision.get_or_insert(task.record_revision) != task.record_revision {
+                return Err(conflict("dispatch target changed before re-preparation"));
+            }
+            let plan = DispatchPlan {
+                invocation: invocation.clone(), task: task.clone(),
+                operation: operation.clone(), attempt: attempt.clone(),
+            };
+            plan.validate(&head)
+                .map_err(|error| conflict(format!("source precondition changed: {error}")))?;
+            position.key = plan.position();
+            position.operation_id = Some(operation.operation_id);
+            position.attempt_id = Some(attempt.attempt_id);
+            let expected = position.expected_tasks.clone();
+            let (prepared, fresh) = match self.prepare_dispatch_transition(&head, plan, position) {
+                Err(ShenkoError::ControlPreparationChanged { record, record_id, .. })
+                    if retries > 0 && (matches!(record, SubjectHead)
+                        || (matches!(record, Task) && record_id != invocation.task_id)) => {
+                    retries -= 1;
+                    continue;
+                }
+                result => result?,
+            };
+            let authority = if fresh && retries > 0
+                && operation.operation_name == crate::external::MODEL_CHILD_STEP_OPERATION
+            {
+                // None 仅来自授权源明确拒绝并已清理准备。获选或 acquire 失败不得重试。
+                let Some(authority) = self.order_sealed_admission(prepared.admission, expected, Vec::new())? else {
+                    retries -= 1;
+                    continue;
+                };
+                authority
             } else {
-                DispatchApplyMode::Prepared
-            },
-        )
+                self.reserve_sealed_admission(prepared.admission, expected, Vec::new())?
+            };
+            let mode = if fresh { DispatchApplyMode::Current } else { DispatchApplyMode::Prepared };
+            match self.apply_dispatch_transition(&prepared.transition_ref, &authority, mode) {
+                Err(ShenkoError::ControlPreparationChanged { record: Task, record_id, .. })
+                    if fresh && authority.grant().is_none() && retries > 0 && record_id != invocation.task_id => retries -= 1,
+                result => return result,
+            }
+        }
     }
 
     /// The boolean belongs to this live call, not to the durable plan or the
@@ -450,6 +462,20 @@ impl Store {
         }
         crate::child::ensure_owner_active(tx, &task, head)
             .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?;
+        Self::check_dispatch_originals(tx, plan)?;
+        let task = plan.projection(commit)?;
+        crate::child::write_task(tx, &task)
+            .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?;
+        Ok((
+            vec![UpdatedEntity {
+                entity_id: task.task_id,
+                record_revision: task.record_revision,
+            }],
+            (),
+        ))
+    }
+
+    fn check_dispatch_originals(tx: &Transaction<'_>, plan: &DispatchPlan) -> Result<(), ShenkoError> {
         for (sql, id, original) in [
             (
                 "SELECT data FROM operations WHERE operation_id=?1",
@@ -476,16 +502,7 @@ impl Store {
                 ));
             }
         }
-        let task = plan.projection(commit)?;
-        crate::child::write_task(tx, &task)
-            .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?;
-        Ok((
-            vec![UpdatedEntity {
-                entity_id: task.task_id,
-                record_revision: task.record_revision,
-            }],
-            (),
-        ))
+        Ok(())
     }
 
     fn read_dispatch_transition(
@@ -564,16 +581,34 @@ impl Store {
                         Some(admission.subject_id),
                     )?,
                     DispatchApplyMode::Current => {
-                        authority.check(
-                            &tx,
-                            self.capabilities.incarnation,
-                            Some(admission.subject_id),
-                        )?;
+                        let plan = &transition.plan;
+                        let local = authority.grant().is_none();
+                        let checked = authority.check_read_set(
+                            &tx, self.capabilities.incarnation, Some(admission.subject_id),
+                            local.then_some(plan.task.task_id),
+                        );
                         if transition.rows.source_ledger_id != self.ledger.ledger_id() {
                             return Err(invalid(
                                 "fresh dispatch is not its original source ledger",
                             ));
                         }
+                        if local && let Err(change @ ShenkoError::ControlPreparationChanged { .. }) = checked {
+                            // 祖先在封存后推进。仅撤销本次未排序的准备，不动已选或历史派发。
+                            if !self.native_invocation_current_tx(&tx, &plan.task, &plan.invocation)
+                                .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?
+                            {
+                                return Err(conflict("dispatch invocation changed before local order"));
+                            }
+                            Self::check_dispatch_originals(&tx, plan)?;
+                            let deleted = tx.execute(
+                                "DELETE FROM control_prepared_transitions WHERE action_id=?1 AND admission=?2 AND transition_ref=?3",
+                                params![admission.action_id.to_string(), serde_json::to_string(admission)?, serde_json::to_string(reference)?],
+                            ).map_err(storage_error)?;
+                            if deleted != 1 { return Err(conflict("local dispatch preparation changed")); }
+                            crate::timing::measure("sqlite.commit", || tx.commit()).map_err(storage_error)?;
+                            return Err(change);
+                        }
+                        checked?;
                         let task = crate::child::read_task(&tx, transition.plan.task.task_id)
                             .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?
                             .ok_or_else(|| conflict("current dispatch task disappeared"))?;

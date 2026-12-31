@@ -1611,6 +1611,17 @@ impl Store {
         tx.commit()?;
         Ok(op)
     }
+    /// 步骤 T1 与整次运行的结果使用不同的 operation。按任务索引检查原步骤，
+    /// 让 dispatcher 等待 E1 时无需重新领取任务或反序列化全部历史。
+    pub fn has_unresolved_model_child_step(&self, task_id: EntityId) -> Result<bool> {
+        Ok(self.ledger.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations
+             WHERE json_extract(data,'$.task_id')=?1 AND json_extract(data,'$.operation_name')=?2
+               AND json_extract(data,'$.state') IS NOT 'resolved')",
+            params![task_id.to_string(), MODEL_CHILD_STEP_OPERATION], |row| row.get(0),
+        )?)
+    }
+
     /// Every operation of one task under a given operation name, in commit
     /// order. A finite model child uses it to rebuild its own step history
     /// from the ledger after a restart, without a second index.
