@@ -14551,3 +14551,121 @@ async fn a_restarted_loop_finishes_the_step_that_a_locked_node_interrupted() {
     assert_eq!(subject.previous_input_binding.is_some(), subject.previous_input_tokens.is_some());
     execute_step(first + 2, &[], &mut subject, &sealed).await.unwrap();
 }
+
+/// Production 7fa2c696: a writer on another connection took the commit number
+/// the sealed S1 plan was given; every bounded attempt lost it, and the
+/// transient Conflict ended the loop, forcing a restart before the same sealed
+/// step could commit. The retry must happen inside the running step: no loop
+/// exit, no re-inference, and exactly one S1 commit. The CAS seal hook installs
+/// that writer deterministically at the seal window (the first four
+/// "commit-admission" seals each commit one ledger line from another
+/// connection; later seals are clean so the retry can land).
+#[tokio::test]
+async fn result_recorded_s1_snapshot_conflict_retries_inside_the_step() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    let (dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let raw = "继续先前关注";
+
+    // S0 seals under a cancelled dispatch; the fixture then records the
+    // model result exactly once, durably ResultRecorded.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    execute_step(1, &[], &mut subject, &cancel).await?;
+    let step_id = record_result(&store, &mut subject, raw);
+    let recorded_ref = subject
+        .step
+        .model_result_ref
+        .clone()
+        .context("the recorded result is durable")?;
+
+    // Bind the commit authority so S1 takes the prepared seal window.
+    attach_local_test_authority(&store, agent)?;
+
+    let writes = Arc::new(AtomicU32::new(0));
+    let hook_writes = Arc::clone(&writes);
+    let hook_db = dir.join("store.db");
+    shenko_store::test_support::set_cas_seal_hook(Some(Arc::new(move |codec: &str| {
+        if codec != "commit-admission" { return; }
+        let ordinal = hook_writes.fetch_add(1, Ordering::SeqCst);
+        if ordinal < 4 {
+            // The production contention: another process's ledger commit takes
+            // the number the sealed plan was given, inside the seal window.
+            let external = rusqlite::Connection::open(&hook_db)
+                .expect("opening the external witness connection");
+            external.busy_timeout(Duration::from_secs(5))
+                .expect("external connection timeout");
+            external
+                .execute_batch(
+                    "INSERT INTO commit_lines(seq, writer, entity_count, at)
+                     SELECT (SELECT COALESCE(MAX(seq), 0) + 1 FROM commit_lines),
+                            (SELECT MIN(writer) FROM commit_writers), 1,
+                            CAST(strftime('%s', 'now') AS INTEGER)",
+                )
+                .expect("committing the external witness write");
+        }
+    })));
+
+    // The real loop commits the durable ResultRecorded step after the exhausted
+    // bounded attempts instead of ending for a restart.
+    let loop_cancel = tokio_util::sync::CancellationToken::new();
+    let loop_task = tokio::spawn(super::run_subject_loop(
+        state(store.clone(), agent)?,
+        loop_cancel.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if store.load_subject(agent)?.0.committed_step_no >= 1 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("the loop commits S1 despite the transient seal-window conflict")?
+    .context("observing the commit")?;
+
+    // Committed exactly once with the same sealed result: no second
+    // inference and no duplicate publication.
+    let (head, step) = store.load_subject(agent)?;
+    assert_eq!(head.committed_step_no, 1);
+    assert_eq!(head.next_step_id, step.step_id);
+    assert_eq!(step.state, SubjectStepState::Planned);
+    let published = crate::outbox::committed_after(&store, agent, 0, None, 8)?;
+    assert_eq!(published.len(), 1, "exactly one publication: S1 committed exactly once");
+    assert_eq!(published[0].step_id, step_id);
+    assert_eq!(published[0].text, raw);
+    let decision = store
+        .committed_decisions_after(agent, 0, None, 8)?
+        .pop()
+        .context("the committed decision is readable")?
+        .2;
+    assert_eq!(decision.step_id, step_id);
+    assert_eq!(
+        decision.model_result_ref.as_ref().map(|reference| &reference.digest),
+        Some(&recorded_ref.digest),
+        "the same sealed result was committed; inference was not repeated"
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 5, "four exhausted attempts, then the retry that landed");
+
+    // The loop did not end for the transient conflict: it either is still
+    // running (cancellation stops it) or already moved on past S1, in which
+    // case its stop cause is the fixture's missing broker — never the
+    // seal-window conflict.
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        loop_cancel.cancel();
+        loop_task.await
+    })
+    .await
+    .context("the loop stops promptly after the commit")?
+    .context("the loop join succeeded")?;
+    shenko_store::test_support::set_cas_seal_hook(None);
+    if let Err(error) = &outcome {
+        assert!(
+            !shenko_store::is_s1_snapshot_conflict(error),
+            "the running loop must retry the transient conflict instead of ending for a restart: {error:#}"
+        );
+    }
+    Ok(())
+}
