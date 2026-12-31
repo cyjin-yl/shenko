@@ -2194,6 +2194,50 @@ impl Store {
         Ok(recovery)
     }
 
+    /// Finish the step commit this head already prepared, if there is one.
+    ///
+    /// A failure between a durable preparation and its answer (a locked Node,
+    /// a timeout) leaves the original plan holding the successor position. The
+    /// decision made again from the same result has other bytes, so it can only
+    /// be refused there. The same Store therefore continues the original plan,
+    /// exactly as [`Self::resume_prepared_step_commits`] does for a new one.
+    ///
+    /// `Ok(true)` means that the head moved and must be loaded again;
+    /// `Ok(false)` leaves the position free for a new plan.
+    pub fn finish_prepared_step_commit(&self, head: &SubjectBranchHead) -> Result<bool, ShenkoError> {
+        let action = crate::store::step_commit_action(head);
+        let raw: Option<String> = self.ledger.conn.lock().query_row(
+            "SELECT admission FROM control_prepared_transitions WHERE action_id=?1",
+            [action.to_string()], |row| row.get(0),
+        ).optional().map_err(storage_error)?;
+        let Some(raw) = raw else { return Ok(false) };
+        let admission: CommitAdmission = serde_json::from_str(&raw)?;
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&self.cas.read_object(&admission.payload_ref.digest)?)?;
+        if admission.action_id != action
+            || envelope["action"]["kind"] != "subject.step_commit"
+            || envelope["source_ledger_id"] != serde_json::to_value(self.ledger.ledger_id())?
+            || envelope["head"] != serde_json::to_value(head)?
+        {
+            return Err(conflict("the prepared step belongs to another head"));
+        }
+        let step: SubjectStep = serde_json::from_value(envelope["action"]["step"].clone())?;
+        let next: EntityId = serde_json::from_value(envelope["action"]["next_step_id"].clone())?;
+        let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
+        self.verify_admission_objects(&admission.payload_ref)
+            .map_err(|error| ShenkoError::other(error.to_string()))?;
+        self.mark_step_reorder(&admission)?;
+        let Some(authority) = self.order_sealed_admission(
+            admission,
+            serde_json::from_value(envelope["expected_tasks"].clone())?,
+            serde_json::from_value(envelope["expected_steps"].clone())?,
+        )? else { return Ok(false) };
+        self.apply_step_transition(&reference, &step, head, next, &authority, false)?;
+        tracing::info!(action_id = %action, step_no = step.step_no,
+            "finished the step commit prepared before the last failure");
+        Ok(true)
+    }
+
     pub(crate) fn verify_transition_objects(
         &self,
         transition: &RowTransition,

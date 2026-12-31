@@ -14472,3 +14472,80 @@ async fn bounded_maintenance_notices_dispatch_within_small_window_and_preserve_d
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_restarted_loop_finishes_the_step_that_a_locked_node_interrupted() {
+    use shenko_types::authority::{
+        CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard, CommitAuthorityProvider,
+        CommitAuthorityStamp,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    struct LockedOnce(CommitAuthorityStamp, AtomicBool);
+    impl CommitAuthorityProvider for LockedOnce {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+            if admission.conflict_key.contains("/successor/") && self.1.swap(false, Ordering::AcqRel) {
+                return Err(ShenkoError::other("commit authority refused the immutable action: database is locked"));
+            }
+            Ok(Some(CommitAuthorityGrant {
+                admission: admission.clone(),
+                grant_id: format!("chosen:{}", admission.action_id),
+                proof: serde_json::json!({"test": "locked-once"}),
+                replayed: false,
+            }))
+        }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(Guard(self.0.clone())))
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher().unwrap();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let authority = Arc::new(LockedOnce(CommitAuthorityStamp {
+        source_id: "fixture.locked.once".into(),
+        holder_id: EntityId::new(),
+        subject_id: agent,
+        branch_id: subject.head.branch_id.clone(),
+        revision: shenko_types::object::Digest::blake3(b"fixture.locked.once"),
+    }, AtomicBool::new(false)));
+    store.attach_commit_authority(authority.clone()).unwrap();
+    store.activate_runtime_authority(&subject.head).unwrap();
+    (subject.head, subject.step) = store.load_subject(agent).unwrap();
+
+    let stop = tokio_util::sync::CancellationToken::new();
+    stop.cancel();
+    let seq = subject.step.step_no;
+    execute_step(seq, &[], &mut subject, &stop).await.unwrap();
+    record_result_with_response(&store, &mut subject, "still here", &chat_body("still here", &[]));
+    let before = subject.head.clone();
+
+    authority.1.store(true, Ordering::Release);
+    let open = tokio_util::sync::CancellationToken::new();
+    execute_step(seq, &[], &mut subject, &open).await.expect_err("the Node was locked");
+    assert!(store.has_prepared_step_transition(&before).unwrap());
+
+    // The same process builds a new loop from the durable state. It runs until
+    // the interrupted step is committed, without a process restart.
+    let subject = state(store.clone(), agent).unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let watch = stop.clone();
+    let reader = store.clone();
+    let watcher = tokio::spawn(async move {
+        for _ in 0..200 {
+            if reader.load_subject(agent).unwrap().0.committed_step_no == seq { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        watch.cancel();
+    });
+    let outcome = crate::run_subject_loop(subject, stop).await;
+    watcher.await.unwrap();
+    let (head, step) = store.load_subject(agent).unwrap();
+    assert_eq!(head.committed_step_no, seq, "{outcome:?}");
+    assert_eq!(step.step_no, seq + 1);
+}

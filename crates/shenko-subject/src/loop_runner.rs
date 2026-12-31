@@ -1588,6 +1588,9 @@ async fn run_subject_loop_owned(
     model_eligible: impl Fn() -> bool + Send,
 ) -> Result<(), ShenkoError> {
     info!(agent_id=%state.agent_id, "subject loop started");
+    // The previous incarnation may have failed after its step was prepared.
+    // Finish that exact plan before deciding anything from the same result.
+    let mut unfinished = state.step.state == SubjectStepState::ResultRecorded;
     // Admitted inputs this process could not decode. They stay durable and
     // unconsumed; this only remembers them so one bad row is journaled once
     // per open instead of on every step.
@@ -1651,6 +1654,22 @@ async fn run_subject_loop_owned(
                 // shutdown or a model change is never held up by the quiet.
                 Ok(true) => continue,
                 Ok(false) => {}
+                Err(error) => break Err(error),
+            }
+        }
+
+        if std::mem::take(&mut unfinished) {
+            let finished = blocking_subject_write(|| state.store.finish_prepared_step_commit(&state.head))
+                .and_then(|finished| if finished {
+                    state.store.load_subject(state.agent_id).map(Some)
+                } else { Ok(None) });
+            match finished {
+                Ok(Some((head, step))) => {
+                    state.head = head;
+                    state.step = step;
+                    continue;
+                }
+                Ok(None) => {}
                 Err(error) => break Err(error),
             }
         }
