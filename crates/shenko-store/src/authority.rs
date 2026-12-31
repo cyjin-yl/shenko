@@ -333,7 +333,7 @@ impl AuthorityReservation {
         self.check_read_set(conn, incarnation, subject, None)
     }
 
-    /// 仅对当前原生动作显式允许识别尚未在本地排序的祖先推进。
+    /// 当前原生动作可识别本地排序前的祖先推进。仅停放还可识别目标修订丢失。
     /// 即使只变了祖先，也必须拒绝原写入，由调用点处置自己的准备记录。
     pub(crate) fn check_read_set(
         &self, conn: &Connection, incarnation: EntityId, subject: Option<EntityId>,
@@ -378,7 +378,7 @@ impl AuthorityReservation {
         {
             return Err(authority_fenced("the ordered action no longer names this Store predecessor"));
         }
-        let mut ancestor_change = None;
+        let mut task_change = None;
         for expected in &self.expected_tasks {
             let raw: String = conn.query_row("SELECT data FROM tasks WHERE task_id=?1",
                 [expected.task_id.to_string()], |row| row.get(0)).map_err(storage_error)?;
@@ -388,15 +388,21 @@ impl AuthorityReservation {
                     && let Some(change) = crate::control_predecessor::task_preparation_change(head.agent_id, expected, &current)
                 {
                     let Some(admission) = &self.admission else { return Err(change); };
-                    // 隔离分支由当前事务排序。只接受读依赖中仍有效的同一祖先，
-                    // 继续核对其余读集，不能掩盖目标变更、取消或已落盘的动作。
+                    // 目标是写位置。仅精确匹配的本地停放允许报告 CAS 未命中，
+                    // 仍须核对其余读集，不能掩盖失效祖先、取消或已落盘的动作。
                     if let Some(target) = local_target
                         && self.expected_tasks.first().is_some_and(|task| task.task_id == target)
-                        && expected.task_id != target && !current.is_terminal() && current.abort_request.is_none()
-                        && admission.required_unconsumed.contains(&task_revision_position(expected))
+                        && !current.is_terminal() && current.abort_request.is_none()
+                        && (if expected.task_id == target {
+                            admission.conflict_key == crate::child::park_position(target, expected.record_revision)
+                                && admission.conflict_aliases.contains(&task_revision_position(expected))
+                        } else {
+                            admission.required_unconsumed.contains(&task_revision_position(expected))
+                        })
                         && !admission_materialized(conn, admission)? && !admission_applied(conn, admission)?
                     {
-                        ancestor_change = Some(change);
+                        // 目标排在祖先之前，不能用后续祖先的变化覆盖它。
+                        task_change.get_or_insert(change);
                         continue;
                     }
                 }
@@ -410,7 +416,7 @@ impl AuthorityReservation {
                 return Err(ShenkoError::conflict("subject step changed after its authority plan was frozen"));
             }
         }
-        if let Some(change) = ancestor_change { return Err(change); }
+        if let Some(change) = task_change { return Err(change); }
         Ok(())
     }
 
@@ -593,14 +599,17 @@ impl Store {
     pub(crate) fn reserve_admission<T: Serialize>(
         &self, head: &SubjectBranchHead, position: AdmissionPosition, payload: &T,
     ) -> Result<AuthorityReservation, ShenkoError> {
-        self.reserve_admission_with_predecessor(head, position, payload, None)
+        self.try_reserve_admission(head, position, payload, None)?
+            .ok_or_else(|| authority_fenced("unexpected stale target outside native parking"))
     }
 
-    pub(crate) fn reserve_admission_with_predecessor<T: Serialize>(
+    /// 只在捕获前驱的调用点识别停放目标的修订竞争。授权源或 acquire 即使返回
+    /// 同名错误也不能证明未获选，必须保留原错误。
+    pub(crate) fn try_reserve_admission<T: Serialize>(
         &self, head: &SubjectBranchHead, mut position: AdmissionPosition, payload: &T,
-        prepared_predecessor: Option<ObjectRef>,
-    ) -> Result<AuthorityReservation, ShenkoError> {
-        if self.ledger.authority.provider.read().is_none() { return self.reserve_authority(); }
+        park_target: Option<EntityId>,
+    ) -> Result<Option<AuthorityReservation>, ShenkoError> {
+        if self.ledger.authority.provider.read().is_none() { return self.reserve_authority().map(Some); }
         {
             let current = self.reserve_authority()?;
             current.check(&self.ledger.conn.lock(), self.capabilities.incarnation, Some(head.agent_id))?;
@@ -609,13 +618,18 @@ impl Store {
         position.aliases.sort(); position.aliases.dedup();
         position.reads.sort(); position.reads.dedup();
         let deferred = position.arm_request_id.and_then(|_| self.ledger.authority.deferred_arm.read().clone());
-        let predecessor_ref = match deferred.as_ref().map(|arm| arm.predecessor.clone()).or(prepared_predecessor) {
-            Some(reference) => reference,
-                // A scoped predecessor freezes exactly this action's typed read
-                // dependencies. Rows the boundary itself rechecks stay out of
-                // it: the declared scope is the read set, not the whole Store.
-            None => self.prepare_control_predecessor_for_admission(
-                    head, &position.expected_tasks, &position.expected_steps)?,
+        let predecessor_ref = if let Some(arm) = &deferred {
+            arm.predecessor.clone()
+        } else {
+            match self.prepare_control_predecessor_for_admission(head, &position.expected_tasks, &position.expected_steps) {
+                Err(ShenkoError::ControlPreparationChanged {
+                    subject_id, record: shenko_types::error::ControlPreparationRecord::Task,
+                    record_id, expected_revision, actual_revision,
+                }) if park_target == Some(record_id) && subject_id == head.agent_id
+                    && actual_revision > expected_revision && position.expected_tasks.first().is_some_and(|task|
+                        task.task_id == record_id && task.record_revision.0 == expected_revision) => return Ok(None),
+                result => result?,
+            }
         };
         let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
             "schema_version": 1, "kind": "store.control_admission", "head": head,
@@ -637,7 +651,7 @@ impl Store {
             .map_err(|error| if is_admission_superseded(&error) { superseded_plan() } else { error })?;
         reservation.expected_tasks = position.expected_tasks;
         reservation.expected_steps = position.expected_steps;
-        Ok(reservation)
+        Ok(Some(reservation))
     }
 
     pub(crate) fn has_commit_authority(&self) -> bool {

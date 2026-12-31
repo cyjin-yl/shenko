@@ -202,7 +202,8 @@ impl shenko_types::authority::CommitAuthorityProvider for NativeT2Authority {
         };
         drop(state);
         if let Some(interleave) = interleave {
-            interleave().map_err(|error| shenko_types::error::ShenkoError::other(error.to_string()))?;
+            interleave().map_err(|error| error.downcast::<shenko_types::error::ShenkoError>()
+                .unwrap_or_else(|other| shenko_types::error::ShenkoError::other(other.to_string())))?;
         }
         Ok(Box::new(CanonicalGuard(self.stamp.clone())))
     }

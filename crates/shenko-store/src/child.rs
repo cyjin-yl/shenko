@@ -1152,16 +1152,17 @@ impl Store {
             if !self.has_commit_authority() {
                 return self.apply_native_park(self.reserve_authority()?, task_id, expected_revision, reason, detail, retryable);
             }
-            let key = format!("task/{task_id}/park/{}", expected_revision.0);
+            let key = park_position(task_id, expected_revision);
             let (head, position) = self.task_admission_position(task_id, key)?;
             if position.expected_tasks.first().is_none_or(|task| task.record_revision != expected_revision) {
                 return Ok(false);
             }
-            let authority = match self.reserve_admission(&head, position, &serde_json::json!({
+            let authority = match self.try_reserve_admission(&head, position, &serde_json::json!({
                 "kind":"native.park", "task_id":task_id, "expected_revision":expected_revision,
                 "reason":reason, "detail":detail, "retryable":retryable,
-            })) {
-                Ok(authority) => authority,
+            }), Some(task_id)) {
+                Ok(Some(authority)) => authority,
+                Ok(None) => return Ok(false),
                 Err(error) if retries > 0 && park_preparation_changed(&error, head.agent_id, task_id) => {
                     retries -= 1;
                     continue;
@@ -1186,8 +1187,13 @@ impl Store {
                 let mut conn = self.ledger.conn.lock();
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let checked = authority.check_read_set(&tx, self.capabilities.incarnation, None, Some(task_id));
-                if matches!(checked, Err(ShenkoError::ControlPreparationChanged { .. })) {
+                if let Err(ShenkoError::ControlPreparationChanged {
+                    record: shenko_types::error::ControlPreparationRecord::Task, record_id, ..
+                }) = &checked {
                     self.check_dispatch_owner(&tx)?;
+                    if *record_id == task_id && authority.grant().is_none() && !authority.is_recovery() {
+                        return Ok(false);
+                    }
                 }
                 checked?;
                 self.check_dispatch_owner(&tx)?;
@@ -2764,6 +2770,10 @@ fn pending_checkpoint(state: &TaskState) -> Option<ObjectRef> {
         | TaskState::Waiting { checkpoint_ref, .. } => checkpoint_ref.clone(),
         _ => None,
     }
+}
+
+pub(crate) fn park_position(task_id: EntityId, revision: RecordRevision) -> String {
+    format!("task/{task_id}/park/{}", revision.0)
 }
 
 fn park_preparation_changed(error: &ShenkoError, subject: EntityId, task: EntityId) -> bool {

@@ -6034,6 +6034,55 @@ fn native_park_refreshes_ancestor_before_snapshot_but_never_retries_a_grant() ->
 }
 
 #[test]
+fn native_park_preserves_a_chosen_target_conflict_and_a_lost_reply() -> Result<()> {
+    use shenko_types::{error::ShenkoError, ids::EntityId};
+    let fixture = NativeT2Fixture::with_tasks(true, true)?;
+    let store = &fixture.store;
+    let child = &fixture.child.as_ref().context("child claim")?.task;
+    let id = child.task_id;
+    let advancing = Arc::clone(store);
+    fixture.state.lock().before_materialize = Some(Box::new(move || {
+        assert!(advancing.request_native_generation_yield(id, EntityId::new(), "yield after choice")?);
+        Ok(())
+    }));
+    // 同样的让出发生在获选后，不能返回可重读的 Ok(false)。
+    let error = store.park_native_task(id, child.record_revision, "reconciling", "pending", true).unwrap_err();
+    assert!(matches!(error.downcast_ref::<ShenkoError>(), Some(ShenkoError::Conflict(_))), "{error:#}");
+    let current = store.external_task(id)?;
+    assert!(current.is_running());
+    assert_eq!(current.record_revision, child.record_revision.next());
+    assert!(fixture.state.lock().grants.contains_key(&format!("task/{id}/park/{}", child.record_revision.0)));
+
+    let sibling = &fixture.sibling.as_ref().context("sibling claim")?.task;
+    fixture.state.lock().lose_reply = true;
+    let error = store.park_native_task(sibling.task_id, sibling.record_revision, "reconciling", "pending", true).unwrap_err();
+    assert!(error.to_string().contains("fixture lost chosen T2 reply"), "{error:#}");
+    assert_eq!(store.external_task(sibling.task_id)?.record_revision, sibling.record_revision);
+    assert_eq!(fixture.chosen()?.admission.conflict_key, format!("task/{}/park/{}", sibling.task_id, sibling.record_revision.0));
+
+    // 相同的类型和修订来自获选后的 acquire，不能当作捕获前驱时的未命中。
+    let fixture = NativeT2Fixture::new(false)?;
+    let subject = fixture.agent;
+    let target = fixture.parent.task.task_id;
+    let revision = fixture.parent.task.record_revision;
+    fixture.state.lock().before_materialize = Some(Box::new(move || {
+        Err(ShenkoError::ControlPreparationChanged {
+            subject_id: subject, record: shenko_types::error::ControlPreparationRecord::Task,
+            record_id: target, expected_revision: revision.0, actual_revision: revision.next().0,
+        }.into())
+    }));
+    let error = fixture.store.park_native_task(target, revision, "reconciling", "pending", true).unwrap_err();
+    assert!(matches!(error.downcast_ref::<ShenkoError>(), Some(ShenkoError::ControlPreparationChanged {
+        subject_id, record: shenko_types::error::ControlPreparationRecord::Task,
+        record_id, expected_revision, actual_revision,
+    }) if *subject_id == subject && *record_id == target && *expected_revision == revision.0
+        && *actual_revision == revision.next().0), "{error:#}");
+    assert_eq!(fixture.store.external_task(target)?.record_revision, revision);
+    assert_eq!(fixture.chosen()?.admission.conflict_key, format!("task/{target}/park/{}", revision.0));
+    Ok(())
+}
+
+#[test]
 fn native_t2_keeps_chosen_plan_when_acquire_reports_superseded() -> Result<()> {
     let fixture = NativeT2Fixture::new(false)?;
     let (operation, evidence) = native_t2_evidence(&fixture.store, &fixture.parent)?;
