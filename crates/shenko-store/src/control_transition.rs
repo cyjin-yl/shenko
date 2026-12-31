@@ -958,6 +958,26 @@ pub(crate) fn capture_budget_refusal(error: &ShenkoError) -> bool {
         if message == ROW_CAPTURE_REFUSAL || message == IMAGE_CAPTURE_REFUSAL)
 }
 
+/// The bounded S1 seal attempts all lost what they were computed from: between
+/// the capture rollback and the final BEGIN IMMEDIATE a writer took the commit
+/// number the plan was given, or moved a row the plan froze. This is a
+/// transient fact about the window, not a wrong step: a caller holding the
+/// durable ResultRecorded step may retry the same commit, which revalidates
+/// head, step and authority on every attempt.
+const SNAPSHOT_KEPT_CHANGING: &str = "prepared step transition snapshot kept changing";
+
+/// The canonical transient S1 seal-window conflict.
+pub fn s1_snapshot_conflict() -> ShenkoError {
+    ShenkoError::conflict(SNAPSHOT_KEPT_CHANGING)
+}
+
+/// Exact identification of the transient S1 seal-window conflict. Only this
+/// one says the step itself is still valid and the commit may be retried;
+/// never match any other Conflict text as transient.
+pub fn is_s1_snapshot_conflict(error: &ShenkoError) -> bool {
+    matches!(error, ShenkoError::Conflict(message) if message == SNAPSHOT_KEPT_CHANGING)
+}
+
 fn image_with_budget(
     conn: &Connection,
     table: &Table,
@@ -2015,7 +2035,11 @@ impl Store {
                             Err(error) => return Err(error),
                         };
                     }
-                    if !still { return Ok(None); }
+                    if !still {
+                        tracing::warn!(attempt,
+                            "sealed step transition lost what it was computed from; planning the same step again");
+                        return Ok(None);
+                    }
                 }
                 let admission = CommitAdmission { schema_version:1, subject_id:head.agent_id, branch_id:head.branch_id.clone(),
                     conflict_key:position.key.clone(), conflict_aliases:position.aliases.clone(), required_unconsumed:position.reads.clone(),
@@ -2042,7 +2066,7 @@ impl Store {
                 None => continue,
             }
         }
-        Err(ShenkoError::conflict("prepared step transition snapshot kept changing"))
+        Err(s1_snapshot_conflict())
     }
 
     pub(crate) fn prepared_transition(

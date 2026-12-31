@@ -2967,6 +2967,58 @@ fn blocking_subject_write<T>(write: impl FnOnce() -> T) -> T {
     }
 }
 
+/// How many times the same S1 commit is re-planned after the Store reported
+/// its bounded seal attempts were exhausted by a moving snapshot, and the
+/// backoff schedule between those attempts. A writer that took the planned
+/// commit number or moved a row the plan froze, inside the seal window, is a
+/// transient fact: the durable step, its sealed result and its sealed decision
+/// are unchanged, so every retry re-plans the identical action and S1 commits
+/// at most once.
+const S1_SNAPSHOT_RETRY_LIMIT: u32 = 6;
+const S1_SNAPSHOT_RETRY_FIRST_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+const S1_SNAPSHOT_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Retry one S1 commit across the transient seal-window conflict.
+///
+/// The step is already durable ResultRecorded when this runs: the retry
+/// never re-infers, never seals a different decision and never invents a
+/// successor. Each attempt revalidates head, step and authority against
+/// durable state, so a conflict that is not the transient one (or a moved
+/// head) surfaces exactly as before and the loop still stops for
+/// reconciliation. `Ok(None)` means cancellation arrived during the backoff;
+/// the durable step stays uncommitted for the next runtime incarnation.
+async fn commit_s1_snapshot_retry<R>(
+    commit: &impl Fn(&SubjectStep) -> Result<R, ShenkoError>,
+    step: &SubjectStep,
+    seq: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<R>, ShenkoError> {
+    let mut attempt = 1;
+    let mut backoff = S1_SNAPSHOT_RETRY_FIRST_BACKOFF;
+    loop {
+        match commit(step) {
+            Ok(value) => {
+                if attempt > 1 {
+                    info!(seq, attempts = attempt, "S1 committed after retrying the transient snapshot conflict");
+                }
+                return Ok(Some(value));
+            }
+            Err(error) if attempt < S1_SNAPSHOT_RETRY_LIMIT
+                && shenko_store::is_s1_snapshot_conflict(&error) =>
+            {
+                warn!(seq, attempt, %error, "S1 seal window saw the snapshot move; retrying the same sealed step");
+                attempt += 1;
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(None),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(S1_SNAPSHOT_RETRY_MAX_BACKOFF);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Execute one subject step: S0 (Planned→Preparing) → AwaitingModel → S1 (Committed).
 /// Returns the commit ref if S1 succeeded.
 async fn execute_step_with_hooks(
@@ -4384,7 +4436,15 @@ async fn execute_step_with_hooks(
     // transaction with a single bounded retry if a reconciliation case settled
     // concurrently before S1 acquired the write lock, provided no quorum-chosen
     // prepared transition already reserved this branch successor position.
-    let committed = match commit(&step) {
+    // A concurrent writer on the shared Store connection can still move the
+    // seal witness inside that window; the retry re-plans the same sealed
+    // step instead of ending the loop for a restart.
+    let committed = match commit_s1_snapshot_retry(&commit, &step, seq, cancel).await {
+        Ok(None) => return Ok(None),
+        Ok(Some(value)) => Ok(value),
+        Err(error) => Err(error),
+    };
+    let committed = match committed {
         Err(ShenkoError::Conflict(err))
             if !decision.unknown_acknowledgements.is_empty()
                 && !store.has_prepared_step_transition(&state.head)? =>
@@ -4424,7 +4484,11 @@ async fn execute_step_with_hooks(
                     "StepDecision",
                     shenko_store::channel::DECISION_SCHEMA_VERSION,
                 )?);
-                commit(&step)
+                match commit_s1_snapshot_retry(&commit, &step, seq, cancel).await {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(value)) => Ok(value),
+                    Err(error) => Err(error),
+                }
             } else {
                 Err(ShenkoError::Conflict(err))
             }
@@ -5243,5 +5307,89 @@ mod output_budget_tests {
         assert_eq!(auto.review_after, Some(review_at));
         assert_eq!(explicit.disposition, Disposition::Acknowledged);
         assert_eq!(explicit.review_after, None);
+    }
+}
+
+/// The retry policy of `commit_s1_snapshot_retry`: only the exact transient
+/// seal-window conflict is retried, and only a bounded number of times.
+#[cfg(test)]
+mod s1_snapshot_retry_tests {
+    use super::*;
+    use shenko_types::ids::{BranchId, ControllerEpoch, RuntimeGeneration};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn step() -> SubjectStep {
+        SubjectStep {
+            step_id: EntityId::new(),
+            branch_id: BranchId(EntityId::new().0),
+            step_no: 1,
+            expected_parent_commit: CommitRef::new(EntityId::new(), LedgerSeq(0)),
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration("s1-snapshot-retry-test".into()),
+            state: SubjectStepState::ResultRecorded,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_exact_seal_window_conflict_is_retried() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let step = step();
+
+        // Any other conflict fails immediately: one attempt, its own error.
+        let calls = AtomicU32::new(0);
+        let outcome: Result<Option<u32>, ShenkoError> = commit_s1_snapshot_retry(
+            &|_: &SubjectStep| -> Result<u32, ShenkoError> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(ShenkoError::conflict("stale/inactive branch head or controller"))
+            },
+            &step,
+            1,
+            &cancel,
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a conflict that is not the transient one is not retried");
+        assert!(matches!(outcome, Err(ShenkoError::Conflict(ref message))
+            if message.as_str() == "stale/inactive branch head or controller"));
+
+        // The exact conflict is retried up to the limit, then returned as is.
+        let calls = AtomicU32::new(0);
+        let outcome: Result<Option<u32>, ShenkoError> = commit_s1_snapshot_retry(
+            &|_: &SubjectStep| -> Result<u32, ShenkoError> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(shenko_store::s1_snapshot_conflict())
+            },
+            &step,
+            1,
+            &cancel,
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), S1_SNAPSHOT_RETRY_LIMIT);
+        assert!(matches!(outcome, Err(error) if shenko_store::is_s1_snapshot_conflict(&error)));
+
+        // Two transient conflicts, then the same step commits.
+        let calls = AtomicU32::new(0);
+        let outcome: Result<Option<u32>, ShenkoError> = commit_s1_snapshot_retry(
+            &|_: &SubjectStep| -> Result<u32, ShenkoError> {
+                let ordinal = calls.fetch_add(1, Ordering::SeqCst);
+                if ordinal < 2 { Err(shenko_store::s1_snapshot_conflict()) } else { Ok(ordinal) }
+            },
+            &step,
+            1,
+            &cancel,
+        )
+        .await;
+        assert_eq!(outcome.ok().flatten(), Some(2));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

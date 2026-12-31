@@ -23,6 +23,10 @@ pub use native_evidence::NativeEvidenceSealDebt;
 mod native_evidence_delivery;
 pub use native_evidence_delivery::{NativeEvidenceDeliveryOutcome, NativeEvidenceDeliveryRecord, NativeEvidenceDeliveryState};
 pub use control_recovery::{ControlRecoveryOutcome, PreparedStepDebt, PreparedStepRecovery, CONTROL_RECONCILIATION_SOURCE};
+/// Exact identification of the transient S1 seal-window conflict, and its
+/// canonical constructor. Consumers retrying a durable ResultRecorded S1
+/// commit match on this instead of Conflict text.
+pub use control_transition::{is_s1_snapshot_conflict, s1_snapshot_conflict};
 mod control_predecessor;
 pub use control_predecessor::ControlPredecessorEvidence;
 pub mod activation;
