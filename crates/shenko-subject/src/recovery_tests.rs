@@ -14472,3 +14472,82 @@ async fn bounded_maintenance_notices_dispatch_within_small_window_and_preserve_d
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_restarted_loop_finishes_the_step_that_a_locked_node_interrupted() {
+    use shenko_types::authority::{
+        CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard, CommitAuthorityProvider,
+        CommitAuthorityStamp,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    struct LockedOnce(CommitAuthorityStamp, AtomicBool);
+    impl CommitAuthorityProvider for LockedOnce {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+            if admission.conflict_key.contains("/successor/") && self.1.swap(false, Ordering::AcqRel) {
+                return Err(ShenkoError::other("commit authority refused the immutable action: database is locked"));
+            }
+            Ok(Some(CommitAuthorityGrant {
+                admission: admission.clone(),
+                grant_id: format!("chosen:{}", admission.action_id),
+                proof: serde_json::json!({"test": "locked-once"}),
+                replayed: false,
+            }))
+        }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(Guard(self.0.clone())))
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher().unwrap();
+    store.initialize_identity(
+        &shenko_identity::IdentityService::new(Arc::new(shenko_identity::DefaultIdentityPolicy)).genesis(agent, None),
+    ).unwrap();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let authority = Arc::new(LockedOnce(CommitAuthorityStamp {
+        source_id: "fixture.locked.once".into(),
+        holder_id: EntityId::new(),
+        subject_id: agent,
+        branch_id: subject.head.branch_id.clone(),
+        revision: shenko_types::object::Digest::blake3(b"fixture.locked.once"),
+    }, AtomicBool::new(false)));
+    store.attach_commit_authority(authority.clone()).unwrap();
+    store.activate_runtime_authority(&subject.head).unwrap();
+    (subject.head, subject.step) = store.load_subject(agent).unwrap();
+
+    let sealed = tokio_util::sync::CancellationToken::new();
+    sealed.cancel();
+    let open = tokio_util::sync::CancellationToken::new();
+    let rename = |name: &str| chat_body("renaming", &[("identity", serde_json::json!({"field":"name","value":name}))]);
+    let first = subject.step.step_no;
+    execute_step(first, &[], &mut subject, &sealed).await.unwrap();
+    record_result_with_response(&store, &mut subject, "renaming", &rename("岚"));
+    execute_step(first, &[], &mut subject, &open).await.unwrap();
+
+    let interrupted = subject.step.step_id;
+    execute_step(first + 1, &[], &mut subject, &sealed).await.unwrap();
+    record_result_with_response(&store, &mut subject, "renaming", &rename("岚二"));
+    let before = subject.head.clone();
+    authority.1.store(true, Ordering::Release);
+    execute_step(first + 1, &[], &mut subject, &open).await.expect_err("the Node was locked");
+    assert!(store.has_prepared_step_transition(&before).unwrap());
+    let stale = subject.identity_receipt.clone().expect("the first rename was answered");
+
+    // The same process builds a new loop from the durable state. It stands
+    // after the interrupted step, and tells the subject about that step.
+    let mut subject = state(store.clone(), agent).unwrap();
+    assert_eq!(subject.head.committed_step_id, Some(interrupted));
+    assert_eq!(subject.step.step_no, first + 2);
+    let receipt = subject.identity_receipt.clone().expect("the interrupted rename is answered");
+    assert_ne!(receipt.outcome.revision(), stale.outcome.revision());
+    assert_eq!(receipt.committed_at, subject.head.committed_at);
+    assert_eq!(store.latest_identity(agent).unwrap().unwrap().display_name.as_deref(), Some("岚二"));
+    assert_eq!(subject.previous_input_binding.is_some(), subject.previous_input_tokens.is_some());
+    execute_step(first + 2, &[], &mut subject, &sealed).await.unwrap();
+}

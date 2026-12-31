@@ -369,6 +369,12 @@ S0 context, decision and model result. A restart reuses this frozen value.
 preparation and learning the consensus result, before a new runtime epoch is
 activated.
 
+A process that stays alive follows the same rule. When a step commit fails after its
+preparation (a locked Node, a timeout), building the next subject loop first finishes that exact
+plan through `finish_prepared_step_commit`. Only then does it read the head, its receipts and the
+previous round from it, and decide anything.
+A second decision has other bytes and could never take the reserved position.
+
 Authority binding and admission events stay in the ledger for control replay.
 The subject's pending input query excludes them before applying the batch limit,
 so a reserved control record cannot displace an observation or enter a new

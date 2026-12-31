@@ -1163,7 +1163,14 @@ impl SubjectLoopState {
         plugin_context: cordis_core::Context,
         channels: shenko_types::channel::ChannelRegistry,
     ) -> Result<Self, ShenkoError> {
-        let (head, step) = store.load_subject(agent_id)?;
+        let (mut head, mut step) = store.load_subject(agent_id)?;
+        // The previous incarnation may have failed after its step was prepared.
+        // Finish that exact plan before anything below is read from the head.
+        if step.state == SubjectStepState::ResultRecorded
+            && blocking_subject_write(|| store.finish_prepared_step_commit(&head))?
+        {
+            (head, step) = store.load_subject(agent_id)?;
+        }
         if !matches!(head.mode, SubjectMode::Active | SubjectMode::Paused) {
             return Err(ShenkoError::conflict("subject controller is not runnable; explicit recovery required"));
         }
