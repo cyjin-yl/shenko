@@ -1786,26 +1786,72 @@ async fn interactive_input_yields_child_after_original_generation_and_settles_ca
 
 #[tokio::test]
 async fn model_child_dispatch_conflict_waits_for_original_step_without_reclaim() -> anyhow::Result<()> {
+    assert_child_dispatch_conflict(DispatchConflict::RepeatedRejection).await
+}
+
+#[tokio::test]
+async fn nested_unknown_yield_before_park_settles_late_step_in_process() -> anyhow::Result<()> {
+    assert_child_dispatch_conflict(DispatchConflict::NestedYield).await
+}
+
+#[tokio::test]
+async fn model_child_dispatch_rejection_cannot_refresh_the_target() -> anyhow::Result<()> {
+    assert_child_dispatch_conflict(DispatchConflict::TargetYield).await
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DispatchConflict { RepeatedRejection, NestedYield, TargetYield }
+
+async fn assert_child_dispatch_conflict(conflict: DispatchConflict) -> anyhow::Result<()> {
     use shenko_broker::request::{InferenceResult, TerminationKind};
     use shenko_types::{authority::*, error::ShenkoError, operation::EffectStatus};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct RefuseDispatch(CommitAuthorityStamp, AtomicUsize);
+    struct RefuseDispatch {
+        stamp: CommitAuthorityStamp,
+        preparations: AtomicUsize,
+        store: std::sync::Weak<Store>,
+        parent: Option<EntityId>,
+        conflict: DispatchConflict,
+        child: std::sync::OnceLock<EntityId>,
+        yielded: std::sync::OnceLock<EntityId>,
+    }
     struct Guard(CommitAuthorityStamp);
     impl CommitAuthorityGuard for Guard {
         fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
     }
     impl CommitAuthorityProvider for RefuseDispatch {
-        fn source_id(&self) -> &str { &self.0.source_id }
+        fn source_id(&self) -> &str { &self.stamp.source_id }
         fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
             if admission.conflict_key.ends_with("/dispatch") {
-                self.1.fetch_add(1, Ordering::Relaxed);
+                let store = self.store.upgrade().unwrap();
+                let id = store.external_operation(admission.operation_id.unwrap()).unwrap().task_id;
+                if self.parent == Some(id) { return Ok(None); }
+                assert_eq!(*self.child.get_or_init(|| id), id);
+                let first = self.preparations.fetch_add(1, Ordering::Relaxed) == 0;
+                if first && matches!(self.conflict, DispatchConflict::TargetYield) {
+                    assert!(store.request_native_generation_yield(id, EntityId::new(), "target yield").unwrap());
+                }
+                if first && let Some(parent) = self.parent {
+                    // 封存后先推进父任务，再连续拒绝重备，检查两种冲突共用一个预算。
+                    assert!(store.request_native_generation_yield(parent, EntityId::new(), "parent yield").unwrap());
+                    return Ok(None);
+                }
                 return Err(admission_superseded("ancestor revision was consumed"));
+            }
+            if self.parent.is_some() && let Some(&child) = self.child.get()
+                && admission.conflict_key.starts_with(&format!("task/{child}/park/"))
+                && self.yielded.set(child).is_ok()
+            {
+                // 原 park 被拒，重读时原修订已过期，Store 返回 Ok(false)。
+                assert!(self.store.upgrade().unwrap().request_native_generation_yield(
+                    child, EntityId::new(), "nested yield").unwrap());
+                return Err(admission_superseded("nested park lost its revision"));
             }
             Ok(None)
         }
         fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-            Ok(Box::new(Guard(self.0.clone())))
+            Ok(Box::new(Guard(self.stamp.clone())))
         }
     }
 
@@ -1818,14 +1864,39 @@ async fn model_child_dispatch_conflict_waits_for_original_step_without_reclaim()
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
     let native = service(&store, handle.clone(), subject.head.software_generation.clone());
     let _publication = publish_service(&mut subject, &native);
-    commit_output(&store, &mut subject, 1, &[], &delegation("child", "Report.", "Finish.", 64)).await;
-    let id = store.native_task_candidates_after(None, 8)?.pop().context("child")?.1.task_id;
-    let authority = Arc::new(RefuseDispatch(CommitAuthorityStamp {
-        source_id: "child-dispatch-test".into(), holder_id: EntityId::new(), subject_id: agent,
-        branch_id: subject.head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"rev"),
-    }, AtomicUsize::new(0)));
+    let nested = matches!(conflict, DispatchConflict::NestedYield);
+    let output = if nested {
+        format!("[delegate] {}", serde_json::json!({
+            "goal":"Review.","system_prompt":"Delegate.","model":"parent-child","max_tokens":128,
+            "budget":{"max_total_tokens":768,"max_steps":1,"max_tool_calls":1},
+            "tools":[{"kind":"model.child","definition_version":1}],
+        }))
+    } else {
+        delegation("child", "Report.", "Finish.", 64)
+    };
+    commit_output(&store, &mut subject, 1, &[], &output).await;
+    let root = store.native_task_candidates_after(None, 8)?.pop().context("child")?.1.task_id;
+    let authority = Arc::new(RefuseDispatch {
+        stamp: CommitAuthorityStamp {
+            source_id: "child-dispatch-test".into(), holder_id: EntityId::new(), subject_id: agent,
+            branch_id: subject.head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"rev"),
+        },
+        preparations: AtomicUsize::new(0), store: Arc::downgrade(&store), parent: nested.then_some(root), conflict,
+        child: Default::default(), yielded: Default::default(),
+    });
     store.attach_commit_authority(authority.clone())?;
     store.activate_runtime_authority(&subject.head)?;
+    let run = tokio::spawn(broker.run());
+    if nested {
+        native.run_once().await?;
+        let (mut socket, request) = tokio::time::timeout(Duration::from_secs(10), read_wire(&listener)).await?;
+        assert_eq!(request["model"], "parent-child");
+        reply_calls(&mut socket, "", &[(tool_name("model.child"), serde_json::json!({
+            "goal":"Read.", "system_prompt":"Report.", "model":"nested-child", "max_tokens":64,
+            "profile_id":"local.openai.chat_completions",
+            "budget":{"max_total_tokens":512,"max_steps":1,"max_tool_calls":0},
+        }))]).await;
+    }
     let mut wire = tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -1836,11 +1907,17 @@ async fn model_child_dispatch_conflict_waits_for_original_step_without_reclaim()
             let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
         }
     });
-    let run = tokio::spawn(broker.run());
     drive_until(&native, || {
-        shenko_store::child::park_reason(&store.external_task(id).unwrap()) == Some("reconciling")
-    }, || format!("dispatches={:?}", authority.1)).await;
+        authority.child.get().is_some() && !store.external_task(root).unwrap().is_running()
+    }, || format!("dispatches={:?}", authority.preparations)).await;
+    let id = *authority.child.get().context("armed step")?;
     let parked = store.external_task(id)?;
+    if nested {
+        assert_eq!(authority.yielded.get(), Some(&id));
+        assert!(store.native_generation_yield_request(id)?.is_some());
+    }
+    eprintln!("{conflict:?} preparations={:?} state={:?}", authority.preparations, parked.state);
+    assert_eq!(shenko_store::child::park_reason(&parked), Some("reconciling"));
     let step = child_step(&store, id);
     let attempt = store.external_operation_attempt(step.operation_id)?;
     assert_eq!(step.state, OperationState::Reconciling);
@@ -1853,11 +1930,12 @@ async fn model_child_dispatch_conflict_waits_for_original_step_without_reclaim()
     }
     let after = store.external_task(id)?;
     eprintln!("dispatch preparations={:?}, task {:?} -> {:?}, diagnostic={}",
-        authority.1, parked.record_revision, after.record_revision, parked.memos["native_diagnostic"]);
+        authority.preparations, parked.record_revision, after.record_revision, parked.memos["native_diagnostic"]);
     assert_eq!(after.record_revision, parked.record_revision);
     assert!(store.native_task_result(id)?.is_none());
     assert_eq!(store.external_operation(step.operation_id)?.record_revision, step.record_revision);
-    assert_eq!(authority.1.load(Ordering::Relaxed), 4);
+    let expected = if matches!(conflict, DispatchConflict::TargetYield) { 1 } else { 4 };
+    assert_eq!(authority.preparations.load(Ordering::Relaxed), expected);
 
     // 独立查询补到原请求的明确拒绝，原 Unknown 回执必须仍在。
     let original = store.external_evidence(attempt.final_receipt_id.context("unknown E1")?)?;
@@ -1871,7 +1949,10 @@ async fn model_child_dispatch_conflict_waits_for_original_step_without_reclaim()
     store.record_external_evidence(step.operation_id, attempt.attempt_id, late,
         Some(OperationOutcome::Failed), EffectStatus::None)?;
     drive_until(&native, || store.native_task_result(id).unwrap().is_some(), || format!("{id}")).await;
-    assert!(matches!(store.native_task_result(id)?.context("settlement")?.outcome, TaskOutcome::Failed { .. }));
+    let settled = store.native_task_result(id)?.context("settlement")?;
+    assert!(matches!(settled.outcome, TaskOutcome::Failed { .. }));
+    assert_eq!(store.external_operation(settled.operation_id)?.operation_name,
+        shenko_store::external::MODEL_CHILD_RESULT_OPERATION);
     assert_eq!(store.external_evidence(original.receipt_id)?, original);
     assert_eq!(store.external_operation_evidence(step.operation_id)?.len(), 2);
     assert_eq!(store.external_operation_attempts(step.operation_id)?.len(), 1);
@@ -4687,6 +4768,15 @@ async fn a_child_reads_that_its_granted_tool_version_was_replaced() -> anyhow::R
 /// child gets that as a result, as the owner of any other action does.
 #[tokio::test]
 async fn a_model_child_ended_by_an_update_answers_its_owner() -> anyhow::Result<()> {
+    assert_replaced_child(false).await
+}
+
+#[tokio::test]
+async fn a_model_child_ended_by_an_update_keeps_unknown_evidence() -> anyhow::Result<()> {
+    assert_replaced_child(true).await
+}
+
+async fn assert_replaced_child(disconnect: bool) -> anyhow::Result<()> {
     use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
     use shenko_types::operation::OperationRecord;
     struct Updated(ModelChildHandler);
@@ -4735,21 +4825,27 @@ async fn a_model_child_ended_by_an_update_answers_its_owner() -> anyhow::Result<
         .pop()
         .context("child task")?
         .1;
-    // 收到请求后断开，等待 Unknown E1 落盘再更换实现。
-    let run = tokio::spawn(broker.run());
-    before.run_once().await?;
-    let (socket, _) = tokio::time::timeout(Duration::from_secs(10), read_wire(&listener)).await?;
-    drop(socket);
-    drive_until(&before, || {
-        shenko_store::child::park_reason(&store.external_task(task.task_id).unwrap()) == Some("reconciling")
-    }, || format!("{:?}", task.task_id)).await;
+    let run = if disconnect {
+        let run = tokio::spawn(broker.run());
+        before.run_once().await?;
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(10), read_wire(&listener)).await?;
+        drop(socket);
+        drive_until(&before, || {
+            shenko_store::child::park_reason(&store.external_task(task.task_id).unwrap()) == Some("reconciling")
+        }, || format!("{:?}", task.task_id)).await;
+        Some(run)
+    } else {
+        // 不启动 broker，保留换版前已武装但没有任何回执的窗口。
+        drive_until(&before, || !store.external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION)
+            .unwrap().is_empty(), || format!("{:?}", task.task_id)).await;
+        None
+    };
     let original = child_step(&store, task.task_id);
-    assert_eq!(original.state, OperationState::Reconciling);
+    assert_eq!(original.state, if disconnect { OperationState::Reconciling } else { OperationState::InFlight });
     let receipts = store.external_operation_evidence(original.operation_id)?;
-    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts.len(), usize::from(disconnect));
     before.close_and_join(0).await;
-    run.abort();
-    let _ = run.await;
+    if let Some(run) = run { run.abort(); let _ = run.await; }
     drop((before, _publication, subject, handle, store));
 
     let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);

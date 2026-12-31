@@ -122,7 +122,7 @@ enum Visit {
 /// this exact claim has been durably parked or lifecycle recovery takes over.
 #[derive(Debug, thiserror::Error)]
 #[error("durable parking of native claim {0} was not confirmed; runtime recovery is required")]
-pub(crate) struct NativeClaimNeedsRecovery(EntityId);
+pub(crate) struct NativeClaimNeedsRecovery(pub(crate) EntityId);
 
 /// Why a worker admission check may refuse a candidate.
 enum Admission {

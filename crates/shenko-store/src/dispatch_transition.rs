@@ -313,56 +313,58 @@ impl Store {
         attempt: AttemptRecord,
     ) -> Result<NativeDispatchTransition, ShenkoError> {
         use shenko_types::error::ControlPreparationRecord::{SubjectHead, Task};
-        // 只重备尚未排序的读集。每轮仍须核对原 invocation、operation 和 attempt。
+        // 主体头、祖先和模型步骤的明确排序拒绝共用三次额外准备。
         let mut retries = 3;
+        let mut target_revision = None;
         loop {
-            match self.dispatch_at_current_head(invocation, operation.clone(), attempt.clone()) {
+            let _phase = crate::timing::Phase::bound("native.dispatch_commit", crate::timing::Binding {
+                task_id: Some(invocation.task_id), operation_id: Some(operation.operation_id),
+                attempt_id: Some(attempt.attempt_id), ..Default::default()
+            });
+            let (head, mut position) = self.task_admission_position(invocation.task_id, String::new())?;
+            let task = position.expected_tasks.first().ok_or_else(|| conflict("task missing"))?;
+            // 授权源拒绝排序并不说明哪个前驱变了。重备不能跨过目标自己的修订。
+            if *target_revision.get_or_insert(task.record_revision) != task.record_revision {
+                return Err(conflict("dispatch target changed before re-preparation"));
+            }
+            let plan = DispatchPlan {
+                invocation: invocation.clone(), task: task.clone(),
+                operation: operation.clone(), attempt: attempt.clone(),
+            };
+            plan.validate(&head)
+                .map_err(|error| conflict(format!("source precondition changed: {error}")))?;
+            position.key = plan.position();
+            position.operation_id = Some(operation.operation_id);
+            position.attempt_id = Some(attempt.attempt_id);
+            let expected = position.expected_tasks.clone();
+            let (prepared, fresh) = match self.prepare_dispatch_transition(&head, plan, position) {
                 Err(ShenkoError::ControlPreparationChanged { record, record_id, .. })
                     if retries > 0 && (matches!(record, SubjectHead)
-                        || (matches!(record, Task) && record_id != invocation.task_id)) => retries -= 1,
+                        || (matches!(record, Task) && record_id != invocation.task_id)) => {
+                    retries -= 1;
+                    continue;
+                }
+                result => result?,
+            };
+            let authority = if fresh && retries > 0
+                && operation.operation_name == crate::external::MODEL_CHILD_STEP_OPERATION
+            {
+                // None 仅来自授权源明确拒绝并已清理准备。获选或 acquire 失败不得重试。
+                let Some(authority) = self.order_sealed_admission(prepared.admission, expected, Vec::new())? else {
+                    retries -= 1;
+                    continue;
+                };
+                authority
+            } else {
+                self.reserve_sealed_admission(prepared.admission, expected, Vec::new())?
+            };
+            let mode = if fresh { DispatchApplyMode::Current } else { DispatchApplyMode::Prepared };
+            match self.apply_dispatch_transition(&prepared.transition_ref, &authority, mode) {
+                Err(ShenkoError::ControlPreparationChanged { record: Task, record_id, .. })
+                    if fresh && authority.grant().is_none() && retries > 0 && record_id != invocation.task_id => retries -= 1,
                 result => return result,
             }
         }
-    }
-
-    fn dispatch_at_current_head(
-        &self, invocation: &TaskInvocation, operation: OperationRecord, attempt: AttemptRecord,
-    ) -> Result<NativeDispatchTransition, ShenkoError> {
-        let _phase = crate::timing::Phase::bound("native.dispatch_commit", crate::timing::Binding {
-            task_id: Some(invocation.task_id), operation_id: Some(operation.operation_id),
-            attempt_id: Some(attempt.attempt_id), ..Default::default()
-        });
-        let (head, mut position) =
-            self.task_admission_position(invocation.task_id, String::new())?;
-        let task = position
-            .expected_tasks
-            .first()
-            .cloned()
-            .ok_or_else(|| conflict("task missing"))?;
-        let plan = DispatchPlan {
-            invocation: invocation.clone(),
-            task,
-            operation,
-            attempt,
-        };
-        plan.validate(&head)
-            .map_err(|error| conflict(format!("source precondition changed: {error}")))?;
-        position.key = plan.position();
-        position.operation_id = Some(plan.operation.operation_id);
-        position.attempt_id = Some(plan.attempt.attempt_id);
-        let expected = position.expected_tasks.clone();
-        let (prepared, fresh_preparation) =
-            self.prepare_dispatch_transition(&head, plan, position)?;
-        let authority = self.reserve_sealed_admission(prepared.admission, expected, Vec::new())?;
-        self.apply_dispatch_transition(
-            &prepared.transition_ref,
-            &authority,
-            if fresh_preparation {
-                DispatchApplyMode::Current
-            } else {
-                DispatchApplyMode::Prepared
-            },
-        )
     }
 
     /// The boolean belongs to this live call, not to the durable plan or the

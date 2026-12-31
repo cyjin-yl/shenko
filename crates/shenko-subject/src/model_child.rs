@@ -1701,17 +1701,41 @@ impl ModelChildHandler {
     /// concurrent T1 or a delivered owner message advances.
     fn owned_revision(&self, invocation: &NativeTaskInvocation) -> Result<RecordRevision> {
         let current = self.store.external_task(invocation.task.task_id)?;
-        let bound = &invocation.task_invocation;
-        ensure!(
-            current.task_revision == bound.task_revision
-                && current.abort_request.is_none()
-                && current.input_ref == invocation.task.input_ref
-                && current.implementation_ref == invocation.task.implementation_ref
-                && matches!(current.state, TaskState::Running { invocation_id, epoch, mode: RunMode::Run, .. }
-                    if invocation_id == bound.invocation_id && epoch == bound.epoch),
-            "model child invocation superseded before next operation"
-        );
+        ensure!(Self::owns_task(&current, &invocation.task, &invocation.task_invocation),
+            "model child invocation superseded before next operation");
         Ok(current.record_revision)
+    }
+
+    fn owns_task(current: &TaskRecord, original: &TaskRecord, bound: &TaskInvocation) -> bool {
+        current.task_id == bound.task_id && current.task_revision == bound.task_revision
+            && current.abort_request.is_none()
+            && current.input_ref == original.input_ref
+            && current.implementation_ref == original.implementation_ref
+            && matches!(current.state, TaskState::Running { invocation_id, epoch, mode: RunMode::Run, .. }
+                if invocation_id == bound.invocation_id && epoch == bound.epoch)
+    }
+
+    /// 内联调用没有独立的托管 worker。停放前若让出请求推进了同一 claim 的修订，
+    /// 只重读原持有者，不接手替换后的调用，也不在落盘结果未知时重试。
+    fn park_nested_step(&self, claim: &shenko_store::NativeTaskClaim, reason: &str) -> Result<()> {
+        let id = claim.task.task_id;
+        let mut previous = None;
+        for _ in 0..4 {
+            let current = self.store.external_task(id)?;
+            if !Self::owns_task(&current, &claim.task, &claim.invocation)
+                || memo_uuid(&current, NATIVE_OPERATION_ID) != Some(claim.operation_id)
+            {
+                return Ok(());
+            }
+            if previous.is_some_and(|revision| current.record_revision <= revision) { break; }
+            if self.store.park_native_task(id, current.record_revision, "reconciling", reason, true)
+                .context(crate::child::NativeClaimNeedsRecovery(id))?
+            {
+                return Ok(());
+            }
+            previous = Some(current.record_revision);
+        }
+        Err(crate::child::NativeClaimNeedsRecovery(id).into())
     }
 
     /// The owner messages this child has not read yet.
@@ -2768,12 +2792,7 @@ impl ModelChildHandler {
             Err(error) => {
                 let reason = format!("nested model child failed: {error}");
                 if self.store.has_unresolved_model_child_step(tool_task_id)? {
-                    let task = self.store.external_task(tool_task_id)?;
-                    if matches!(task.state, TaskState::Running { invocation_id, .. }
-                        if invocation_id == claim.invocation.invocation_id) && task.abort_request.is_none()
-                    {
-                        self.store.park_native_task(tool_task_id, task.record_revision, "reconciling", &reason, true)?;
-                    }
+                    self.park_nested_step(&claim, &reason)?;
                     return Ok(self.nested_outcome(call, tool_task_id));
                 }
                 if self.store.get_operation(claim.operation_id)?.is_none() {
@@ -3412,19 +3431,9 @@ impl InferenceReceiptSink for ChildStepSink {
         // task is fenced before any send; a committed dispatch is reported as
         // unknown so the original attempt stays recoverable and is never
         // re-sent or marked never-dispatched.
-        // 仅对 Store 已撤销的排序拒绝重备同一派发。未取得 Won 前没有发送权，
-        // 其余错误及重备耗尽仍交给 broker 记录 Unknown。
-        let mut retries = 3;
-        loop {
-            match self.store.commit_native_dispatch(
-                &self.invocation, self.operation.operation_id, self.attempt.attempt_id,
-            ) {
-                Err(error) if retries > 0 && matches!(error.downcast_ref(),
-                    Some(cause @ shenko_types::error::ShenkoError::Conflict(_))
-                        if shenko_store::authority::is_superseded_plan(cause)) => retries -= 1,
-                result => return Ok(dispatch_fence(result?)),
-            }
-        }
+        Ok(dispatch_fence(self.store.commit_native_dispatch(
+            &self.invocation, self.operation.operation_id, self.attempt.attempt_id,
+        )?))
     }
 
     fn record(&self, result: &InferenceResult) -> Result<()> {

@@ -420,6 +420,10 @@ operation。运行结果尚未登记时，若已有未决步骤，执行失败�
 原步骤后来收到确定 E1，下一轮扫描才按原历史继续或结算。实现更换可以独立结束旧运行，
 该任务的失败结果不改变旧步骤的未知效果，迟到的 E1 仍可追加。
 
+内联嵌套步骤没有单独的托管 worker。若停放因修订已推进而未写入，只在任务、原 invocation、
+epoch、输入、实现和运行 operation 仍匹配且没有取消时再取修订，最多额外三次。无法确认停放时
+保留原 claim 并报告恢复错误。补到明确拒绝时以 `model.child.result.v1` 结算失败。
+
 **主体换分支时**：未完成的 child 不随主体转移。它名下没有未决 operation 时就此取消，主体收到一条
 `child_abandoned` 说明，不再等待；已结束的 operation 保留各自结果，未决的仍是未知。名下还有未决 operation
 的 child 保留原记录，主体在历史里看到这次调用“没有等到结果”（[上下文策略](context-policies.md)），也不再等待。
@@ -469,8 +473,8 @@ operation 的任务归属、attempt 的 operation/invocation/epoch 和当前执�
 attempt 只有一个调用者能获得发送权；同一 invocation 的下一模型步使用自己的
 operation/attempt，不会被前一步的发送记录误判为重发。
 
-若授权源在排序前明确拒绝已过期的计划，Store 撤销该准备后，模型步可再尝试至多三次
-相同 operation 与 attempt 的派发围栏。只有 `Won` 才能发送。重备耗尽、无法核实围栏
+模型步在准备时遇到主体头或有效祖先推进、本地排序前遇到有效祖先推进，或授权源在排序前明确
+拒绝并由 Store 撤销本次新准备时，三者共用至多三次额外准备，始终核对同一 operation 与 attempt。只有 `Won` 才能发送。重备耗尽、无法核实围栏
 或已提交过派发时保留 Unknown，不能由此次检查失败推断从未发送。
 
 task memo 中 schema 2 的发送记录保留每个 attempt 的绑定和提交位置，不删除前一步
