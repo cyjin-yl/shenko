@@ -2967,6 +2967,58 @@ fn blocking_subject_write<T>(write: impl FnOnce() -> T) -> T {
     }
 }
 
+/// How many times the same S1 commit is re-planned after the Store reported
+/// its bounded seal attempts were exhausted by a moving snapshot, and the
+/// backoff schedule between those attempts. A writer that took the planned
+/// commit number or moved a row the plan froze, inside the seal window, is a
+/// transient fact: the durable step, its sealed result and its sealed decision
+/// are unchanged, so every retry re-plans the identical action and S1 commits
+/// at most once.
+const S1_SNAPSHOT_RETRY_LIMIT: u32 = 6;
+const S1_SNAPSHOT_RETRY_FIRST_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+const S1_SNAPSHOT_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Retry one S1 commit across the transient seal-window conflict.
+///
+/// The step is already durable ResultRecorded when this runs: the retry
+/// never re-infers, never seals a different decision and never invents a
+/// successor. Each attempt revalidates head, step and authority against
+/// durable state, so a conflict that is not the transient one (or a moved
+/// head) surfaces exactly as before and the loop still stops for
+/// reconciliation. `Ok(None)` means cancellation arrived during the backoff;
+/// the durable step stays uncommitted for the next runtime incarnation.
+async fn commit_s1_snapshot_retry<R>(
+    commit: &impl Fn(&SubjectStep) -> Result<R, ShenkoError>,
+    step: &SubjectStep,
+    seq: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<R>, ShenkoError> {
+    let mut attempt = 1;
+    let mut backoff = S1_SNAPSHOT_RETRY_FIRST_BACKOFF;
+    loop {
+        match commit(step) {
+            Ok(value) => {
+                if attempt > 1 {
+                    info!(seq, attempts = attempt, "S1 committed after retrying the transient snapshot conflict");
+                }
+                return Ok(Some(value));
+            }
+            Err(error) if attempt < S1_SNAPSHOT_RETRY_LIMIT
+                && shenko_store::is_s1_snapshot_conflict(&error) =>
+            {
+                warn!(seq, attempt, %error, "S1 seal window saw the snapshot move; retrying the same sealed step");
+                attempt += 1;
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(None),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(S1_SNAPSHOT_RETRY_MAX_BACKOFF);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Execute one subject step: S0 (Planned→Preparing) → AwaitingModel → S1 (Committed).
 /// Returns the commit ref if S1 succeeded.
 async fn execute_step_with_hooks(
@@ -4384,7 +4436,15 @@ async fn execute_step_with_hooks(
     // transaction with a single bounded retry if a reconciliation case settled
     // concurrently before S1 acquired the write lock, provided no quorum-chosen
     // prepared transition already reserved this branch successor position.
-    let committed = match commit(&step) {
+    // A concurrent writer on the shared Store connection can still move the
+    // seal witness inside that window; the retry re-plans the same sealed
+    // step instead of ending the loop for a restart.
+    let committed = match commit_s1_snapshot_retry(&commit, &step, seq, cancel).await {
+        Ok(None) => return Ok(None),
+        Ok(Some(value)) => Ok(value),
+        Err(error) => Err(error),
+    };
+    let committed = match committed {
         Err(ShenkoError::Conflict(err))
             if !decision.unknown_acknowledgements.is_empty()
                 && !store.has_prepared_step_transition(&state.head)? =>
@@ -4424,7 +4484,11 @@ async fn execute_step_with_hooks(
                     "StepDecision",
                     shenko_store::channel::DECISION_SCHEMA_VERSION,
                 )?);
-                commit(&step)
+                match commit_s1_snapshot_retry(&commit, &step, seq, cancel).await {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(value)) => Ok(value),
+                    Err(error) => Err(error),
+                }
             } else {
                 Err(ShenkoError::Conflict(err))
             }
