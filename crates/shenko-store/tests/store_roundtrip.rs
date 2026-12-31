@@ -6059,6 +6059,26 @@ fn native_park_preserves_a_chosen_target_conflict_and_a_lost_reply() -> Result<(
     assert!(error.to_string().contains("fixture lost chosen T2 reply"), "{error:#}");
     assert_eq!(store.external_task(sibling.task_id)?.record_revision, sibling.record_revision);
     assert_eq!(fixture.chosen()?.admission.conflict_key, format!("task/{}/park/{}", sibling.task_id, sibling.record_revision.0));
+
+    // 相同的类型和修订来自获选后的 acquire，不能当作捕获前驱时的未命中。
+    let fixture = NativeT2Fixture::new(false)?;
+    let subject = fixture.agent;
+    let target = fixture.parent.task.task_id;
+    let revision = fixture.parent.task.record_revision;
+    fixture.state.lock().before_materialize = Some(Box::new(move || {
+        Err(ShenkoError::ControlPreparationChanged {
+            subject_id: subject, record: shenko_types::error::ControlPreparationRecord::Task,
+            record_id: target, expected_revision: revision.0, actual_revision: revision.next().0,
+        }.into())
+    }));
+    let error = fixture.store.park_native_task(target, revision, "reconciling", "pending", true).unwrap_err();
+    assert!(matches!(error.downcast_ref::<ShenkoError>(), Some(ShenkoError::ControlPreparationChanged {
+        subject_id, record: shenko_types::error::ControlPreparationRecord::Task,
+        record_id, expected_revision, actual_revision,
+    }) if *subject_id == subject && *record_id == target && *expected_revision == revision.0
+        && *actual_revision == revision.next().0), "{error:#}");
+    assert_eq!(fixture.store.external_task(target)?.record_revision, revision);
+    assert_eq!(fixture.chosen()?.admission.conflict_key, format!("task/{target}/park/{}", revision.0));
     Ok(())
 }
 
