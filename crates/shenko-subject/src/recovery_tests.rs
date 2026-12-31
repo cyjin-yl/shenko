@@ -14506,6 +14506,9 @@ async fn a_restarted_loop_finishes_the_step_that_a_locked_node_interrupted() {
 
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher().unwrap();
+    store.initialize_identity(
+        &shenko_identity::IdentityService::new(Arc::new(shenko_identity::DefaultIdentityPolicy)).genesis(agent, None),
+    ).unwrap();
     let mut subject = state(store.clone(), agent).unwrap();
     let authority = Arc::new(LockedOnce(CommitAuthorityStamp {
         source_id: "fixture.locked.once".into(),
@@ -14518,34 +14521,33 @@ async fn a_restarted_loop_finishes_the_step_that_a_locked_node_interrupted() {
     store.activate_runtime_authority(&subject.head).unwrap();
     (subject.head, subject.step) = store.load_subject(agent).unwrap();
 
-    let stop = tokio_util::sync::CancellationToken::new();
-    stop.cancel();
-    let seq = subject.step.step_no;
-    execute_step(seq, &[], &mut subject, &stop).await.unwrap();
-    record_result_with_response(&store, &mut subject, "still here", &chat_body("still here", &[]));
-    let before = subject.head.clone();
-
-    authority.1.store(true, Ordering::Release);
+    let sealed = tokio_util::sync::CancellationToken::new();
+    sealed.cancel();
     let open = tokio_util::sync::CancellationToken::new();
-    execute_step(seq, &[], &mut subject, &open).await.expect_err("the Node was locked");
-    assert!(store.has_prepared_step_transition(&before).unwrap());
+    let rename = |name: &str| chat_body("renaming", &[("identity", serde_json::json!({"field":"name","value":name}))]);
+    let first = subject.step.step_no;
+    execute_step(first, &[], &mut subject, &sealed).await.unwrap();
+    record_result_with_response(&store, &mut subject, "renaming", &rename("岚"));
+    execute_step(first, &[], &mut subject, &open).await.unwrap();
 
-    // The same process builds a new loop from the durable state. It runs until
-    // the interrupted step is committed, without a process restart.
-    let subject = state(store.clone(), agent).unwrap();
-    let stop = tokio_util::sync::CancellationToken::new();
-    let watch = stop.clone();
-    let reader = store.clone();
-    let watcher = tokio::spawn(async move {
-        for _ in 0..200 {
-            if reader.load_subject(agent).unwrap().0.committed_step_no == seq { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        watch.cancel();
-    });
-    let outcome = crate::run_subject_loop(subject, stop).await;
-    watcher.await.unwrap();
-    let (head, step) = store.load_subject(agent).unwrap();
-    assert_eq!(head.committed_step_no, seq, "{outcome:?}");
-    assert_eq!(step.step_no, seq + 1);
+    let interrupted = subject.step.step_id;
+    execute_step(first + 1, &[], &mut subject, &sealed).await.unwrap();
+    record_result_with_response(&store, &mut subject, "renaming", &rename("岚二"));
+    let before = subject.head.clone();
+    authority.1.store(true, Ordering::Release);
+    execute_step(first + 1, &[], &mut subject, &open).await.expect_err("the Node was locked");
+    assert!(store.has_prepared_step_transition(&before).unwrap());
+    let stale = subject.identity_receipt.clone().expect("the first rename was answered");
+
+    // The same process builds a new loop from the durable state. It stands
+    // after the interrupted step, and tells the subject about that step.
+    let mut subject = state(store.clone(), agent).unwrap();
+    assert_eq!(subject.head.committed_step_id, Some(interrupted));
+    assert_eq!(subject.step.step_no, first + 2);
+    let receipt = subject.identity_receipt.clone().expect("the interrupted rename is answered");
+    assert_ne!(receipt.outcome.revision(), stale.outcome.revision());
+    assert_eq!(receipt.committed_at, subject.head.committed_at);
+    assert_eq!(store.latest_identity(agent).unwrap().unwrap().display_name.as_deref(), Some("岚二"));
+    assert_eq!(subject.previous_input_binding.is_some(), subject.previous_input_tokens.is_some());
+    execute_step(first + 2, &[], &mut subject, &sealed).await.unwrap();
 }

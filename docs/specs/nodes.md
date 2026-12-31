@@ -370,8 +370,9 @@ preparation and learning the consensus result, before a new runtime epoch is
 activated.
 
 A process that stays alive follows the same rule. When a step commit fails after its
-preparation (a locked Node, a timeout), the next subject loop first finishes that exact plan
-through `finish_prepared_step_commit`, and only then decides anything from the same model result.
+preparation (a locked Node, a timeout), building the next subject loop first finishes that exact
+plan through `finish_prepared_step_commit`. Only then does it read the head, its receipts and the
+previous round from it, and decide anything.
 A second decision has other bytes and could never take the reserved position.
 
 Authority binding and admission events stay in the ledger for control replay.
