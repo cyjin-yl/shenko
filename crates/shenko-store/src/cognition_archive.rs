@@ -73,12 +73,14 @@ pub const ARCHIVE_MAGIC: &str = "shenko-cognition-archive/1";
 /// follows a later S1 on the same subject branch and authority.
 /// 第 16 版有两种独立写入的历史：分页 predecessor 或 T1 发布读见证。
 /// 第 17 版允许同一归档同时携带两者。
-pub const ARCHIVE_SCHEMA: u32 = 18;
+/// 第 19 版可携带 S1 codec 10：收件箱只见证本步处置的事件。
+pub const ARCHIVE_SCHEMA: u32 = 19;
 pub(crate) const ROOT_FACT_SCHEMA: u32 = 14;
 const DIRECT_COMPLETION_SCHEMA: u32 = 15;
 pub(crate) const PAGED_INVENTORY_SCHEMA: u32 = 16;
 pub(crate) const DELTA_SCOPE_SCHEMA: u32 = 17;
 pub(crate) const DISPATCH_EVIDENCE_SCHEMA: u32 = 18;
+const DISPOSED_INBOX_SCHEMA: u32 = 19;
 
 pub(crate) const ROOT_FACT_CLASSES: &[&str] = &[
     "evidence_receipt_conflicts", "cognitive_root_nodes", "cognitive_root_requests",
@@ -99,6 +101,10 @@ pub(crate) fn validate_manifest_schema(manifest: &CognitionManifest) -> Result<(
         object.codec.name == crate::native_transition::CODEC
             && object.codec.major == crate::native_transition::DIRECT_COMPLETION_CODEC_MAJOR),
         "schema-{} archive cannot carry direct native T2 codec 6", manifest.schema);
+    ensure!(manifest.schema >= DISPOSED_INBOX_SCHEMA || !manifest.objects.iter().any(|object|
+        object.codec.name == crate::control_transition::CODEC
+            && object.codec.major >= crate::control_transition::DISPOSED_INBOX_READ_SCHEMA),
+        "schema-{} archive cannot carry S1 codec 10", manifest.schema);
     let paged = manifest.objects.iter().any(|object|
         object.codec.name == crate::control_predecessor::ROOT_CODEC
             && object.codec.major == crate::control_predecessor::PAGED_INVENTORY_MAJOR);

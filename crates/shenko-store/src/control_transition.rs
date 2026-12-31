@@ -42,7 +42,7 @@ use crate::{
     store::{commit_error, storage_error},
 };
 
-const CODEC: &str = "store-s1-transition";
+pub(crate) const CODEC: &str = "store-s1-transition";
 #[path = "control_transition_capture.rs"]
 mod physical;
 #[path = "control_transition_native_reads.rs"]
@@ -63,6 +63,12 @@ pub(crate) const SCOPED_READ_RANGE_SCHEMA: u32 = 8;
 /// 8 froze the whole tables of steps, staged inputs, retired inputs and
 /// dispositions, which grow with every step the subject ever took.
 pub(crate) const STEP_READ_RANGE_SCHEMA: u32 = 9;
+/// 9 still froze every `authority.bound` event, one for each start the
+/// subject ever had.
+pub(crate) const DISPOSED_INBOX_READ_SCHEMA: u32 = 10;
+/// The row formats that a step commit was ever sealed in.
+pub(crate) const STEP_TRANSITION_SCHEMAS: [u32; 6] = [1, 2, INBOX_READ_RANGE_SCHEMA, SCOPED_READ_RANGE_SCHEMA,
+    STEP_READ_RANGE_SCHEMA, DISPOSED_INBOX_READ_SCHEMA];
 // Account all retained before/after rows and duplicated change cells together,
 // before the eventual sealed JSON size is known. Untouched tables are not
 // scanned. S1 complete-read ranges stream borrowed values into fixed digests.
@@ -170,6 +176,9 @@ pub(crate) enum ReadScope {
     /// this scope: S1 authority checks freeze only the bound events, and every
     /// sibling canonical apply writes exactly one admission receipt.
     InboxAuthorityBound { agent_id: EntityId },
+    /// The events the step disposes. A binding by another writer moves the
+    /// branch head and `subject_authority_bindings`, and both fence the step.
+    DisposedInbox { event_ids: Vec<EntityId> },
     /// The end of the branch history that S1 appends to. Its facts are
     /// immutable, so the last one stands for all of them. A fact that another
     /// writer appends after this preparation takes a position behind the
@@ -203,7 +212,7 @@ pub(crate) enum ReadScope {
 impl ReadScope {
     pub(crate) fn table(&self) -> &'static str {
         match self {
-            Self::InboxAuthorityBound { .. } => "inbox_events",
+            Self::InboxAuthorityBound { .. } | Self::DisposedInbox { .. } => "inbox_events",
             Self::HistoryEnd { .. } => "session_events",
             Self::StepIntents { .. } => "subject_intents",
             Self::ModelResultStream { .. } => "content_streams",
@@ -223,6 +232,7 @@ impl ReadScope {
                 | Self::ModelResultUnit { .. } | Self::DisposedChildDialogue { .. } => SCOPED_READ_RANGE_SCHEMA,
             Self::CommittedStep { .. } | Self::StagedInputs { .. } | Self::StepInputRetirement { .. }
                 | Self::DisposedEvents { .. } => STEP_READ_RANGE_SCHEMA,
+            Self::DisposedInbox { .. } => DISPOSED_INBOX_READ_SCHEMA,
         }
     }
 
@@ -237,7 +247,7 @@ impl ReadScope {
             Self::ModelResultStream { stream_id } => *stream_id == stream(),
             Self::ModelResultUnit { stream_id, step_no } => *stream_id == stream()
                 && u64::try_from(*step_no).ok() == head.committed_step_no.checked_add(1),
-            Self::DisposedChildDialogue { .. } | Self::DisposedEvents { .. } => true,
+            Self::DisposedChildDialogue { .. } | Self::DisposedEvents { .. } | Self::DisposedInbox { .. } => true,
         }
     }
 }
@@ -311,7 +321,7 @@ impl RowTransition {
             2 if self.tables.iter().all(|table| table.complete_read == table.read_range.is_some()
                 && table.read_range.as_ref().is_none_or(|range| range.scope.is_none())
                 && table.before.rows.keys().all(|key| table.changes.iter().any(|change| &change.key == key))) => Ok(()),
-            INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA | STEP_READ_RANGE_SCHEMA if self.tables.iter().any(|table|
+            INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA | STEP_READ_RANGE_SCHEMA | DISPOSED_INBOX_READ_SCHEMA if self.tables.iter().any(|table|
                 table.read_range.as_ref().is_some_and(|range| range.scope.is_some()))
                 && self.tables.iter().all(|table| table.complete_read == table.read_range.is_some()
                     && table.read_range.as_ref().and_then(|range| range.scope.as_ref())
@@ -1217,6 +1227,10 @@ fn range_digest_scoped(
                 Value::Text("authority.bound".to_owned()),
             ],
         ))),
+        ReadScope::DisposedInbox { event_ids } => stream_range(conn, table, Some((
+            "disposed-inbox-v1", "WHERE \"event_id\" IN (SELECT value FROM json_each(?1))",
+            vec![Value::Text(serde_json::to_string(event_ids)?)],
+        ))),
         ReadScope::HistoryEnd { session_id, seq } => stream_range(conn, table, Some((
             "history-end-v1", "WHERE \"session_id\"=?1 AND \"seq\"=?2",
             vec![Value::Text(session_id.to_string()), Value::Integer(*seq)],
@@ -1807,7 +1821,7 @@ impl Store {
         let stream_id = crate::content_stream::model_result_stream(head.agent_id, &head.branch_id.0.to_string());
         let step_no = i64::try_from(step.step_no).map_err(invalid)?;
         Ok([
-            ReadScope::InboxAuthorityBound { agent_id: head.agent_id },
+            ReadScope::DisposedInbox { event_ids: event_ids.clone() },
             ReadScope::HistoryEnd { session_id, seq },
             ReadScope::StepIntents { step_id: step.step_id },
             ReadScope::ModelResultStream { stream_id: stream_id.clone() },
@@ -1888,8 +1902,8 @@ impl Store {
             head,
             &position.expected_steps,
         )?;
-        // The scoped read ranges (notably the `inbox_events` authority fence)
-        // are read-only work over the largest table. Freeze them on a
+        // The scoped read ranges are read-only work over the largest tables.
+        // Freeze them on a
         // read-only snapshot before acquiring the installation permit, the
         // Node reservation and the store writer transaction, so a cold read
         // never holds the permit the runtime observation heartbeat needs. The
@@ -2218,7 +2232,7 @@ impl Store {
         reference: &ObjectRef,
     ) -> Result<RowTransition, ShenkoError> {
         if reference.codec.name != CODEC
-            || !matches!(reference.codec.major, 1 | 2 | INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA | STEP_READ_RANGE_SCHEMA)
+            || !STEP_TRANSITION_SCHEMAS.contains(&reference.codec.major)
             || reference.media_type != "application/json"
             || reference.bytes > MAX_IMAGE_BYTES as u64
         {
@@ -2254,7 +2268,7 @@ impl Store {
             ..Default::default()
         });
         let transition = self.read_step_transition(reference)?;
-        if !matches!(transition.schema_version, 1 | 2 | INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA | STEP_READ_RANGE_SCHEMA)
+        if !STEP_TRANSITION_SCHEMAS.contains(&transition.schema_version)
             || transition.action_id != admission.action_id
             || transition.input_digest != input_digest(step, head, next)?
             || serde_json::to_value(&transition.original_head)? != serde_json::to_value(head)?
@@ -2953,6 +2967,11 @@ mod tests {
                 params![step.to_string(), state])?;
             tx.execute("INSERT OR REPLACE INTO subject_event_dispositions VALUES('b',?1,?2,?3,1)",
                 params![event.to_string(), step.to_string(), format!("\"{state}\"")])?;
+            // Every start of the subject leaves one binding behind.
+            for (id, source, kind) in [(event, "napcat", state), (EntityId::new(), "commit-authority", "authority.bound")] {
+                tx.execute("INSERT OR REPLACE INTO inbox_events(event_id,agent_id,kind,source,consumed,data) VALUES(?1,'a','system_event',?2,0,?3)",
+                    params![id.to_string(), source, serde_json::json!({"payload": {"kind": kind}}).to_string()])?;
+            }
             Ok(())
         };
         add(step, event, "planned")?;
@@ -2960,6 +2979,7 @@ mod tests {
         let digests = || -> Result<Vec<Digest>, ShenkoError> {
             [ReadScope::CommittedStep { step_id: step }, ReadScope::StagedInputs { step_id: step },
                 ReadScope::StepInputRetirement { step_id: step }, ReadScope::DisposedEvents { event_ids: vec![event] },
+                ReadScope::DisposedInbox { event_ids: vec![event] },
             ].iter().map(|scope| read_range_digest(&tx, &tables[scope.table()], Some(scope))).collect()
         };
         let before = digests()?;

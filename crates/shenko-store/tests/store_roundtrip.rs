@@ -7388,6 +7388,18 @@ fn ready_native_results_follow_lineage_from_a_settled_floor() {
     dispose(&child, fifth, r#""deferred""#);
     let (rows, _) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
     assert_eq!(ids(rows), [fifth]);
+
+    // However often the subject was forked, its first branch still counts.
+    let mut newest = child;
+    for _ in 0..70 {
+        let next = EntityId::new().to_string();
+        conn.execute("INSERT INTO subject_branch_forks(branch_id,agent_id,parent_branch_id,data,created_commit_seq)
+             VALUES(?1,?2,?3,'{}',1)", rusqlite::params![next, agent.to_string(), newest]).unwrap();
+        newest = next;
+    }
+    conn.execute("UPDATE subject_branch_heads SET branch_id=?1 WHERE agent_id=?2",
+        rusqlite::params![newest, agent.to_string()]).unwrap();
+    assert_eq!(ids(store.ready_native_result_rows(agent, 8).unwrap()), [fifth]);
 }
 
 /// Per-call idempotency, per-task operation counts and the UI's per-second
@@ -8416,6 +8428,31 @@ fn s1_attention_fixture() -> Result<ScopedS1Fixture> {
     Ok(ScopedS1Fixture { dir, store, head, step, next })
 }
 
+/// A step commit that froze only its own input travels in an archive which an
+/// earlier reader refuses before it takes any object.
+#[test]
+fn a_step_that_froze_its_own_input_needs_the_current_archive_version() -> Result<()> {
+    let fixture = s1_attention_fixture()?;
+    fixture.store.commit_step_and_advance_head(&fixture.step, &fixture.head, fixture.next)?;
+    let mut export = fixture.store.export_cognition(&Default::default())?;
+    assert!(export.manifest.objects.iter().any(|object|
+        object.codec.name == "store-s1-transition" && object.codec.major == 10));
+    let mut bytes = Vec::new();
+    export.write_archive(&mut bytes)?;
+    let receiver = |name: &str| Store::open(fixture.dir.join(format!("{name}.db")), fixture.dir.join(name));
+    assert!(receiver("current")?.import_cognition_archive(&bytes[..], &Default::default())?
+        .ack(shenko_types::ids::EntityId::new()).verified);
+    export.manifest.schema = 18;
+    bytes.clear();
+    export.write_archive(&mut bytes)?;
+    let earlier = receiver("earlier")?;
+    let refusal = earlier.import_cognition_archive(&bytes[..], &Default::default())
+        .err().context("schema 18 took a transition it does not know")?;
+    assert!(format!("{refusal:#}").contains("cannot carry S1 codec 10"), "{refusal:#}");
+    assert!(earlier.cas.object_digests()?.is_empty());
+    Ok(())
+}
+
 /// Commit one `authority.bound` inbox row from an independent connection.
 /// Returns false when the Store writer holds the lock (inside the write
 /// transaction), so the hook can be installed for the whole prepare.
@@ -8718,6 +8755,7 @@ fn s1_prepare_releases_the_installation_permit_across_cas_sealing() -> Result<()
         let n = seals.clone();
         let writer = store.clone();
         let db = dir.join("shenko.db");
+        let other = Store::open(db.clone(), dir.join("cas")).unwrap();
         let domain = InstallationDomain::for_store(&db, &dir.join("cas")).unwrap().unwrap();
         shenko_store::test_support::set_cas_seal_hook(Some(Arc::new(move |codec| {
             if codec != "store-s1-transition" { return; }
@@ -8726,7 +8764,9 @@ fn s1_prepare_releases_the_installation_permit_across_cas_sealing() -> Result<()
             assert!(domain.try_acquire().unwrap().is_some(), "renewal starved at S1 seal");
             match ordinal {
                 0 => { writer.commit(WriteBatch::new()).expect("ordinary writer blocked"); },
-                1 => assert!(try_insert_inbox_bound_row(&db, agent, "racing-external-seal-writer")),
+                1 => { other.commit(WriteBatch::new()).expect("another handle blocked"); },
+                // Leaves nothing that the step reads or writes.
+                2 => assert!(try_insert_inbox_bound_row(&db, agent, "racing-external-seal-writer")),
                 _ => {}
             }
         })));
@@ -8737,7 +8777,7 @@ fn s1_prepare_releases_the_installation_permit_across_cas_sealing() -> Result<()
     });
     let seals = result.recv_timeout(Duration::from_secs(15))
         .context("S1 did not complete after the seal: installation/Store lock order")??;
-    assert_eq!(seals, 3, "both racing writers must invalidate the frozen transition");
+    assert_eq!(seals, 3, "both racing commits must invalidate the frozen transition, and an unrelated row must not");
     assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
     let reopened = Store::open(fixture.dir.join("shenko.db"), fixture.dir.join("cas"))?;
     assert_eq!(reopened.load_subject(agent)?.0.committed_step_no, 1);

@@ -1608,7 +1608,7 @@ impl Store {
                      SELECT f.parent_branch_id, l.depth + 1
                      FROM subject_branch_forks f
                      JOIN lineage l ON f.branch_id = l.branch_id
-                     WHERE l.depth < 64
+                     WHERE l.depth < (SELECT COUNT(*) FROM subject_branch_forks)
                  )
                  SELECT EXISTS(
                      SELECT 1 FROM subject_event_dispositions d
@@ -2129,7 +2129,7 @@ impl Store {
                  SELECT f.parent_branch_id, l.depth + 1
                  FROM subject_branch_forks f
                  JOIN lineage l ON f.branch_id = l.branch_id
-                 WHERE l.depth < 64
+                 WHERE l.depth < (SELECT COUNT(*) FROM subject_branch_forks)
              )
              SELECT s.data FROM subject_event_dispositions d
              JOIN lineage l ON l.branch_id=d.branch_id
@@ -2184,7 +2184,7 @@ impl Store {
                  SELECT f.parent_branch_id, l.depth + 1
                  FROM subject_branch_forks f
                  JOIN lineage l ON f.branch_id = l.branch_id
-                 WHERE l.depth < 64
+                 WHERE l.depth < (SELECT COUNT(*) FROM subject_branch_forks)
              )
              SELECT json_extract(s.data,'$.step_no'), json_extract(d.disposition,'$.reason')
              FROM subject_event_dispositions d
@@ -2233,7 +2233,7 @@ impl Store {
                  SELECT f.parent_branch_id, l.depth + 1
                  FROM subject_branch_forks f
                  JOIN lineage l ON f.branch_id = l.branch_id
-                 WHERE l.depth < 64
+                 WHERE l.depth < (SELECT COUNT(*) FROM subject_branch_forks)
              )
              SELECT d.disposition
              FROM subject_event_dispositions d

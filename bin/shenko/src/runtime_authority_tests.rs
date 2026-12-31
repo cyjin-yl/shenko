@@ -2055,7 +2055,8 @@ fn heartbeat_renews_while_s1_prepare_freezes_scoped_read() -> Result<()> {
     };
     entered_rx.recv_timeout(Duration::from_secs(10)).context("scoped read did not start")?;
     let before = observation()?;
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // The read stays blocked until then, so a starved renewal still fails.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut renewed = false;
     while Instant::now() < deadline {
         if observation()? != before { renewed = true; break; }

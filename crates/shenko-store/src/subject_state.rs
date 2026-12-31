@@ -682,7 +682,7 @@ impl Store {
                          SELECT h.branch_id,0 FROM subject_branch_heads h WHERE h.agent_id=?1
                          UNION ALL
                          SELECT f.parent_branch_id,l.depth+1 FROM subject_branch_forks f
-                         JOIN lineage l ON l.branch_id=f.branch_id WHERE l.depth<64
+                         JOIN lineage l ON l.branch_id=f.branch_id WHERE l.depth < (SELECT COUNT(*) FROM subject_branch_forks)
                      ),
                      effective_disp AS (
                          SELECT d.event_id,d.disposition,d.commit_seq
