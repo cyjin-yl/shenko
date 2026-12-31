@@ -438,7 +438,7 @@ impl Store {
         plan: &DispatchPlan,
         commit: CommitRef,
     ) -> Result<(Vec<UpdatedEntity>, ()), ShenkoError> {
-        let current = crate::store::read_subject(tx, head.agent_id)?.0;
+        let current = crate::store::read_subject_head(tx, head.agent_id)?;
         if !same(&current, head)? {
             return Err(crate::native_transition::head_moved(head, &current));
         }

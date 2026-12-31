@@ -856,7 +856,7 @@ impl Store {
         commit: CommitRef,
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(Vec<UpdatedEntity>, Option<TaskResult>), ShenkoError> {
-        let current = crate::store::read_subject(tx, head.agent_id)?.0;
+        let current = crate::store::read_subject_head(tx, head.agent_id)?;
         if !same(&current, head)? {
             return Err(head_moved(head, &current));
         }

@@ -730,7 +730,7 @@ impl Store {
         commit: CommitRef,
         created_at: DateTime<Utc>,
     ) -> Result<(Vec<UpdatedEntity>, ()), ShenkoError> {
-        if !same(&crate::store::read_subject(tx, head.agent_id)?.0, head)? {
+        if !same(&crate::store::read_subject_head(tx, head.agent_id)?, head)? {
             return Err(conflict("subject changed before T1"));
         }
         let task = crate::child::read_task(tx, plan.task.task_id)
