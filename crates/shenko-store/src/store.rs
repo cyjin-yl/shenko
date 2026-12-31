@@ -3039,6 +3039,16 @@ pub(crate) fn read_subject(
     conn: &Connection,
     agent_id: EntityId,
 ) -> Result<(SubjectBranchHead, SubjectStep), ShenkoError> {
+    let head = read_subject_head(conn, agent_id)?;
+    let mut step = next_step_record(conn, &head)?;
+    retire_input_plan(conn, &mut step)?;
+    Ok((head, step))
+}
+
+/// The head, checked against its next step. An action of a child compares only
+/// this. Asking also whether the input plan of that step was retired would
+/// freeze every retirement of the installation into the plan of the action.
+pub(crate) fn read_subject_head(conn: &Connection, agent_id: EntityId) -> Result<SubjectBranchHead, ShenkoError> {
     let json: String = conn.query_row(
         "SELECT data FROM subject_branch_heads WHERE agent_id=?1",
         [agent_id.to_string()], |r| r.get(0),
@@ -3051,14 +3061,29 @@ pub(crate) fn read_subject(
     if head.mode == SubjectMode::Paused {
         crate::runtime_boundary::validate_paused_head(conn, &head)?;
     }
-    let step = read_step(conn, &head.branch_id, head.next_step_id)?.ok_or_else(|| {
+    next_step_record(conn, &head)?;
+    Ok(head)
+}
+
+fn next_step_record(conn: &Connection, head: &SubjectBranchHead) -> Result<SubjectStep, ShenkoError> {
+    let step = read_step_record(conn, &head.branch_id, head.next_step_id)?.ok_or_else(|| {
         ShenkoError::not_found("head.next_step_id has no stored successor; recovery required")
     })?;
-    validate_step_binding(&head, &step)?;
-    Ok((head, step))
+    validate_step_binding(head, &step)?;
+    Ok(step)
 }
 
 pub(crate) fn read_step(
+    conn: &Connection,
+    branch: &BranchId,
+    id: EntityId,
+) -> Result<Option<SubjectStep>, ShenkoError> {
+    let Some(mut step) = read_step_record(conn, branch, id)? else { return Ok(None); };
+    retire_input_plan(conn, &mut step)?;
+    Ok(Some(step))
+}
+
+fn read_step_record(
     conn: &Connection,
     branch: &BranchId,
     id: EntityId,
@@ -3071,15 +3096,17 @@ pub(crate) fn read_step(
         )
         .optional()
         .map_err(storage_error)?;
-    let Some(json) = json else { return Ok(None); };
-    let mut step: SubjectStep = serde_json::from_str(&json)?;
+    json.map(|json| serde_json::from_str(&json).map_err(ShenkoError::from)).transpose()
+}
+
+fn retire_input_plan(conn: &Connection, step: &mut SubjectStep) -> Result<(), ShenkoError> {
     let retired: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM subject_input_retirements WHERE step_id=?1 AND digest=?2)",
         params![step.step_id.to_string(), step.input_plan_ref.as_ref().map(|object| object.digest.0.clone())],
         |row| row.get(0),
     ).map_err(storage_error)?;
     if retired { step.input_plan_ref = None; }
-    Ok(Some(step))
+    Ok(())
 }
 
 pub(crate) fn checked_head(

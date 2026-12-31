@@ -862,7 +862,7 @@ impl Store {
         commit: CommitRef,
         created_at: DateTime<Utc>,
     ) -> Result<(Vec<UpdatedEntity>, ()), ShenkoError> {
-        let live = crate::store::read_subject(tx, head.agent_id)?.0;
+        let live = crate::store::read_subject_head(tx, head.agent_id)?;
         if !same(&live, head)? {
             // Nothing is reserved yet: the dispatcher reads its work again.
             return Err(ShenkoError::ControlPreparationChanged {

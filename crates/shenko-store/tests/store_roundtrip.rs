@@ -5647,7 +5647,7 @@ fn canonical_native_arming_keeps_original_intent_without_reissuing_execution() -
     let complete = transition["rows"]["tables"].as_array().context("arm tables")?.iter()
         .filter(|table| table["complete_read"] == true)
         .map(|table| table["before"]["table"]["name"].as_str().unwrap_or_default()).collect::<Vec<_>>();
-    assert_eq!(complete, ["subject_branch_heads", "subject_input_retirements"]);
+    assert_eq!(complete, ["subject_branch_heads"]);
     assert_eq!(transition["plan"]["operation"], serde_json::to_value(&request)?);
     assert_eq!(transition["plan"]["attempt"], serde_json::to_value(original_attempt)?);
     assert_eq!(transition["plan"]["invocation"], serde_json::to_value(&ctx)?);

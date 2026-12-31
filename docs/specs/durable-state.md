@@ -265,6 +265,11 @@ model result, decision, receipts and retirement fact remain durable evidence,
 but the retired `input_plan_ref` is no longer a live CAS root. Existing stores
 without retirement rows keep their historical roots and remain fully readable.
 
+An action of a child compares the subject head and its next step, not whether the
+input plan of that step was retired (`read_subject_head`). A plan freezes every row
+of a table it reads, so one such question would put all retirements, which only
+grow, into every claim, arm, dispatch and completion.
+
 `Store::reclaim_retired_objects` is the bounded maintenance entry point and
 `shenko check --gc-objects` is its executable operator path. One pass keeps the
 newest 64 steps per branch by default, records at most 256 retirement rows and
