@@ -1101,45 +1101,159 @@ pub fn runtime_tool_result_message(
     format!("[runtime tool_result call_id={call_id} status={status:?}]\n{text}")
 }
 
-/// 渲染 S0 可选事件边界，并带上持久化的历史 deferral 标记。
-/// 空选择明确禁止 `[dispose]`。
+/// 渲染 S0 可选事件边界，按结构化来源/会话分组、使用最小无歧义短前缀（默认 8 位，
+/// 同轮碰撞自动扩位）并附带紧凑的历史 deferral 标记。空选择明确禁止 `dispose`。
 pub fn selectable_events_prompt<'a>(
-    events: impl IntoIterator<Item = (EntityId, Option<&'a shenko_store::store::PriorDeferral>)>,
+    events: impl IntoIterator<
+        Item = (
+            &'a InboxEvent,
+            Option<&'a shenko_store::store::PriorDeferral>,
+        ),
+    >,
 ) -> String {
-    let ids: Vec<String> = events
-        .into_iter()
-        .map(|(event_id, prior)| selectable_event_text(event_id, prior))
-        .collect();
-    if ids.is_empty() {
-        return "\n[这一轮的新消息] 没有（不用调 dispose）。\n".into();
-    }
-    format!(
-        "\n[这一轮收到的消息] 只有下面这些 event_id 属于这一轮（调 dispose 时只能填这里面的 ID；选进来只是给你过目，不代表对方都在跟你说话）：{}\n",
-        ids.join(", ")
-    )
+    let items: Vec<_> = events.into_iter().collect();
+    let universe: Vec<EntityId> = items.iter().map(|(event, _)| event.event_id).collect();
+    selectable_events_prompt_with_universe(items, &universe)
 }
 
-/// 渲染一个可选 event ID；若此 lineage 已呈现过，则带持久 deferral 标记。
+/// 与 [`selectable_events_prompt`] 相同，但允许传入包含本轮全部可见候选事件 ID 的
+/// 碰撞全集（例如 `plan.events` 中未展示但参与 `dispose` 前缀解析的 ID），保证展示出的
+/// 短前缀在本轮解析器中必然唯一无歧义。
+pub fn selectable_events_prompt_with_universe<'a>(
+    events: impl IntoIterator<
+        Item = (
+            &'a InboxEvent,
+            Option<&'a shenko_store::store::PriorDeferral>,
+        ),
+    >,
+    universe: &[EntityId],
+) -> String {
+    let items: Vec<_> = events.into_iter().collect();
+    if items.is_empty() {
+        return "\n[这一轮的新消息] 没有（不用调 dispose）。\n".into();
+    }
+
+    struct SelectableBucket {
+        key: String,
+        label: String,
+        entries: Vec<String>,
+    }
+    fn push_bucket(buckets: &mut Vec<SelectableBucket>, key: String, label: String, entry: String) {
+        if let Some(bucket) = buckets.iter_mut().find(|b| b.key == key) {
+            bucket.entries.push(entry);
+        } else {
+            buckets.push(SelectableBucket {
+                key,
+                label,
+                entries: vec![entry],
+            });
+        }
+    }
+    fn append_section(out: &mut String, heading: &str, buckets: &[SelectableBucket]) {
+        if buckets.is_empty() {
+            return;
+        }
+        out.push_str(heading);
+        for bucket in buckets {
+            if bucket.entries.len() > 1 {
+                out.push_str(&format!(
+                    "  · {}（{} 条）：{}\n",
+                    bucket.label,
+                    bucket.entries.len(),
+                    bucket.entries.join(", ")
+                ));
+            } else {
+                out.push_str(&format!("  · {}：{}\n", bucket.label, bucket.entries.join(", ")));
+            }
+        }
+    }
+
+    let mut direct: Vec<SelectableBucket> = Vec::new();
+    let mut group_mention_self: Vec<SelectableBucket> = Vec::new();
+    let mut other: Vec<SelectableBucket> = Vec::new();
+    let mut group_other: Vec<SelectableBucket> = Vec::new();
+    let mut has_prior_deferral = false;
+
+    for (event, prior) in &items {
+        if prior.is_some() {
+            has_prior_deferral = true;
+        }
+        let short_id = shenko_types::output::minimal_event_id_prefix(event.event_id, universe);
+        let rendered = selectable_event_text(&short_id, *prior);
+        match event.category() {
+            shenko_types::inbox::InboxEventCategory::Direct {
+                conversation_key,
+                label,
+            } => push_bucket(&mut direct, conversation_key, label, rendered),
+            shenko_types::inbox::InboxEventCategory::GroupMentionSelf {
+                conversation_key,
+                label,
+            } => push_bucket(&mut group_mention_self, conversation_key, label, rendered),
+            shenko_types::inbox::InboxEventCategory::Other {
+                conversation_key,
+                label,
+            } => push_bucket(&mut other, conversation_key, label, rendered),
+            shenko_types::inbox::InboxEventCategory::GroupOther {
+                conversation_key,
+                label,
+            } => push_bucket(&mut group_other, conversation_key, label, rendered),
+        }
+    }
+
+    let mut out = format!(
+        "\n[这一轮收到的消息] 共 {} 条（调 dispose 只能填下面列出的 ID，直接填这里显示的短前缀即可，也兼容完整 UUID；选进来只是给你过目，不代表都在跟你说话）：\n",
+        items.len()
+    );
+    let direct_count: usize = direct.iter().map(|b| b.entries.len()).sum();
+    if direct_count > 0 {
+        append_section(&mut out, &format!("- 直聊/操作台（{direct_count} 条）：\n"), &direct);
+    }
+    let mention_count: usize = group_mention_self.iter().map(|b| b.entries.len()).sum();
+    if mention_count > 0 {
+        append_section(
+            &mut out,
+            &format!("- 群聊 @你（{mention_count} 条，平台结构化提及自身）：\n"),
+            &group_mention_self,
+        );
+    }
+    let other_count: usize = other.iter().map(|b| b.entries.len()).sum();
+    if other_count > 0 {
+        append_section(&mut out, &format!("- 其他来源（{other_count} 条）：\n"), &other);
+    }
+    let group_other_count: usize = group_other.iter().map(|b| b.entries.len()).sum();
+    if group_other_count > 0 {
+        let title = if mention_count == 0 { "群聊" } else { "其余群聊" };
+        append_section(
+            &mut out,
+            &format!("- {title}（{group_other_count} 条，按会话分组）：\n"),
+            &group_other,
+        );
+    }
+    if has_prior_deferral {
+        out.push_str("注：带 [续自/延后自 ...] 标记的是之前已看过的延后消息，不是新来的。\n");
+    }
+    out
+}
+
+/// 渲染一个可选事件短标识；若此 lineage 已呈现过，则附带紧凑的持久 deferral 标记。
 /// `None` 表示首次呈现。
 pub fn selectable_event_text(
-    event_id: EntityId,
+    display_id: impl std::fmt::Display,
     prior: Option<&shenko_store::store::PriorDeferral>,
 ) -> String {
     let Some(prior) = prior else {
-        return event_id.to_string();
+        return display_id.to_string();
     };
-    let at = prior.step_no.map_or_else(String::new, |n| format!(" step {n}"));
+    let at = prior
+        .step_no
+        .map_or_else(|| "前序步骤".to_owned(), |n| format!("step {n}"));
     match prior.reason.as_deref() {
         Some(crate::loop_runner::AUTO_DEFER_REASON)
-        | Some(crate::loop_runner::LEGACY_AUTO_DEFER_REASON) => format!(
-            "{event_id}（这条消息之前给你看过，不是新来的——就算前面聊天里找不到了，也以这里为准。上次是在{at}看过的，当时没来得及处理，先帮你留到了现在）"
-        ),
-        None => format!(
-            "{event_id}（这条消息之前给你看过，不是新来的——就算前面聊天里找不到了，也以这里为准。上次是在{at}延后下来的，当时没写原因）"
-        ),
-        Some(reason) => format!(
-            "{event_id}（这条消息之前给你看过，不是新来的——就算前面聊天里找不到了，也以这里为准。上次是在{at}你决定先放一放，理由：{reason}）"
-        ),
+        | Some(crate::loop_runner::LEGACY_AUTO_DEFER_REASON) => {
+            format!("{display_id}[续自 {at}]")
+        }
+        None => format!("{display_id}[延后自 {at}]"),
+        Some(reason) => format!("{display_id}[延后自 {at}：{reason}]"),
     }
 }
 
@@ -3375,12 +3489,15 @@ fn prepare_context_inner(
                 || explicit_prior_deferrals.contains(&event.event_id)
         })
         .collect();
-    prompt.text.push_str(&selectable_events_prompt(selectable_events.iter().map(|event| {
-        (
-            event.event_id,
-            prior.iter().find(|prior| prior.event_id == event.event_id),
-        )
-    })));
+    prompt.text.push_str(&selectable_events_prompt_with_universe(
+        selectable_events.iter().map(|event| {
+            (
+                *event,
+                prior.iter().find(|prior| prior.event_id == event.event_id),
+            )
+        }),
+        &all_event_ids,
+    ));
     prompt.finish_section("本轮事件边界", "shenko-subject · context_projection");
     let registry = Arc::clone(&state.context_registry);
     let binding = state.context_binding();
@@ -3825,29 +3942,185 @@ fn format_bounded_boundary_notices(raw_notices: &[String], max_context: Option<u
 
 #[cfg(test)]
 mod auto_defer_reason_compat_tests {
-    use super::selectable_event_text;
+    use super::{
+        selectable_event_text, selectable_events_prompt, selectable_events_prompt_with_universe,
+    };
     use shenko_store::store::PriorDeferral;
     use shenko_types::ids::EntityId;
+    use shenko_types::inbox::{InboxEvent, InboxEventKind, WEB_INPUT_SOURCE};
 
     #[test]
     fn selectable_event_text_matches_both_current_and_legacy_auto_defer_reason() {
-        let id = EntityId::new();
+        let id: EntityId = "12345678-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
         for reason in [
             crate::loop_runner::AUTO_DEFER_REASON,
             "本轮未明确处置；系统保留待复查，未推定主体决定忽略",
         ] {
             let rendered = selectable_event_text(
-                id,
+                "12345678",
                 Some(&PriorDeferral {
                     event_id: id,
                     step_no: Some(7),
                     reason: Some(reason.to_owned()),
                 }),
             );
-            assert!(
-                rendered.contains("上次是在 step 7看过的，当时没来得及处理，先帮你留到了现在"),
-                "reason={reason:?} rendered={rendered}"
-            );
+            assert_eq!(rendered, "12345678[续自 step 7]");
         }
+        let explicit = selectable_event_text(
+            "12345678",
+            Some(&PriorDeferral {
+                event_id: id,
+                step_no: Some(9),
+                reason: Some("等对方补充".to_owned()),
+            }),
+        );
+        assert_eq!(explicit, "12345678[延后自 step 9：等对方补充]");
+        let no_reason = selectable_event_text(
+            "12345678",
+            Some(&PriorDeferral {
+                event_id: id,
+                step_no: Some(3),
+                reason: None,
+            }),
+        );
+        assert_eq!(no_reason, "12345678[延后自 step 3]");
+    }
+
+    #[test]
+    fn selectable_events_prompt_groups_by_origin_uses_short_prefixes_and_expands_collisions() {
+        let now = chrono::Utc::now();
+        let make_group = |id: &str, group_id: &str, label: &str, mentions: &[&str]| InboxEvent {
+            event_id: id.parse().unwrap(),
+            kind: InboxEventKind::Message,
+            source: "napcat".into(),
+            created_at: now,
+            payload: serde_json::json!({
+                "account": "qq:10000",
+                "actor": {"platform_id": "20001", "own_account": false},
+                "content": {"text": "普通群消息", "mentions": mentions},
+                "reply_target": {
+                    "kind": "group",
+                    "id": group_id,
+                    "label": label,
+                    "account": "qq:10000",
+                    "shape": "group"
+                }
+            }),
+        };
+        let web = InboxEvent {
+            event_id: "aa112233-0001-4000-8000-000000000001".parse().unwrap(),
+            kind: InboxEventKind::Message,
+            source: WEB_INPUT_SOURCE.into(),
+            created_at: now,
+            payload: serde_json::json!({"content": "请检查状态"}),
+        };
+        let dm = InboxEvent {
+            event_id: "bb112233-0002-4000-8000-000000000002".parse().unwrap(),
+            kind: InboxEventKind::Message,
+            source: "napcat".into(),
+            created_at: now,
+            payload: serde_json::json!({
+                "account": "qq:10000",
+                "actor": {"platform_id": "30001", "own_account": false},
+                "content": {"text": "私聊测试", "mentions": []},
+                "reply_target": {
+                    "kind": "private",
+                    "id": "30001",
+                    "label": "私聊 QQ 30001",
+                    "account": "qq:10000",
+                    "shape": "one_to_one"
+                }
+            }),
+        };
+        let mention_self = make_group(
+            "cc112233-0003-4000-8000-000000000003",
+            "8001",
+            "群 8001",
+            &["10000"],
+        );
+        let child_msg = InboxEvent {
+            event_id: "dd112233-0004-4000-8000-000000000004".parse().unwrap(),
+            kind: InboxEventKind::SystemEvent,
+            source: "model-child".into(),
+            created_at: now,
+            payload: serde_json::json!({"text": "子任务汇报"}),
+        };
+        let g1_collide_a = make_group(
+            "ee112233-1111-4000-8000-000000000005",
+            "8001",
+            "群 8001",
+            &[],
+        );
+        let g1_collide_b = make_group(
+            "ee112233-2222-4000-8000-000000000006",
+            "8001",
+            "群 8001",
+            &["20099"],
+        );
+        let g2_deferred = make_group(
+            "ff112233-0007-4000-8000-000000000007",
+            "8002",
+            "群 8002",
+            &["all"],
+        );
+        // Feed in deliberately scrambled order to verify deterministic priority grouping.
+        let prior_g2 = PriorDeferral {
+            event_id: g2_deferred.event_id,
+            step_no: Some(12),
+            reason: Some(crate::loop_runner::AUTO_DEFER_REASON.to_owned()),
+        };
+        let hidden_universe_collider: EntityId =
+            "aa112233-9999-4000-8000-000000000099".parse().unwrap();
+        let events = [
+            (&g1_collide_a, None),
+            (&g2_deferred, Some(&prior_g2)),
+            (&mention_self, None),
+            (&child_msg, None),
+            (&web, None),
+            (&g1_collide_b, None),
+            (&dm, None),
+        ];
+        let mut universe: Vec<EntityId> = events.iter().map(|(e, _)| e.event_id).collect();
+        universe.push(hidden_universe_collider);
+
+        let rendered = selectable_events_prompt_with_universe(events, &universe);
+        // Verify section ordering: Direct < GroupMentionSelf < Other < GroupOther.
+        let pos_direct = rendered.find("- 直聊/操作台（2 条）").expect("direct section");
+        let pos_mention = rendered.find("- 群聊 @你（1 条").expect("mention section");
+        let pos_other = rendered.find("- 其他来源（1 条）").expect("other section");
+        let pos_group = rendered.find("- 其余群聊（3 条").expect("group section");
+        assert!(pos_direct < pos_mention && pos_mention < pos_other && pos_other < pos_group, "{rendered}");
+
+        // Verify short prefixes, collision auto-expansion (including against hidden universe),
+        // and compact deferral marker without repeating verbose boilerplate.
+        assert!(rendered.contains("网页直聊：aa112233-0"), "{rendered}");
+        assert!(rendered.contains("私聊 QQ 30001：bb112233"), "{rendered}");
+        assert!(rendered.contains("群 8001：cc112233"), "{rendered}");
+        assert!(rendered.contains("子任务消息：dd112233"), "{rendered}");
+        assert!(rendered.contains("群 8001（2 条）：ee112233-1, ee112233-2"), "{rendered}");
+        assert!(rendered.contains("群 8002：ff112233[续自 step 12]"), "{rendered}");
+        assert!(rendered.contains("注：带 [续自/延后自 ...] 标记的是之前已看过的延后消息"), "{rendered}");
+        assert!(!rendered.contains("就算前面聊天里找不到了"), "{rendered}");
+
+        // Verify every rendered short prefix resolves cleanly via authored_controls dispose parser.
+        let spec = crate::authored_controls::parse_disposition_with_candidates(
+            &serde_json::json!({
+                "event_ids": ["ee112233-1", "ee112233-2", "ff112233"],
+                "disposition": "ignored",
+            })
+            .to_string(),
+            1,
+            &universe,
+        )
+        .expect("short prefixes resolve cleanly");
+        assert_eq!(
+            spec.target_event_ids(),
+            vec![g1_collide_a.event_id, g1_collide_b.event_id, g2_deferred.event_id]
+        );
+
+        // Without hidden collider, `web` uses default 8-char prefix.
+        let plain = selectable_events_prompt([(&web, None)]);
+        assert!(plain.contains("网页直聊：aa112233\n"), "{plain}");
+        assert!(!plain.contains("注：带 [续自/延后自"), "{plain}");
     }
 }

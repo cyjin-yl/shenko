@@ -814,11 +814,11 @@ impl ModelChildSpec {
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispositionSpec {
-    /// 单个事件 ID（完整 UUID 或 8 位以上无歧义前缀，与 event_ids 至少传一个）。
+    /// 单个事件 ID（直接填本轮列表的 8 位无歧义短前缀，或完整 UUID；与 event_ids 至少传一个）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub event_id: Option<EntityId>,
-    /// 批量处置的事件 ID 数组（每项可为完整 UUID 或 8 位以上无歧义前缀）。
+    /// 批量处置的事件 ID 数组（每项直接填本轮列表的 8 位无歧义短前缀，或完整 UUID）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<String>")]
     pub event_ids: Vec<EntityId>,
@@ -850,6 +850,33 @@ impl DispositionSpec {
             }
         }
         ids
+    }
+}
+
+/// Compute the minimal unambiguous canonical UUID prefix (at least 8 hex chars,
+/// never ending with `-`) for `event_id` within `universe`.
+///
+/// The returned string is always accepted by [`resolve_event_id_prefix`] against
+/// the same `universe` and is an exact leading substring of `event_id.to_string()`.
+pub fn minimal_event_id_prefix(event_id: EntityId, universe: &[EntityId]) -> String {
+    let full = event_id.to_string();
+    let mut len = 8usize;
+    loop {
+        if len >= full.len() {
+            return full;
+        }
+        if full.as_bytes()[len - 1] == b'-' {
+            len += 1;
+            continue;
+        }
+        let prefix = &full[..len];
+        let collides = universe
+            .iter()
+            .any(|other| *other != event_id && other.to_string().starts_with(prefix));
+        if !collides {
+            return prefix.to_owned();
+        }
+        len += 1;
     }
 }
 
@@ -1289,5 +1316,27 @@ mod disposition_prefix_tests {
         )
         .unwrap();
         assert_eq!(resolved["event_ids"], serde_json::json!([c.to_string(), a.to_string()]));
+    }
+
+    #[test]
+    fn minimal_event_id_prefix_defaults_to_8_expands_collisions_and_roundtrips() {
+        let unique: EntityId = "a1b2c3d4-3333-4333-8333-333333333333".parse().unwrap();
+        let collide_a: EntityId = "d60fa98d-1111-4111-8111-111111111111".parse().unwrap();
+        let collide_b: EntityId = "d60fa98d-1122-4111-8111-111111111112".parse().unwrap();
+        let tail_a: EntityId = "eeeeeeee-aaaa-4aaa-8aaa-aaaaaaaaaaa1".parse().unwrap();
+        let tail_b: EntityId = "eeeeeeee-aaaa-4aaa-8aaa-aaaaaaaaaaa2".parse().unwrap();
+        let universe = [unique, collide_a, collide_b, tail_a, tail_b];
+
+        assert_eq!(super::minimal_event_id_prefix(unique, &universe), "a1b2c3d4");
+        assert_eq!(super::minimal_event_id_prefix(collide_a, &universe), "d60fa98d-111");
+        assert_eq!(super::minimal_event_id_prefix(collide_b, &universe), "d60fa98d-112");
+        assert_eq!(super::minimal_event_id_prefix(tail_a, &universe), tail_a.to_string());
+        assert_eq!(super::minimal_event_id_prefix(tail_b, &universe), tail_b.to_string());
+
+        for id in universe {
+            let prefix = super::minimal_event_id_prefix(id, &universe);
+            assert!(!prefix.ends_with('-'), "prefix must not end with hyphen: {prefix}");
+            assert_eq!(resolve_event_id_prefix(&prefix, &universe).unwrap(), id);
+        }
     }
 }

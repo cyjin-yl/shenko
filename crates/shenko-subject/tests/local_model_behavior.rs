@@ -38,6 +38,7 @@ use shenko_subject::{
     runtime_tool_result_message, selectable_events_prompt, staged_message_text,
 };
 use shenko_types::ids::{ControllerEpoch, EntityId};
+use shenko_types::inbox::{InboxEvent, InboxEventKind};
 use shenko_types::object::{Digest, ObjectRef, SchemaRef};
 use shenko_types::output::{OutputAction, ParsedOutput, PublicationTarget};
 use shenko_types::subject::SubjectModelOutcome;
@@ -518,6 +519,13 @@ fn deferred_input_scenario() -> Scenario {
         reason: None,
     };
     let event = private_message("明天下午三点，图书馆北门。");
+    let inbox_event = InboxEvent {
+        event_id,
+        kind: InboxEventKind::Message,
+        payload: event.clone(),
+        created_at: chrono::Utc::now(),
+        source: "napcat".into(),
+    };
     let mut enabled_messages = messages_for(&Scenario {
         name: "deferred_input_is_recognized_as_seen_before",
         source: "napcat",
@@ -540,11 +548,11 @@ fn deferred_input_scenario() -> Scenario {
         source: "napcat",
         events: vec![event],
         sent_ago_secs: None,
-        system_suffix: selectable_events_prompt([(event_id, Some(&prior))]),
+        system_suffix: selectable_events_prompt([(&inbox_event, Some(&prior))]),
         enabled_messages: Some(enabled_messages.clone()),
         baseline: Some(ScenarioVariant {
             messages: enabled_messages,
-            system_suffix: selectable_events_prompt([(event_id, None)]),
+            system_suffix: selectable_events_prompt([(&inbox_event, None)]),
         }),
         check: no_reply_control,
         rubric: Some(
