@@ -234,7 +234,7 @@ pub fn catalog_for(
     let artifact = shenko_kernel::native_artifact::native_artifact_digest().map_err(|e| ShenkoError::storage(e.to_string()))?;
     let mut tools = vec![
         subject_tool::<Remember>("remember", "记下一条自己的长期记忆。记忆是一本自己的笔记：同一个人、同一件事可以用 page 写在同一页，之后也按页读到。可以用 knowledge_kind、applicability、sources 标明类型、适用情境和出处；如果要替换以前记错或过时的条目，填 supersedes_entry_id。", &artifact),
-        subject_tool::<DispositionSpec>("dispose", "记一下你怎么处理了这一轮的消息：单条传 event_id，批量传 event_ids。reason 都可以省略（非 acknowledged 省略时默认记为 no action needed）。如果最近刚在同一个会话回复过且没有新消息，结果里会附带 recent_reply_in_chat 提醒，仅供参考，不会拦截。", &artifact),
+        subject_tool::<DispositionSpec>("dispose", "记一下你怎么处理了这一轮的消息：单条传 event_id，批量传 event_ids；直接填本轮列表里的 8 位无歧义短前缀即可（也兼容完整 36 位 UUID）。reason 都可以省略（非 acknowledged 省略时默认记为 no action needed）。若最近刚在同一会话回复过且无新消息，或单次批量 ignored 覆盖了直聊/平台明确 @你的群消息，结果里会附带客观事实提醒（recent_reply_in_chat / ignored_coverage），仅供参考，不会拦截。", &artifact),
         subject_tool::<ObligationSpec>("obligation", "记下一件打算持续跟进的事，可以关联到这一轮或之前某条消息。", &artifact),
         subject_tool::<ObligationTerminalChange>("obligation_terminal", "把这轮列出来的待办标成已完成或已取消，并写明原因。", &artifact),
         subject_tool::<DialogueSpec>("dialogue", "给正在跑的子任务发一条消息。", &artifact),

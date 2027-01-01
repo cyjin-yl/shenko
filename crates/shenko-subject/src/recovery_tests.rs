@@ -1168,7 +1168,7 @@ async fn staged_input_recovers_before_s0_without_duplication() {
         layout
             .step_context(&sealed.payload)
             .unwrap()
-            .contains(&sealed.events[0].event_id.to_string())
+            .contains(&sealed.events[0].event_id.to_string()[..8])
     );
     let shenko_broker::request::InferencePart::Text { text } = &sealed.payload.messages[0].parts[0]
     else {
@@ -13873,7 +13873,7 @@ async fn direct_native_tool_result_auto_settles_without_manual_dispose_while_mod
         "direct native tool result must not be advertised in selectable events: {step_ctx2}"
     );
     assert!(
-        !step_ctx2.contains(&direct_event.event_id.to_string()),
+        !step_ctx2.contains(&direct_event.event_id.to_string()[..8]),
         "direct native tool event_id must not appear in [本轮待处置事件]: {step_ctx2}"
     );
     let body2 = chat_body("查完了。\n[end]", &[]);
@@ -13913,7 +13913,7 @@ async fn direct_native_tool_result_auto_settles_without_manual_dispose_while_mod
         .step_context(&frozen3.payload)
         .unwrap();
     assert!(
-        step_ctx3.contains(&child_dialogue.event_id.to_string()),
+        step_ctx3.contains(&child_dialogue.event_id.to_string()[..8]),
         "model-child dialogue event must stay visible in [本轮待处置事件]: {step_ctx3}"
     );
     Ok(())
@@ -14028,7 +14028,7 @@ async fn explicitly_deferred_direct_native_tool_wakes_on_review_stays_visible_an
         .step_context(&frozen2.payload)
         .unwrap();
     assert!(
-        step_ctx2.contains(&direct_event.event_id.to_string())
+        step_ctx2.contains(&direct_event.event_id.to_string()[..8])
             && step_ctx2.contains("等发布完再核对结果"),
         "explicitly deferred direct native tool must stay visible with its reason: {step_ctx2}"
     );
@@ -14063,7 +14063,7 @@ async fn explicitly_deferred_direct_native_tool_wakes_on_review_stays_visible_an
         .step_context(&frozen3.payload)
         .unwrap();
     assert!(
-        step_ctx3.contains(&direct_event.event_id.to_string())
+        step_ctx3.contains(&direct_event.event_id.to_string()[..8])
             && step_ctx3.contains("等发布完再核对结果"),
         "preserved explicit deferral must stay visible on subsequent S0: {step_ctx3}"
     );
@@ -14667,5 +14667,139 @@ async fn result_recorded_s1_snapshot_conflict_retries_inside_the_step() -> anyho
             "the running loop must retry the transient conflict instead of ending for a restart: {error:#}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouped_short_prefix_batch_dispose_resolves_and_records_ignored_coverage_receipt()
+-> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "dispose-grouping".into(),
+        ),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let now = chrono::Utc::now();
+
+    let web_direct = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        source: shenko_types::inbox::WEB_INPUT_SOURCE.into(),
+        payload: serde_json::json!({"content": "请帮我确认发布窗口"}),
+        created_at: now,
+    };
+    let group_mention = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        source: "napcat".into(),
+        payload: serde_json::json!({
+            "account": "qq:10000",
+            "actor": {"platform_id": "20002", "own_account": false},
+            "content": {"text": "帮我看下日志", "mentions": ["10000"]},
+            "reply_target": {
+                "kind": "group",
+                "id": "81001",
+                "label": "群 81001",
+                "account": "qq:10000",
+                "shape": "group"
+            }
+        }),
+        created_at: now,
+    };
+    let group_chatter = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        source: "napcat".into(),
+        payload: serde_json::json!({
+            "account": "qq:10000",
+            "actor": {"platform_id": "20003", "own_account": false},
+            "content": {"text": "中午吃面", "mentions": []},
+            "reply_target": {
+                "kind": "group",
+                "id": "81001",
+                "label": "群 81001",
+                "account": "qq:10000",
+                "shape": "group"
+            }
+        }),
+        created_at: now,
+    };
+    for ev in [&web_direct, &group_mention, &group_chatter] {
+        store.retain_inbox_event(agent, ev)?;
+    }
+
+    let all_ids = [web_direct.event_id, group_mention.event_id, group_chatter.event_id];
+    let p_web = shenko_types::output::minimal_event_id_prefix(web_direct.event_id, &all_ids);
+    let p_mention = shenko_types::output::minimal_event_id_prefix(group_mention.event_id, &all_ids);
+    let p_chatter = shenko_types::output::minimal_event_id_prefix(group_chatter.event_id, &all_ids);
+
+    // S0 freezes the grouped short-prefix projection before S1 commits.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    execute_step(
+        1,
+        &[group_chatter.clone(), group_mention.clone(), web_direct.clone()],
+        &mut subject,
+        &cancel,
+    )
+    .await?;
+    let frozen = super::frozen_input(&store, &subject.step)?;
+    let step_ctx = frozen
+        .context
+        .payload_layout
+        .as_ref()
+        .unwrap()
+        .step_context(&frozen.payload)
+        .unwrap();
+    let idx_direct = step_ctx.find("- 直聊/操作台（1 条）").expect("direct section");
+    let idx_mention = step_ctx.find("- 群聊 @你（1 条").expect("mention section");
+    let idx_other_group = step_ctx.find("- 其余群聊（1 条").expect("other group section");
+    assert!(idx_direct < idx_mention && idx_mention < idx_other_group, "{step_ctx}");
+    assert!(step_ctx.contains(&p_web) && step_ctx.contains(&p_mention) && step_ctx.contains(&p_chatter));
+
+    // Subject calls batch `dispose(ignored)` using 8-char short prefixes spanning all 3:
+    // S1 must NOT block it, must resolve all 3 to full UUIDs, and must record `ignored_coverage`.
+    let batch = serde_json::json!({
+        "event_ids": [p_web, p_mention, p_chatter],
+        "disposition": "ignored",
+    });
+    let raw_body = chat_body("", &[("dispose", batch)]);
+    record_result_with_response(&store, &mut subject, "", &raw_body);
+    let open = tokio_util::sync::CancellationToken::new();
+    execute_step(1, &[], &mut subject, &open)
+        .await?
+        .context("batch dispose with short prefixes commits without blocking")?;
+
+    for id in all_ids {
+        assert!(store.event_disposition_commit(agent, id)?.is_some());
+    }
+    let events = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?;
+    let receipt = events
+        .iter()
+        .filter(|e| e.event_type == "tool_result")
+        .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
+        .rev()
+        .find(|row| row["tool"] == "dispose")
+        .expect("dispose tool_result");
+    assert_eq!(receipt["is_error"], false, "{receipt}");
+    assert_eq!(receipt["evidence"]["disposed_count"], 3);
+    let coverage = &receipt["evidence"]["ignored_coverage"];
+    assert_eq!(coverage["direct_count"], 1, "{receipt}");
+    assert_eq!(coverage["group_mention_self_count"], 1, "{receipt}");
+    assert_eq!(coverage["group_other_count"], 1, "{receipt}");
+    assert!(
+        coverage["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("1 条直聊/操作台消息")
+            && coverage["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("1 条平台明确 @你的群聊消息"),
+        "{coverage}"
+    );
     Ok(())
 }
