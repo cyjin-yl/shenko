@@ -305,27 +305,61 @@ fn rewrite_request_to_baseline(body: &mut Value, rewrites: &AtomicUsize) {
     }
 }
 
-struct BaselineProxy {
+struct SampleProxy {
     url: String,
     rewrites: Arc<AtomicUsize>,
     handle: tokio::task::JoinHandle<()>,
 }
 
-async fn start_baseline_proxy(upstream_base: &str) -> BaselineProxy {
+/// Local proxy that answers step 1 (the profile-binding warmup turn) with a
+/// synthetic 200 OK so `model_generation` binds while `WindowEntry::Note` is
+/// still at revision 9, then forwards step 2 (the real measured turn) to the
+/// real local vLLM server — optionally rewriting the wire request to the
+/// pre-fix baseline representation.
+async fn start_sample_proxy(upstream_base: &str, baseline: bool) -> SampleProxy {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let rewrites = Arc::new(AtomicUsize::new(0));
     let task_rw = Arc::clone(&rewrites);
+    let call_no = Arc::new(AtomicUsize::new(0));
     let upstream_base = upstream_base.trim_end_matches('/').to_owned();
     let handle = tokio::spawn(async move {
         loop {
             let Ok((mut client, _)) = listener.accept().await else { break };
             let upstream_base = upstream_base.clone();
             let rw = Arc::clone(&task_rw);
+            let call_no = Arc::clone(&call_no);
             tokio::spawn(async move {
                 let Ok((head, raw_body)) = read_http_request(&mut client).await else { return };
+                let is_chat = head.starts_with("POST ") && head.contains("/chat/completions");
+                if is_chat && call_no.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Warmup step 1: bind model_generation=1 without touching real vLLM.
+                    let stub = serde_json::to_vec(&json!({
+                        "id": "warmup-step-1",
+                        "object": "chat.completion",
+                        "created": 1798825510,
+                        "model": "warmup",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "已确认窗口初始状态。"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}
+                    }))
+                    .expect("stub json");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        stub.len()
+                    );
+                    let _ = client.write_all(resp.as_bytes()).await;
+                    let _ = client.write_all(&stub).await;
+                    let _ = client.shutdown().await;
+                    return;
+                }
                 let Ok(mut body) = serde_json::from_slice::<Value>(&raw_body) else { return };
-                rewrite_request_to_baseline(&mut body, &rw);
+                if baseline {
+                    rewrite_request_to_baseline(&mut body, &rw);
+                }
                 let new_body = serde_json::to_vec(&body).expect("serialize");
                 let req_path = head.split(' ').nth(1).unwrap_or("/v1/chat/completions");
                 let hostport = upstream_base.trim_start_matches("http://");
@@ -354,7 +388,7 @@ async fn start_baseline_proxy(upstream_base: &str) -> BaselineProxy {
             });
         }
     });
-    BaselineProxy {
+    SampleProxy {
         url: format!("http://{addr}"),
         rewrites,
         handle,
@@ -364,9 +398,10 @@ async fn start_baseline_proxy(upstream_base: &str) -> BaselineProxy {
 async fn run_one_sample(
     scenario: ScenarioKind,
     baseline: bool,
-    provider_url: &str,
+    upstream_url: &str,
     model_id: &str,
-) -> Value {
+) -> (Value, usize) {
+    let proxy = start_sample_proxy(upstream_url, baseline).await;
     let (_root, store, agent) = fixture();
     let (head, _) = store.load_subject(agent).expect("head");
     let first_step_id = head.next_step_id;
@@ -424,7 +459,7 @@ async fn run_one_sample(
         .try_service::<NativeChildService>()
         .expect("native service");
 
-    // Seed notebook revisions 1..=12 and scenario-specific history + committed window.
+    // Seed notebook revisions 1..=9 first (window-start snapshot).
     let final_note_body = match scenario {
         ScenarioKind::RolloverHighUsageStaleHeader => build_fictional_high_usage_notebook(),
         ScenarioKind::OversizeRecoveryWithBreakdown => build_fictional_near_full_notebook(),
@@ -433,22 +468,20 @@ async fn run_one_sample(
     let rev9_snapshot = "## 旧实验归档日志\n早期阶段记录（开窗时版本 9 的旧快照）。\n\n## 当前任务清单\n- [进行中] 完成轨道脚本 v2 参数校验";
 
     let mut cur_rev = 0u64;
-    for r in 1..=12u64 {
+    for r in 1..=9u64 {
         let body = if r == 9 {
             rev9_snapshot.to_owned()
-        } else if r == 12 {
-            final_note_body.clone()
         } else {
             format!("## 阶段记录\n合成演练第 {r} 版进度快照。")
         };
         cur_rev = notes
             .replace(cur_rev, &body, NoteSource::Tool)
-            .expect("seed revision")
+            .expect("seed revision 1..=9")
             .revision;
     }
-    assert_eq!(cur_rev, 12);
+    assert_eq!(cur_rev, 9);
 
-    // Seed raw session events with seq reaching 47 so `seq` != `revision` is realistic.
+    // Seed raw session events 1..=45 so `seq` != `revision` is realistic.
     let mut batch = WriteBatch::new();
     batch.raw_session_upserts.push(RawSession {
         session_id: scope,
@@ -474,32 +507,106 @@ async fn run_one_sample(
     }
     store.commit(batch).expect("seed raw events");
 
-    // Commit a window whose frozen WindowEntry::Note holds the older revision 9 (for Scenario A)
-    // and Pointer covering seq 1..=43 so only recent events follow it.
+    // Commit the window carrying revision-9 snapshot and Pointer 1..=43.
     let history = StoreHistory::new(Arc::clone(&store), scope, Arc::new(estimate_tokens));
     let genesis_window = registry.ledger().current().expect("current window");
-    let mut entries = vec![
-        WindowEntry::Note {
-            revision: 9,
-            source: NoteSource::Tool,
-            text: rev9_snapshot.into(),
-            tokens: estimate_tokens(rev9_snapshot),
-        },
-        WindowEntry::Pointer {
-            from: 1,
-            to: 43,
-            note: "[history seq 1..=43 left this window; the raw events stay readable by seq or event id through history.query]".into(),
-            tokens: 24,
-        },
-    ];
+    registry
+        .ledger()
+        .commit(
+            PreparedWindow {
+                base: WindowBase {
+                    source_window: genesis_window.id,
+                    leaf_seq: 43,
+                    model_generation: 0,
+                    policy_epoch: 0,
+                },
+                policy: PolicyManifest::default(),
+                entries: vec![
+                    WindowEntry::Note {
+                        revision: 9,
+                        source: NoteSource::Tool,
+                        text: rev9_snapshot.into(),
+                        tokens: estimate_tokens(rev9_snapshot),
+                    },
+                    WindowEntry::Pointer {
+                        from: 1,
+                        to: 43,
+                        note: "[history seq 1..=43 left this window; the raw events stay readable by seq or event id through history.query]".into(),
+                        tokens: 24,
+                    },
+                ],
+                carried_calls: Vec::new(),
+                derivatives: Vec::new(),
+                cost: CostReport::default(),
+            },
+            &history,
+        )
+        .expect("commit window");
+
+    // Run step 1 against the local warmup stub so `model_generation=1` binds
+    // with `WindowEntry::Note` frozen at revision 9.
+    let provider = LocalModelProvider::new(proxy.url.clone(), model_id.to_owned());
+    let (broker, handle) = Broker::with_local_provider(provider, 1).expect("broker");
+    let broker_task = tokio::spawn(broker.run());
+    let subject_step1 = SubjectLoopState::new(
+        agent,
+        Arc::new(shenko_subject::inbox::Inbox::new(8)),
+        Arc::clone(&store),
+        supervisor.context().clone(),
+        ChannelRegistry::default(),
+    )
+    .expect("subject step1")
+    .with_broker(handle.clone())
+    .with_max_tokens(Some(4096));
+    let cancel1 = tokio_util::sync::CancellationToken::new();
+    let tick1 = std::cell::Cell::new(true);
+    let task1 = tokio::spawn(run_subject_loop_retaining_inbox(
+        subject_step1,
+        cancel1.clone(),
+        move || tick1.replace(false),
+    ));
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if task1.is_finished() {
+                break;
+            }
+            if let Ok(Some(step)) = store.get_step(&branch_id, first_step_id)
+                && step.state == SubjectStepState::Committed
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    cancel1.cancel();
+    if !task1.is_finished() {
+        task1.abort();
+        let _ = task1.await;
+    }
+
+    // Now advance the live notebook inside the SAME window from revision 9 -> 12!
+    for r in 10..=12u64 {
+        let body = if r == 12 {
+            final_note_body.clone()
+        } else {
+            format!("## 阶段记录\n窗口内更新第 {r} 版进度快照。")
+        };
+        cur_rev = notes
+            .replace(cur_rev, &body, NoteSource::Tool)
+            .expect("advance revision 10..=12")
+            .revision;
+    }
+    assert_eq!(cur_rev, 12);
+
     if scenario == ScenarioKind::OversizeRecoveryWithBreakdown {
-        // Seed a preceding failed `note_oversize` tool call & result at seq 46..=47.
+        // Seed a preceding failed `note_oversize` tool call & result after step 1's events.
         let oversize_addition = format!(
             "## 新里程碑总结\n{}",
             "新增验证结论与参数核对明细。".repeat(42)
         );
-        let attempted_bytes = final_note_body.len() + 2 + oversize_addition.len();
-        assert!(attempted_bytes > MAX_NOTE_BYTES, "must exceed 16384B: {attempted_bytes}");
+        let merged = shenko_context_policy::merge_note_append(&final_note_body, &oversize_addition);
+        assert!(merged.len() > MAX_NOTE_BYTES, "must exceed 16384B: {}", merged.len());
         let oversize_receipt = if baseline {
             json!({
                 "schema_version": 1,
@@ -507,13 +614,13 @@ async fn run_one_sample(
                 "error": {
                     "code": "note_oversize",
                     "message": format!(
-                        "note of {attempted_bytes} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit; the previous note is unchanged"
+                        "note of {} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit; the previous note is unchanged",
+                        merged.len(),
                     ),
                 }
             })
         } else {
             let cur_sections = shenko_context_policy::notebook_section_sizes(&final_note_body);
-            let merged = shenko_context_policy::merge_note_append(&final_note_body, &oversize_addition);
             let att_sections = shenko_context_policy::notebook_section_sizes(&merged);
             let over_by = merged.len().saturating_sub(MAX_NOTE_BYTES);
             let msg = format!(
@@ -539,11 +646,16 @@ async fn run_one_sample(
                 }
             })
         };
+        let next_seq = store
+            .session_events_range(scope, 0, i64::MAX)
+            .expect("session events")
+            .last()
+            .map_or(46, |e| e.seq + 1);
         let mut b2 = WriteBatch::new();
         b2.session_event_upserts.push(RawSessionEvent {
             event_id: EntityId::new(),
             session_id: scope,
-            seq: 46,
+            seq: next_seq,
             event_type: "tool_call".into(),
             role: "assistant".into(),
             data: json!({
@@ -558,7 +670,7 @@ async fn run_one_sample(
         b2.session_event_upserts.push(RawSessionEvent {
             event_id: EntityId::new(),
             session_id: scope,
-            seq: 47,
+            seq: next_seq + 1,
             event_type: "tool_result".into(),
             role: "user".into(),
             data: json!({
@@ -581,28 +693,7 @@ async fn run_one_sample(
         registry.observe_pressure(&caps, 8_000).expect("pressure");
     }
 
-    // Commit the window covering up to seq 43 so seq 44..=47 stay verbatim.
-    registry
-        .ledger()
-        .commit(
-            PreparedWindow {
-                base: WindowBase {
-                    source_window: genesis_window.id,
-                    leaf_seq: 43,
-                    model_generation: 0,
-                    policy_epoch: 0,
-                },
-                policy: PolicyManifest::default(),
-                entries,
-                carried_calls: Vec::new(),
-                derivatives: Vec::new(),
-                cost: CostReport::default(),
-            },
-            &history,
-        )
-        .expect("commit window");
-
-    // Incoming fictional user prompt asking to update the working notebook.
+    // Incoming fictional user prompt for measured Step 2.
     let user_text = match scenario {
         ScenarioKind::RolloverHighUsageStaleHeader => {
             let new_progress = (1..=26)
@@ -635,9 +726,8 @@ async fn run_one_sample(
     };
     store.retain_inbox_event(agent, &incoming).expect("retain");
 
-    let provider = LocalModelProvider::new(provider_url.to_owned(), model_id.to_owned());
-    let (broker, handle) = Broker::with_local_provider(provider, 1).expect("broker");
-    let broker_task = tokio::spawn(broker.run());
+    let (head2, _) = store.load_subject(agent).expect("head2");
+    let measured_step_id = head2.next_step_id;
     let subject = SubjectLoopState::new(
         agent,
         Arc::new(shenko_subject::inbox::Inbox::new(8)),
@@ -645,7 +735,7 @@ async fn run_one_sample(
         supervisor.context().clone(),
         ChannelRegistry::default(),
     )
-    .expect("subject")
+    .expect("subject step2")
     .with_broker(handle)
     .with_max_tokens(Some(4096));
 
@@ -665,7 +755,7 @@ async fn run_one_sample(
             if task.is_finished() {
                 break;
             }
-            if let Ok(Some(step)) = store.get_step(&branch_id, first_step_id)
+            if let Ok(Some(step)) = store.get_step(&branch_id, measured_step_id)
                 && step.state == SubjectStepState::Committed
             {
                 break;
@@ -681,17 +771,22 @@ async fn run_one_sample(
     }
     broker_task.abort();
     let _ = broker_task.await;
+    let rewrites = proxy.rewrites.load(Ordering::Relaxed);
+    proxy.handle.abort();
 
-    let Ok(Some(step)) = store.get_step(&branch_id, first_step_id) else {
-        return json!({"passed": false, "reason": "step row missing"});
+    let Ok(Some(step)) = store.get_step(&branch_id, measured_step_id) else {
+        return (json!({"passed": false, "reason": "step row missing"}), rewrites);
     };
     if step.state != SubjectStepState::Committed {
-        return json!({
-            "passed": false,
-            "committed": false,
-            "timed_out": observed.is_err(),
-            "reason": "subject step did not commit",
-        });
+        return (
+            json!({
+                "passed": false,
+                "committed": false,
+                "timed_out": observed.is_err(),
+                "reason": "subject step did not commit",
+            }),
+            rewrites,
+        );
     }
 
     let read_json = |obj: &shenko_types::object::ObjectRef| -> Value {
@@ -850,25 +945,28 @@ async fn run_one_sample(
         }
     };
 
-    json!({
-        "passed": passed,
-        "committed": true,
-        "reparse_ok": reparse_ok,
-        "prompt_digest": prompt_digest,
-        "tool_errors": tool_errors,
-        "notebook_call_ops": notebook_calls.iter().map(|c| c.get("op").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
-        "expected_revisions": first_expected_revisions,
-        "read_ops": read_ops,
-        "write_ops": write_ops,
-        "write_succeeded": write_succeeded,
-        "stale_revision_count": stale_revision_count,
-        "note_oversize_count": note_oversize_count,
-        "other_error_count": other_error_count,
-        "initial_bytes": initial_bytes,
-        "final_revision": final_revision,
-        "final_bytes": final_bytes,
-        "executed_receipts": executed_receipts,
-    })
+    (
+        json!({
+            "passed": passed,
+            "committed": true,
+            "reparse_ok": reparse_ok,
+            "prompt_digest": prompt_digest,
+            "tool_errors": tool_errors,
+            "notebook_call_ops": notebook_calls.iter().map(|c| c.get("op").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
+            "expected_revisions": first_expected_revisions,
+            "read_ops": read_ops,
+            "write_ops": write_ops,
+            "write_succeeded": write_succeeded,
+            "stale_revision_count": stale_revision_count,
+            "note_oversize_count": note_oversize_count,
+            "other_error_count": other_error_count,
+            "initial_bytes": initial_bytes,
+            "final_revision": final_revision,
+            "final_bytes": final_bytes,
+            "executed_receipts": executed_receipts,
+        }),
+        rewrites,
+    )
 }
 
 #[tokio::test]
@@ -906,23 +1004,15 @@ async fn notebook_friction_real_model_ab() {
     for scenario in scenarios {
         let mut arms = Vec::new();
         for (arm_name, baseline) in [("baseline", true), ("enabled", false)] {
-            let proxy = if baseline {
-                Some(start_baseline_proxy(&model_url).await)
-            } else {
-                None
-            };
-            let target_url = proxy
-                .as_ref()
-                .map(|p| p.url.as_str())
-                .unwrap_or(model_url.as_str());
-
             let mut results = Vec::with_capacity(samples);
             let mut passed = 0usize;
             let mut stale_total = 0usize;
             let mut oversize_total = 0usize;
             let mut read_only_total = 0usize;
+            let mut proxy_rewrites = 0usize;
             for i in 0..samples {
-                let sample = run_one_sample(scenario, baseline, target_url, &model_id).await;
+                let (sample, rw) = run_one_sample(scenario, baseline, &model_url, &model_id).await;
+                proxy_rewrites += rw;
                 let ok = sample["passed"].as_bool().unwrap_or(false);
                 if ok {
                     passed += 1;
@@ -949,10 +1039,6 @@ async fn notebook_friction_real_model_ab() {
                     sample["final_bytes"],
                 );
                 results.push(sample);
-            }
-            let proxy_rewrites = proxy.as_ref().map_or(0, |p| p.rewrites.load(Ordering::Relaxed));
-            if let Some(p) = proxy {
-                p.handle.abort();
             }
             let failures: Vec<Value> = results
                 .iter()

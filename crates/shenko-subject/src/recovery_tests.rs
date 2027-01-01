@@ -14932,6 +14932,25 @@ async fn working_note_projection_header_shows_window_snapshot_bytes_without_brea
             data: "开窗前的历史消息".into(),
         });
     store.commit(raw_batch)?;
+    // Seed notebook up to revision 9 and commit a window carrying that snapshot.
+    let journal = shenko_context_policy::StoreNotesJournal::new(Arc::clone(&store), scope);
+    let mut rev = 0;
+    for i in 1..=9 {
+        let body = if i == 9 {
+            snap_text.to_owned()
+        } else {
+            format!("## 阶段\n第 {i} 版")
+        };
+        rev = shenko_context_policy::NotesJournal::replace(
+            &journal,
+            rev,
+            &body,
+            shenko_context_policy::NoteSource::Tool,
+        )?
+        .revision;
+    }
+    assert_eq!(rev, 9);
+
     let ledger = subject.context_registry.ledger();
     let history = shenko_context_policy::StoreHistory::new(
         Arc::clone(&store),
@@ -14969,22 +14988,22 @@ async fn working_note_projection_header_shows_window_snapshot_bytes_without_brea
         &history,
     )?;
 
+    // Commit step 1 so the context profile binds model_generation=1 with the revision-9 snapshot.
+    commit_output(&store, &mut subject, 1, &[], "已确认开窗快照。").await;
+
     // Live journal advances to revision 10 inside the same window without mutating the frozen window.
-    let journal = shenko_context_policy::StoreNotesJournal::new(Arc::clone(&store), scope);
-    let mut rev = 0;
-    for i in 1..=10 {
-        rev = shenko_context_policy::NotesJournal::replace(
-            &journal,
-            rev,
-            &format!("## 当前进度\n第 {i} 版内容"),
-            shenko_context_policy::NoteSource::Tool,
-        )?
-        .revision;
-    }
+    let rev10 = shenko_context_policy::NotesJournal::replace(
+        &journal,
+        9,
+        "## 当前进度\n第 10 版内容",
+        shenko_context_policy::NoteSource::Tool,
+    )?
+    .revision;
+    assert_eq!(rev10, 10);
 
     let cancel = tokio_util::sync::CancellationToken::new();
     cancel.cancel();
-    execute_step(1, &[event], &mut subject, &cancel).await?;
+    execute_step(2, &[event], &mut subject, &cancel).await?;
     let frozen = super::frozen_input(&store, &subject.step)?;
     let note_msg = frozen
         .payload
