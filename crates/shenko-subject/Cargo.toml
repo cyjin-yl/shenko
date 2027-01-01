@@ -39,6 +39,10 @@ futures = { workspace = true }
 # the provider's own API. The same dependency and features the broker uses,
 # so the lock file keeps one HTTP stack.
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 sha2.workspace = true
 # The S1 retry policy test runs with the clock paused so its backoff is instant.
