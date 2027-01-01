@@ -191,3 +191,93 @@ fn s0_seal_and_web_selection_stay_linear_in_an_image_bearing_plan() {
     );
     drop(offline);
 }
+
+/// RSS 属于整个进程。隔离其他用例，保持上一轮的阻塞线程存活，
+/// 让同一份原始历史依次在不同的 glibc arena 上准备，始终只有一轮在读。
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn context_preparer_releases_idle_arenas() -> anyhow::Result<()> {
+    const CHILD: &str = "SHENKO_TEST_PREPARER_ARENAS";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-arenas-{}",
+            shenko_types::ids::EntityId::new()
+        ));
+        std::fs::create_dir(&dir)?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .env("TMPDIR", &dir)
+            .args([
+                "--exact",
+                "loop_runner::recovery_tests::s0_memory_tests::context_preparer_releases_idle_arenas",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("MALLOC_ARENA_MAX", "16")
+            .output();
+        std::fs::remove_dir_all(dir)?;
+        let output = output?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // 即使测试路径改名，子进程运行零个测试也不能通过。
+        anyhow::ensure!(
+            output.status.success() && stderr.contains("preparer RssAnon (KiB)"),
+            "isolated preparer test exited with {}: {stderr}",
+            output.status
+        );
+        eprint!("{stderr}");
+        return Ok(());
+    }
+    fn anonymous_kib() -> anyhow::Result<usize> {
+        let status = std::fs::read_to_string("/proc/self/status")?;
+        let value = status
+            .lines()
+            .find_map(|line| line.strip_prefix("RssAnon:"))
+            .and_then(|s| s.split_whitespace().next())
+            .ok_or_else(|| anyhow::anyhow!("missing RssAnon"))?;
+        Ok(value.parse()?)
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let _guard = runtime.enter();
+    let (mut subject, gate, release) = super::gated_context_subject(16384, false)?;
+    release.release();
+    // 约 12 MiB 的历史，原始事件保留正文和原始收件箱信封。
+    for i in 0..256 {
+        let text = "x".repeat(16384 + i * 64);
+        subject.store.append_subject_raw_fact(
+            &subject.head,
+            shenko_types::ids::EntityId::new(),
+            "user",
+            &serde_json::json!({"v": 1, "text": text, "inbox_event": message(&text)}),
+        )?;
+    }
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut holds = Vec::new();
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+        runtime.block_on(crate::context_projection::wait_for_context_preparer(
+            &mut subject,
+            &cancel,
+        ));
+        samples.push(anonymous_kib()?);
+        // 丢弃未发布的候选，保持相同 leaf 和同一个未封存步骤。
+        drop(subject.context_preparer.take().unwrap());
+        let (hold, wait) = std::sync::mpsc::channel::<()>();
+        let (ready, entered) = std::sync::mpsc::channel();
+        holds.push(hold);
+        runtime.spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        entered.recv()?;
+    }
+    drop(holds);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 5);
+    assert!(
+        samples[4] < samples[0] + 24 * 1024,
+        "idle history copies: {samples:?}"
+    );
+    eprintln!("preparer RssAnon (KiB) {samples:?}");
+    Ok(())
+}

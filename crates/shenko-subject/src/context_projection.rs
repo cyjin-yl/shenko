@@ -603,6 +603,14 @@ struct PreparerCompletion {
 
 impl Drop for PreparerCompletion {
     fn drop(&mut self) {
+        // 整段历史已随准备器的局部变量释放。阻塞池会轮换线程，glibc
+        // 的不同 arena 可能各自保留一份历史大小的空闲页，直至进程耗尽内存。
+        // 在阻塞线程上尽力归还这些页，成功、失败和运行中取消都走这里。
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: glibc 的 malloc_trim 是线程安全的，不接收指针，仅归还空闲页。
+        unsafe {
+            libc::malloc_trim(0);
+        }
         let elapsed_ms = self.started.elapsed().as_millis() as u64;
         tracing::info!(elapsed_ms, leaf = ?self.leaf,
             "context preparer finished on its blocking worker; an abort cannot preempt it");
