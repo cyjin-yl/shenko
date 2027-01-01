@@ -136,8 +136,32 @@ fn only_waited(output: &ParsedOutput) -> bool {
         OutputAction::SemanticWait { change: SemanticWaitChange::Continue { .. }, .. } | OutputAction::Dispose { .. }))
 }
 
-fn chose_quiet(output: &ParsedOutput) -> bool {
-    output.controls.iter().any(|control| matches!(&control.action, OutputAction::SemanticWait { quiet: true, .. }))
+pub(super) fn has_tool_error(output: &ParsedOutput) -> bool {
+    output
+        .controls
+        .iter()
+        .any(|control| matches!(&control.action, OutputAction::ToolError { .. }))
+}
+
+pub(super) fn chose_quiet(output: &ParsedOutput) -> bool {
+    output
+        .controls
+        .iter()
+        .any(|control| matches!(&control.action, OutputAction::SemanticWait { quiet: true, .. }))
+}
+
+/// Bounded backoff schedule when consecutive steps produce `ToolError` while
+/// requesting or holding a quiet wait.
+/// - Streak 1: immediate wakeup (`0s`) so the subject can remedy the rejected call right away.
+/// - Streak 2–3: short cancellable backoff (`2s`, `5s`), always capped by the active wait's original deadline.
+/// - Streak >= 4: returns `None` to stop blocking quiet and prevent an unbounded spin loop.
+pub(super) fn tool_error_backoff(streak: u32) -> Option<Duration> {
+    match streak {
+        0 | 1 => Some(Duration::ZERO),
+        2 => Some(Duration::from_secs(2)),
+        3 => Some(Duration::from_secs(5)),
+        _ => None,
+    }
 }
 
 /// The wait the subject wants quiet in after this round. Choosing it once holds
@@ -149,10 +173,23 @@ pub(super) fn quiet_wait(
     (chose_quiet(output) || earlier == Some(wait)).then_some(wait)
 }
 
+/// Keep an already-latched quiet wait without adopting a fresh `quiet=true`
+/// from a step that also produced a `ToolError`.
+pub(super) fn quiet_wait_preserving_existing(
+    earlier: Option<EntityId>,
+    wait: Option<&SemanticWait>,
+) -> Option<EntityId> {
+    let wait = wait.filter(|wait| wait.is_active())?.wait_id;
+    (earlier == Some(wait)).then_some(wait)
+}
+
 /// Whether the quiet begins (again) right after this round. A round that acted
-/// (an answer on the web is in the text) or had more on its mind is followed by
-/// another thought first.
+/// (an answer on the web is in the text), had a rejected tool call, or had
+/// more on its mind is followed by another thought first.
 pub(super) fn settles(output: &ParsedOutput, events: &[InboxEvent]) -> bool {
+    if has_tool_error(output) {
+        return false;
+    }
     chose_quiet(output) || Round::of(output, events) != Round::Acted && output.text.chars().count() <= SHORT_CHARS
 }
 
@@ -187,13 +224,38 @@ pub(super) struct Quiet {
     since: DateTime<Utc>,
     read_up_to: u64,
     began: Instant,
-    at_most: Duration,
+    pub(super) at_most: Duration,
+    ignore_wake_filter: bool,
 }
 
 impl Quiet {
     pub(super) fn until(wait: &SemanticWait, read_up_to: Option<u64>, now: DateTime<Utc>) -> Self {
-        Self { since: now, read_up_to: read_up_to.unwrap_or_default(), began: Instant::now(),
-            at_most: (wait.deadline_at - now).to_std().unwrap_or_default() }
+        Self {
+            since: now,
+            read_up_to: read_up_to.unwrap_or_default(),
+            began: Instant::now(),
+            at_most: (wait.deadline_at - now).to_std().unwrap_or_default(),
+            ignore_wake_filter: false,
+        }
+    }
+
+    /// Bounded cancellable backoff after repeated `ToolError` rejections.
+    /// Never exceeds the active wait's original deadline and ignores any
+    /// wake filter so fresh input wakes the subject immediately.
+    pub(super) fn backoff(
+        wait: &SemanticWait,
+        read_up_to: Option<u64>,
+        now: DateTime<Utc>,
+        max_backoff: Duration,
+    ) -> Self {
+        let remaining = (wait.deadline_at - now).to_std().unwrap_or_default();
+        Self {
+            since: now,
+            read_up_to: read_up_to.unwrap_or_default(),
+            began: Instant::now(),
+            at_most: remaining.min(max_backoff),
+            ignore_wake_filter: true,
+        }
     }
 }
 
@@ -202,12 +264,19 @@ impl Quiet {
 pub(super) async fn stay_quiet(state: &mut SubjectLoopState) -> Result<bool, ShenkoError> {
     let Some(quiet) = &state.quiet else { return Ok(false); };
     let left = quiet.at_most.saturating_sub(quiet.began.elapsed());
-    let wake_filter = state.semantic_wait.as_ref().and_then(|wait| wait.wake_filter.as_ref());
+    let wake_filter = (!quiet.ignore_wake_filter)
+        .then(|| state.semantic_wait.as_ref().and_then(|wait| wait.wake_filter.as_ref()))
+        .flatten();
     let news = state.store.quiet_subject_has_news_with_filter(
         state.agent_id, &state.head.branch_id, quiet.read_up_to, quiet.since, wake_filter,
     )?;
     if news || left.is_zero() || state.inbox.is_closing() {
-        tracing::info!(news, quiet_ms = quiet.began.elapsed().as_millis() as u64, "the subject thinks again after the quiet it chose");
+        tracing::info!(
+            news,
+            quiet_ms = quiet.began.elapsed().as_millis() as u64,
+            at_most_ms = quiet.at_most.as_millis() as u64,
+            "the subject thinks again after the quiet it chose"
+        );
         state.quiet = None;
         return Ok(false);
     }

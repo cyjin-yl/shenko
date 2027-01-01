@@ -530,6 +530,10 @@ pub fn seed_packages() -> Result<Vec<CognitionPackage>> {
             include_str!("../seed-perception/host-clock/PERCEPTION.md"),
         ),
         (
+            "seed-perception/runtime-environment/PERCEPTION.md",
+            include_str!("../seed-perception/runtime-environment/PERCEPTION.md"),
+        ),
+        (
             "seed-awareness/subject-frame/AWARENESS.md",
             include_str!("../seed-awareness/subject-frame/AWARENESS.md"),
         ),
@@ -2151,6 +2155,66 @@ mod tests {
         assert!(fact.summary.contains("UTC+") || fact.summary.contains("UTC-"),
             "{}", fact.summary);
         assert!(fact.evidence_digest.is_some());
+    }
+
+    #[test]
+    fn the_shipped_runtime_environment_unit_renders_host_wasi_and_microvm_facts() {
+        use crate::perception::{
+            RUNTIME_ENVIRONMENT, RUNTIME_ENVIRONMENT_SOURCE, RUNTIME_ENVIRONMENT_TARGET,
+            RuntimeEnvironmentSnapshot, render_runtime_environment_summary,
+        };
+        let without_microvm = render_runtime_environment_summary(&RuntimeEnvironmentSnapshot {
+            hostname: Some("fictional-node-01".into()),
+            host_alias: Some("lab-box-a".into()),
+            microvm_plugin_installed: false,
+        });
+        assert!(without_microvm.contains("fictional-node-01"), "{without_microvm}");
+        assert!(without_microvm.contains("lab-box-a"), "{without_microvm}");
+        assert!(without_microvm.contains("WASI /home"), "{without_microvm}");
+        assert!(!without_microvm.contains("microvm.status"), "{without_microvm}");
+
+        let with_microvm = render_runtime_environment_summary(&RuntimeEnvironmentSnapshot {
+            hostname: Some("fictional-node-01".into()),
+            host_alias: Some("fictional-node-01".into()),
+            microvm_plugin_installed: true,
+        });
+        assert!(with_microvm.contains("fictional-node-01"), "{with_microvm}");
+        assert!(!with_microvm.contains("别名："), "identical alias should not duplicate: {with_microvm}");
+        assert!(with_microvm.contains("guest VM") && with_microvm.contains("microvm.status"), "{with_microvm}");
+
+        let catalog = installed(RUNTIME_ENVIRONMENT, UnitKind::Perception);
+        assert!(matches!(card(&catalog, RUNTIME_ENVIRONMENT).perception,
+            Some(PerceptionStatus::Unknown { .. })));
+        crate::perception::bind_builtin_perception_sources(
+            Arc::clone(catalog.node()), catalog.perception()).unwrap();
+        let Some(PerceptionStatus::Observed { fact }) =
+            card(&catalog, RUNTIME_ENVIRONMENT).perception else {
+            panic!("the shipped runtime-environment source did not produce a fact")
+        };
+        assert_eq!(fact.binding.unit_id, RUNTIME_ENVIRONMENT);
+        assert_eq!(fact.source, RUNTIME_ENVIRONMENT_SOURCE);
+        assert_eq!(fact.target, RUNTIME_ENVIRONMENT_TARGET);
+        assert!(fact.summary.contains("WASI /home"), "{}", fact.summary);
+        assert!(fact.evidence_digest.is_some());
+
+        // Disabling the unit removes it from active cards and retires its built-in source.
+        catalog
+            .node()
+            .lock()
+            .handle_unit_request(UnitRequest::SetEnabled {
+                unit_id: RUNTIME_ENVIRONMENT.into(),
+                enabled: false,
+            })
+            .unwrap();
+        crate::perception::reconcile_builtin_perception_sources(
+            catalog.node(),
+            catalog.perception(),
+        )
+        .unwrap();
+        assert!(
+            !catalog.cards().unwrap().iter().any(|c| c.unit_id == RUNTIME_ENVIRONMENT),
+            "disabled perception.runtime-environment must not appear in active cards"
+        );
     }
 
     #[test]
