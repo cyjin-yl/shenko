@@ -19,7 +19,7 @@
 //!   leakage.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -56,10 +56,35 @@ fn hook_id() -> EntityId {
     EntityId::derived("shenko.continuity.recent-memory-recall.hook.v1", b"context.collect")
 }
 
+fn default_max_recent_per_page() -> usize {
+    2
+}
+
+fn default_min_recent_preferences() -> usize {
+    2
+}
+
+fn default_max_recent_chars() -> usize {
+    1200
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryRecallConfig {
     /// Maximum recent live `memory_entries` listed in the recent-memory index.
     pub max_recent_entries: usize,
+    /// Maximum recent entries sharing the same topic page or top-level directory
+    /// prefix (`0` disables per-page throttling). Prevents bulk writes to one
+    /// topic/glossary from crowding out the entire recent window.
+    #[serde(default = "default_max_recent_per_page")]
+    pub max_recent_per_page: usize,
+    /// Reserved floor of recent slots for recent `preference` / `correction` /
+    /// superseding entries within `recent_window_hours`.
+    #[serde(default = "default_min_recent_preferences")]
+    pub min_recent_preferences: usize,
+    /// Maximum characters allocated to the `[最近记下来的事]` section so recent
+    /// notes cannot starve `PEOPLE` and `RELATED` recall (`0` uses remaining budget).
+    #[serde(default = "default_max_recent_chars")]
+    pub max_recent_chars: usize,
     /// Age window (hours) for the recent-memory index.
     pub recent_window_hours: u64,
     /// Maximum older passages surfaced because they fit what was said.
@@ -83,6 +108,9 @@ impl Default for MemoryRecallConfig {
     fn default() -> Self {
         Self {
             max_recent_entries: 8,
+            max_recent_per_page: default_max_recent_per_page(),
+            min_recent_preferences: default_min_recent_preferences(),
+            max_recent_chars: default_max_recent_chars(),
             recent_window_hours: 24,
             max_query_hits: 4,
             max_people: 3,
@@ -100,6 +128,9 @@ impl MemoryRecallConfig {
         let d = Self::default();
         serde_json::json!({
             "max_recent_entries": d.max_recent_entries,
+            "max_recent_per_page": d.max_recent_per_page,
+            "min_recent_preferences": d.min_recent_preferences,
+            "max_recent_chars": d.max_recent_chars,
             "recent_window_hours": d.recent_window_hours,
             "max_query_hits": d.max_query_hits,
             "max_people": d.max_people,
@@ -145,6 +176,13 @@ impl MemoryRecallConfig {
         };
         Ok(Self {
             max_recent_entries: usize_field("max_recent_entries", def.max_recent_entries, 32)?,
+            max_recent_per_page: usize_field("max_recent_per_page", def.max_recent_per_page, 32)?,
+            min_recent_preferences: usize_field(
+                "min_recent_preferences",
+                def.min_recent_preferences,
+                32,
+            )?,
+            max_recent_chars: usize_field("max_recent_chars", def.max_recent_chars, 16_384)?,
             recent_window_hours: u64_field("recent_window_hours", def.recent_window_hours, 720)?,
             max_query_hits: usize_field("max_query_hits", def.max_query_hits, 16)?,
             max_people: usize_field("max_people", def.max_people, 16)?,
@@ -180,9 +218,61 @@ struct MemoryRecallHandler {
 }
 
 /// What was said, without the leading `[header] ` that `staged_message_text`
-/// puts before it.
+/// puts before it. Uses bracket depth so nested `[...]` inside speaker names
+/// does not split prematurely.
 fn message_body(preview: &str) -> &str {
-    preview.strip_prefix('[').and_then(|rest| rest.split_once("] ")).map_or(preview, |(_, body)| body)
+    let Some(rest) = preview.strip_prefix('[') else {
+        return preview;
+    };
+    let mut depth = 1usize;
+    for (idx, b) in rest.bytes().enumerate() {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(after) = rest[idx + 1..].strip_prefix(' ') {
+                        return after;
+                    }
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    rest.split_once("] ").map_or(preview, |(_, body)| body)
+}
+
+/// Group entries sharing the same topic page, continuation suffix (`foo-2.md`),
+/// or top-level directory prefix (`vocab/a.md`, `vocab/b.md` -> `"vocab"`).
+/// Default unpaged / daily `journal/` entries are not throttled as one bucket.
+fn page_throttle_bucket(git_path: Option<&str>) -> Option<String> {
+    let path = git_path?.trim().trim_start_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    let head = path.split('/').next().unwrap_or(path);
+    if head.eq_ignore_ascii_case("journal") {
+        return None;
+    }
+    let stem = head.strip_suffix(".md").unwrap_or(head);
+    let base = match stem.rsplit_once('-') {
+        Some((prefix, suffix))
+            if !prefix.is_empty()
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            prefix
+        }
+        _ => stem,
+    };
+    (!base.is_empty()).then(|| base.to_lowercase())
+}
+
+fn is_preference_or_correction(entry: &MemoryEntry) -> bool {
+    entry.kind.eq_ignore_ascii_case("preference")
+        || entry.kind.eq_ignore_ascii_case("correction")
+        || entry.supersedes.is_some()
 }
 
 fn relative_age_label(now_ms: i64, created_at_ms: i64) -> String {
@@ -320,20 +410,83 @@ impl MemoryRecallHandler {
         };
         let mut seen_ids = BTreeSet::new();
 
-        // 1. Recent live committed entries (within configured age window).
+        // 1. Recent live committed entries (within configured age window):
+        //    - reserve a floor for recent `preference` / `correction` / superseding
+        //      entries so bulk writes cannot crowd them out;
+        //    - throttle entries sharing the same page or top-level directory prefix.
         let cutoff_ms = now_ms.saturating_sub(
             i64::try_from(self.config.recent_window_hours.saturating_mul(3_600_000))
                 .unwrap_or(i64::MAX),
         );
         let mut recent = Vec::new();
         if self.config.max_recent_entries > 0 {
-            let entries = self
+            let scan_limit = self.config.max_recent_entries.saturating_mul(16).max(128);
+            let candidates: Vec<MemoryEntry> = self
                 .store
-                .query_memory(None, &filter, self.config.max_recent_entries)?;
-            for entry in entries {
-                if entry.created_at_ms >= cutoff_ms && seen_ids.insert(entry.entry_id) {
-                    recent.push(entry);
+                .query_memory(None, &filter, scan_limit)?
+                .into_iter()
+                .filter(|entry| entry.created_at_ms >= cutoff_ms)
+                .collect();
+
+            let mut page_counts: HashMap<String, usize> = HashMap::new();
+            let reserved_target = self
+                .config
+                .min_recent_preferences
+                .min(self.config.max_recent_entries);
+            if reserved_target > 0 {
+                let pref_kinds = ["preference".to_string(), "correction".to_string()];
+                let pref_filter = MemoryQueryFilter {
+                    agent_id: Some(request.agent_id),
+                    knowledge_kinds: &pref_kinds,
+                    scopes: &[],
+                    include_retired: false,
+                };
+                let mut priority: Vec<MemoryEntry> = self
+                    .store
+                    .query_memory(None, &pref_filter, reserved_target.saturating_mul(4).max(16))?
+                    .into_iter()
+                    .filter(|entry| entry.created_at_ms >= cutoff_ms)
+                    .collect();
+                let mut priority_ids: BTreeSet<EntityId> =
+                    priority.iter().map(|entry| entry.entry_id).collect();
+                for entry in &candidates {
+                    if is_preference_or_correction(entry) && priority_ids.insert(entry.entry_id) {
+                        priority.push(entry.clone());
+                    }
                 }
+                priority.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+                for entry in priority {
+                    if recent.len() >= reserved_target {
+                        break;
+                    }
+                    if seen_ids.insert(entry.entry_id) {
+                        if let Some(bucket) = page_throttle_bucket(entry.git_path.as_deref()) {
+                            *page_counts.entry(bucket).or_default() += 1;
+                        }
+                        recent.push(entry);
+                    }
+                }
+            }
+
+            let per_page_cap = self.config.max_recent_per_page;
+            for entry in candidates {
+                if recent.len() >= self.config.max_recent_entries {
+                    break;
+                }
+                if seen_ids.contains(&entry.entry_id) {
+                    continue;
+                }
+                if per_page_cap > 0
+                    && let Some(bucket) = page_throttle_bucket(entry.git_path.as_deref())
+                {
+                    let count = page_counts.entry(bucket).or_default();
+                    if *count >= per_page_cap {
+                        continue;
+                    }
+                    *count += 1;
+                }
+                seen_ids.insert(entry.entry_id);
+                recent.push(entry);
             }
         }
 
@@ -444,11 +597,17 @@ impl MemoryRecallHandler {
             used += extra;
             true
         };
+        let recent_limit = limit.saturating_sub(reserved + for_people);
+        let recent_cap = if self.config.max_recent_chars > 0 {
+            recent_limit.min(self.config.max_recent_chars)
+        } else {
+            recent_limit
+        };
         let mut header = RECENT;
         for entry in &recent {
             let snippet = bounded_excerpt(&entry.content, self.config.max_snippet_chars);
             let line = format_entry_line(entry, now_ms, &snippet);
-            if append(header, &line, limit.saturating_sub(reserved + for_people)) {
+            if append(header, &line, recent_cap) {
                 header = "";
             }
         }
@@ -920,6 +1079,110 @@ mod tests {
             .expect("small budget (160 chars) must keep a single recent note");
         assert!(text.chars().count() <= 160, "exceeded budget: {}", text.chars().count());
         assert!(text.contains("[最近记下来的事]") && text.contains("蓝鲸实验确认完成"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_throttles_bulk_pages_preserves_preferences_and_keeps_people_related_budget() {
+        let dir = std::env::temp_dir().join(format!("shenko-mem-budget-fair-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+        let head = init_test_subject(&store);
+        let agent_id = head.agent_id;
+        let scope_id = EntityId(head.branch_id.0);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        // Two older preference/correction notes written 11 hours ago.
+        let mut pref_a = MemoryEntry::new(agent_id, "主人偏好甲：周报只给三行要点，不要写套话");
+        pref_a.kind = "preference".into();
+        pref_a.created_at_ms = now_ms - 11 * 3_600_000;
+        store.insert_memory_entry(&pref_a).unwrap();
+
+        let mut pref_b = MemoryEntry::new(agent_id, "纠偏乙：讨论配方时不要擅自替换主料");
+        pref_b.kind = "correction".into();
+        pref_b.created_at_ms = now_ms - 10 * 3_600_000;
+        store.insert_memory_entry(&pref_b).unwrap();
+
+        // 12 bulk glossary entries written across same page & same directory prefix in last 2 hours.
+        for i in 0..12 {
+            let mut bulk = MemoryEntry::new(
+                agent_id,
+                format!("批量词条{i:02}：{}", "基础通识词典解释占位文本".repeat(12)),
+            );
+            bulk.git_path = Some(if i % 2 == 0 {
+                "glossary/spices.md".into()
+            } else {
+                "glossary/herbs.md".into()
+            });
+            bulk.created_at_ms = now_ms - (i + 1) * 60_000;
+            store.insert_memory_entry(&bulk).unwrap();
+        }
+
+        // Two diverse notes on other pages.
+        let mut garden = MemoryEntry::new(agent_id, "阳台迷迭香今天换了陶盆");
+        garden.git_path = Some("life/garden.md".into());
+        garden.created_at_ms = now_ms - 3 * 3_600_000;
+        store.insert_memory_entry(&garden).unwrap();
+
+        // Older speaker note and older related notes to prove PEOPLE + RELATED keep ample budget.
+        let mut speaker_note = MemoryEntry::new(agent_id, "周明远：账号 ACC_DEMO_8899，负责每周五灶台排班");
+        speaker_note.created_at_ms = now_ms - 6 * 86_400_000;
+        store.insert_memory_entry(&speaker_note).unwrap();
+
+        for idx in 1..=3 {
+            let mut related = MemoryEntry::new(
+                agent_id,
+                format!("秘制红烧鱼头做法第{idx}版：小火慢炖配紫苏叶，细节{}", "说明".repeat(25)),
+            );
+            related.created_at_ms = now_ms - (idx + 7) * 86_400_000;
+            store.insert_memory_entry(&related).unwrap();
+        }
+
+        let request = ContextCollectRequest {
+            agent_id,
+            scope_id,
+            step_no: 42,
+            window_id: EntityId::new(),
+            window_generation: 1,
+            window_covers_through: None,
+            compacted_through: None,
+            leaf_seq: None,
+            selected_events: vec![SelectedEventSummary {
+                event_id: EntityId::new(),
+                raw_event_id: None,
+                source: "qq-official".into(),
+                conversation_key: Some("qq-official:group:demo".into()),
+                text_preview: "今晚准备按秘制红烧鱼头做法开灶，顺便确认下紫苏叶和火候".into(),
+                attached: Vec::new(),
+                sender: Some(EventSender {
+                    domain: "qq-official//demo".into(),
+                    account: "ACC_DEMO_8899".into(),
+                    names: vec!["周明远".into()],
+                }),
+            }],
+        };
+
+        let handler = MemoryRecallHandler {
+            store: Arc::clone(&store),
+            config: MemoryRecallConfig::default(),
+        };
+        let text = handler.build_recall_text(&request, now_ms).unwrap().unwrap();
+        assert!(text.chars().count() <= handler.config.max_total_chars, "over total budget: {}", text.chars().count());
+
+        // Both older preference/correction entries survived despite 12 newer bulk glossary entries.
+        assert!(text.contains("主人偏好甲：周报只给三行要点"), "preference floor missing: {text}");
+        assert!(text.contains("纠偏乙：讨论配方时不要擅自替换主料"), "correction floor missing: {text}");
+        // Non-glossary diverse recent note also survived.
+        assert!(text.contains("阳台迷迭香今天换了陶盆"), "diverse recent note crowded out: {text}");
+        // Bulk glossary prefix is throttled to at most max_recent_per_page (2) entries in RECENT.
+        let glossary_hits = text.matches("批量词条").count();
+        assert!(glossary_hits <= 2, "glossary prefix should be capped at 2, got {glossary_hits}: {text}");
+        // PEOPLE and multiple RELATED hits survived without being starved by RECENT.
+        assert!(text.contains("[说话的人]") && text.contains("周明远（账号对得上）"), "PEOPLE starved: {text}");
+        assert!(text.contains("[翻到的相关笔记]"), "RELATED starved: {text}");
+        let related_hits = text.matches("秘制红烧鱼头做法第").count();
+        assert!(related_hits >= 2, "expected multiple RELATED hits to fit alongside RECENT+PEOPLE, got {related_hits}: {text}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

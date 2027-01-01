@@ -3072,6 +3072,38 @@ fn sender(payload: &serde_json::Value) -> Option<shenko_types::plugin_runtime::E
     Some(shenko_types::plugin_runtime::EventSender { domain, account: actor.platform_id, names })
 }
 
+/// Extract the message body from a staged line (`[metadata header] body`)
+/// before applying a length cap, so a long speaker/audience/mention header
+/// cannot consume the preview budget and truncate keywords from the body.
+fn strip_staged_header(staged: &str) -> &str {
+    let Some(rest) = staged.strip_prefix('[') else {
+        return staged;
+    };
+    let mut depth = 1usize;
+    for (idx, b) in rest.bytes().enumerate() {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(after) = rest[idx + 1..].strip_prefix(' ') {
+                        return after;
+                    }
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    rest.split_once("] ").map_or(staged, |(_, body)| body)
+}
+
+fn selected_event_text_preview(staged: &str, max_chars: usize) -> String {
+    let body = strip_staged_header(staged).trim();
+    let source = if body.is_empty() { staged } else { body };
+    shenko_context_policy::bounded_excerpt(source, max_chars)
+}
+
 /// Dispatch `HookPointId::CONTEXT_COLLECT` under the leased hook graph with
 /// neutral structural step facts so any installed continuity/recall plugin can
 /// contribute bounded context material without coupling to `shenko-subject`.
@@ -3098,10 +3130,8 @@ async fn dispatch_context_collect(
         .iter()
         .zip(input_raw_event_ids)
         .map(|(event, &raw_event_id)| {
-            let preview = shenko_context_policy::bounded_excerpt(
-                &staged_message_text(&event.payload, &event.source, &state.channels),
-                240,
-            );
+            let staged = staged_message_text(&event.payload, &event.source, &state.channels);
+            let preview = selected_event_text_preview(&staged, 320);
             shenko_types::plugin_runtime::SelectedEventSummary {
                 event_id: event.event_id,
                 raw_event_id: Some(raw_event_id),
@@ -3849,5 +3879,228 @@ mod auto_defer_reason_compat_tests {
                 "reason={reason:?} rendered={rendered}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn long_metadata_header_does_not_truncate_tail_keywords_for_related_recall() {
+        use super::selected_event_text_preview;
+        use shenko_channel_adapters::common::{StagedMessageOptions, staged_message_with_options};
+        use shenko_kernel::Supervisor;
+        use shenko_kernel::hooks::{HookPayload, HookPointId};
+        use shenko_memory::recall_contribution::{
+            MemoryRecallConfig, MemoryRecallContributionPlugin, MemoryRecallPluginConfig,
+        };
+        use shenko_store::{MemoryEntry, Store};
+        use shenko_types::channel::{
+            AudienceShape, ChannelActor, ChannelContent, ChannelEnvelope, ChannelReplyTarget,
+        };
+        use shenko_types::commit::CommitRef;
+        use shenko_types::ids::{
+            BranchId, ControllerEpoch, LedgerSeq, RecordRevision, RuntimeGeneration,
+        };
+        use shenko_types::plugin_runtime::{ContextCollectRequest, SelectedEventSummary};
+        use shenko_types::subject::{
+            GenesisRef, SubjectBranchHead, SubjectGenesis, SubjectMode, SubjectStep,
+            SubjectStepState,
+        };
+        use shenko_types::task::TaskRecord;
+        use std::sync::Arc;
+
+        // Build a synthetic channel envelope whose rendered metadata header exceeds 180 chars.
+        let envelope = ChannelEnvelope {
+            schema_version: 1,
+            provider: "qq-official".into(),
+            account: "bot_acct_demo_001".into(),
+            tenant: None,
+            transport_identity_domain: "qq-official:demo".into(),
+            conversation: Some("GROUP_DEMO_ABCDEF1234567890ABCDEF1234567890".into()),
+            thread: None,
+            message_id: "msg-demo-001".into(),
+            source_event_revision: None,
+            occurred_at: None,
+            received_at: chrono::Utc::now(),
+            actor: ChannelActor {
+                platform_id: "OPENID_DEMO_1234567890ABCDEF1234567890ABCDEF".into(),
+                display_name: Some("星海观测站值班员[甲组]".into()),
+                alias: Some("南岸灯塔守望者".into()),
+                group_role: None,
+                own_account: Some(false),
+                person_ref: Some("林小舟".into()),
+                role_grant_ref: Some("grant-admin-demo".into()),
+            },
+            content: ChannelContent {
+                text: format!(
+                    "{}，顺便问一下上次记的秘制红烧鱼头做法里最后要不要放紫苏叶？",
+                    "今天整理厨房清单的时候顺手核对了采购单和火候记录，顺路记下几个备选菜谱并和朋友确认周末聚餐的菜单安排与时间表".repeat(2)
+                ),
+                segments: Vec::new(),
+                reply_to: None,
+                mentions: vec!["bot_acct_demo_001".into()],
+            },
+            reply_target: Some(ChannelReplyTarget {
+                kind: "group".into(),
+                id: "GROUP_DEMO_ABCDEF1234567890ABCDEF1234567890".into(),
+                label: "周末厨房实验交流大群".into(),
+                account: "bot_acct_demo_001".into(),
+                tenant: None,
+                conversation: Some("GROUP_DEMO_ABCDEF1234567890ABCDEF1234567890".into()),
+                shape: Some(AudienceShape::Group),
+            }),
+            attachments: Vec::new(),
+            raw_ref: None,
+        };
+        let staged = staged_message_with_options(
+            &envelope,
+            &StagedMessageOptions {
+                audience: Some("周末厨房实验交流大群（每周六晚开灶）"),
+                verified_identity: Some("林小舟"),
+                quoted_author: None,
+                bot_mention_identity: None,
+            },
+        );
+        let header_chars = staged
+            .find("] ")
+            .map(|idx| staged[..idx + 2].chars().count())
+            .expect("staged line has header");
+        assert!(
+            header_chars >= 180,
+            "expected synthetic header >= 180 chars, got {header_chars}: {staged}"
+        );
+
+        let preview = selected_event_text_preview(&staged, 320);
+        assert!(
+            preview.contains("红烧鱼头") && preview.contains("紫苏叶"),
+            "tail keywords must survive preview extraction: {preview}"
+        );
+        assert!(
+            !preview.contains("OPENID_DEMO_"),
+            "metadata header must not pollute text_preview: {preview}"
+        );
+
+        // Verify the extracted preview hits [翻到的相关笔记] via MemoryRecallContributionPlugin.
+        let dir = std::env::temp_dir().join(format!("shenko-ctx-preview-recall-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+        let agent_id = EntityId::new();
+        let genesis_id = EntityId::new();
+        let first_id = EntityId::new();
+        let ledger_id = store.ledger.ledger_id();
+        let precommit = CommitRef::new(ledger_id, LedgerSeq(0));
+        let obj = store
+            .cas
+            .seal_object(b"preview recall fixture", "text/plain", "fixture", "raw", 1)
+            .unwrap()
+            .object;
+        let genesis = SubjectGenesis {
+            genesis_id,
+            subject_id: agent_id,
+            bootstrap_id: EntityId::new(),
+            launch_id: EntityId::new(),
+            seed_manifest_ref: obj.clone(),
+            initial_profile_ref: obj.clone(),
+            home_manifest_ref: obj.clone(),
+            bootstrap_event_ref: obj.clone(),
+            created_commit: precommit,
+        };
+        let head = SubjectBranchHead {
+            branch_origin: None,
+            agent_id,
+            branch_id: BranchId::new(),
+            subject_root_task_id: EntityId::new(),
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration("preview-recall-test".into()),
+            genesis_ref: GenesisRef { ledger_id, genesis_id },
+            committed_step_no: 0,
+            committed_step_id: None,
+            committed_at: precommit,
+            next_step_id: first_id,
+            mode: SubjectMode::Active,
+            mode_reason_ref: None,
+            record_revision: RecordRevision(0),
+        };
+        let first = SubjectStep {
+            step_id: first_id,
+            branch_id: head.branch_id.clone(),
+            step_no: 1,
+            expected_parent_commit: precommit,
+            controller_epoch: head.controller_epoch,
+            software_generation: head.software_generation.clone(),
+            state: SubjectStepState::Planned,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        };
+        let root = TaskRecord::subject_root(head.subject_root_task_id, agent_id, obj, precommit);
+        store.initialize_genesis(&genesis, &head, &first, &root).unwrap();
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut old_recipe = MemoryEntry::new(
+            agent_id,
+            "秘制红烧鱼头做法：出锅前三分钟放几片新鲜紫苏叶提香，不要加料酒。",
+        );
+        old_recipe.created_at_ms = now_ms - 5 * 86_400_000;
+        store.insert_memory_entry(&old_recipe).unwrap();
+
+        let supervisor = Supervisor::new(RuntimeGeneration("preview-recall-test".into()));
+        supervisor.publish_services().await.unwrap();
+        let fiber = supervisor
+            .spawn(
+                MemoryRecallContributionPlugin,
+                MemoryRecallPluginConfig {
+                    store: Arc::clone(&store),
+                    config: MemoryRecallConfig::default(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let request = ContextCollectRequest {
+            agent_id,
+            scope_id: EntityId(head.branch_id.0),
+            step_no: 2,
+            window_id: EntityId::new(),
+            window_generation: 1,
+            window_covers_through: None,
+            compacted_through: None,
+            leaf_seq: None,
+            selected_events: vec![SelectedEventSummary {
+                event_id: EntityId::new(),
+                raw_event_id: None,
+                source: "qq-official".into(),
+                conversation_key: Some("qq-official:group:demo".into()),
+                text_preview: preview,
+                attached: Vec::new(),
+                sender: None,
+            }],
+        };
+        let dispatch = supervisor
+            .hooks
+            .snapshot()
+            .dispatch(&HookPayload::Custom {
+                point: HookPointId::CONTEXT_COLLECT,
+                value: serde_json::to_value(&request).unwrap(),
+            })
+            .await;
+        assert_eq!(dispatch.contributions.len(), 1);
+        let bytes = store
+            .cas
+            .read_object(&dispatch.contributions[0].data.digest)
+            .unwrap();
+        let contribution = shenko_context_policy::contribution::ContributionPayload::read(&bytes).unwrap();
+        assert!(
+            contribution.contains("[翻到的相关笔记]") && contribution.contains("秘制红烧鱼头做法"),
+            "RELATED recall must hit tail keyword after stripping 180+ char header: {contribution}"
+        );
+
+        fiber.dispose().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

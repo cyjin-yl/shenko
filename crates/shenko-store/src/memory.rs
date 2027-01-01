@@ -1345,24 +1345,40 @@ impl Store {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
-        if terms.len() == 1 {
+        let explicit_quoted_phrase =
+            query.len() >= 2 && query.starts_with('"') && query.ends_with('"') && terms.len() == 1;
+        let sql_hits = if terms.len() == 1 {
             let term = terms[0];
             if !contains_cjk(term) && !query.contains('"') {
                 match self.query_memory_entries(Some(term), filter, limit, true) {
-                    Ok(entries) => return Ok(entries),
-                    Err(error) => tracing::debug!(%error, "FTS5 memory search failed; using LIKE fallback"),
+                    Ok(entries) if !entries.is_empty() => entries,
+                    Ok(_) => self.query_memory_entries(Some(term), filter, limit, false)?,
+                    Err(error) => {
+                        tracing::debug!(%error, "FTS5 memory search failed; using LIKE fallback");
+                        self.query_memory_entries(Some(term), filter, limit, false)?
+                    }
                 }
+            } else {
+                self.query_memory_entries(Some(term), filter, limit, false)?
             }
-            return self.query_memory_entries(Some(term), filter, limit, false);
+        } else {
+            let (predicates, mut values) = memory_filters(filter);
+            let ranked = ranked_matches("memory_entries m", "m.rowid", "m.content", &predicates.join(" AND "));
+            values.push(search_patterns(&terms)?.into());
+            values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+            let sql = format!("{ranked} SELECT {ENTRY_COLUMNS} FROM matches
+                JOIN memory_entries m ON m.rowid = matches.id
+                ORDER BY matches.score DESC, m.created_at_ms DESC, m.rowid DESC LIMIT ?");
+            self.query_entries(&sql, params_from_iter(values))?
+        };
+        if !sql_hits.is_empty() || explicit_quoted_phrase || !contains_cjk(query) {
+            return Ok(sql_hits);
         }
-        let (predicates, mut values) = memory_filters(filter);
-        let ranked = ranked_matches("memory_entries m", "m.rowid", "m.content", &predicates.join(" AND "));
-        values.push(search_patterns(&terms)?.into());
-        values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
-        let sql = format!("{ranked} SELECT {ENTRY_COLUMNS} FROM matches
-            JOIN memory_entries m ON m.rowid = matches.id
-            ORDER BY matches.score DESC, m.created_at_ms DESC, m.rowid DESC LIMIT ?");
-        self.query_entries(&sql, params_from_iter(values))
+        // Natural-language / punctuated CJK queries may not match verbatim via
+        // SQLite unicode61 FTS5 or whole-query LIKE; reuse the in-memory CJK
+        // bigram BM25 ranker without altering the database schema.
+        let candidates = self.query_memory_entries(None, filter, i64::MAX as usize, false)?;
+        Ok(crate::memory_sections::rank_memory_entries(candidates, query, limit))
     }
 
     fn query_memory_entries(
@@ -1592,16 +1608,17 @@ fn read_entry_by_id(
     Ok(entries.pop())
 }
 
-/// `unicode61` cannot segment Han text, so queries containing CJK code points
-/// take the substring-capable LIKE path.
+/// `unicode61` cannot segment CJK text, so queries containing CJK/Kana/Hangul
+/// code points take the substring/bigram-capable path.
 pub(crate) fn contains_cjk(s: &str) -> bool {
     s.chars().any(|c| {
         matches!(
-            c as u32,
-            0x3400..=0x4DBF   // CJK Extension A
-            | 0x4E00..=0x9FFF // CJK Unified Ideographs
-            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
-            | 0x20000..=0x2FA1F // CJK Extension B+
+            c,
+            '\u{3040}'..='\u{30ff}'     // Hiragana & Katakana
+            | '\u{3400}'..='\u{9fff}'   // CJK Extension A + Unified Ideographs
+            | '\u{ac00}'..='\u{d7af}'   // Hangul Syllables
+            | '\u{f900}'..='\u{faff}'   // CJK Compatibility Ideographs
+            | '\u{20000}'..='\u{3ffff}' // CJK Extension B+
         )
     })
 }
