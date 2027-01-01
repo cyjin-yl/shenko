@@ -14913,7 +14913,13 @@ async fn working_note_projection_header_shows_window_snapshot_bytes_without_brea
             session_id: scope,
             agent_id: agent,
             started_at: "2027-01-01T00:00:00Z".into(),
-            data: "{}".into(),
+            data: serde_json::json!({
+                "v": 1,
+                "kind": "subject_branch",
+                "agent_id": agent.to_string(),
+                "branch_id": scope.0.to_string(),
+            })
+            .to_string(),
         });
     raw_batch
         .session_event_upserts

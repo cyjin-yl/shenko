@@ -454,7 +454,13 @@ async fn run_one_sample(
         session_id: scope,
         agent_id: agent,
         started_at: "2027-01-01T00:00:00Z".into(),
-        data: "{}".into(),
+        data: json!({
+            "v": 1,
+            "kind": "subject_branch",
+            "agent_id": agent.to_string(),
+            "branch_id": scope.0.to_string(),
+        })
+        .to_string(),
     });
     for seq in 1..=45i64 {
         batch.session_event_upserts.push(RawSessionEvent {
