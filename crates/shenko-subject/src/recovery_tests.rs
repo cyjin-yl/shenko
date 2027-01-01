@@ -14803,3 +14803,193 @@ async fn grouped_short_prefix_batch_dispose_resolves_and_records_ignored_coverag
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn step_context_projects_live_notebook_status_and_rollover_reminder_without_mutating_stable_prefix()
+-> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let scope = EntityId(subject.head.branch_id.0);
+    let journal = shenko_context_policy::StoreNotesJournal::new(Arc::clone(&store), scope);
+    let stable_before = crate::loop_runner::stable_system_prompt(&subject).text;
+
+    // 1. Empty notebook + rollover reminder explicitly reports revision=0.
+    subject.pending_reminder = Some(shenko_context_policy::RolloverReminder {
+        window: EntityId::new(),
+        used_tokens: 8_000,
+        max_context: 10_000,
+        policy_epoch: 1,
+    });
+    let mut prompt_empty = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt_empty);
+    assert!(
+        prompt_empty.text.contains("尚未建立工作笔记（revision=0"),
+        "{}",
+        prompt_empty.text
+    );
+
+    // 2. High-usage notebook (>75%) updates dynamic reminder with latest revision, byte share & sections.
+    let body = format!(
+        "## 旧实验归档\n{}\n\n## 当前任务清单\n核对发布检查项。",
+        "归档数据。".repeat(900),
+    );
+    assert!(body.len() > (shenko_context_policy::MAX_NOTE_BYTES * 3) / 4);
+    let mut rev = 0;
+    for i in 1..=12 {
+        let text = if i == 12 {
+            body.clone()
+        } else {
+            format!("## 进度\n第 {i} 版")
+        };
+        rev = shenko_context_policy::NotesJournal::replace(
+            &journal,
+            rev,
+            &text,
+            shenko_context_policy::NoteSource::Tool,
+        )?
+        .revision;
+    }
+    assert_eq!(rev, 12);
+
+    let mut prompt_reminder = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt_reminder);
+    assert!(prompt_reminder.text.contains("revision=12"), "{}", prompt_reminder.text);
+    assert!(
+        prompt_reminder.text.contains(&format!(
+            "{}/{}",
+            body.len(),
+            shenko_context_policy::MAX_NOTE_BYTES
+        )),
+        "{}",
+        prompt_reminder.text
+    );
+    assert!(
+        prompt_reminder.text.contains("75%")
+            && prompt_reminder.text.contains("upsert_section")
+            && prompt_reminder.text.contains("旧实验归档"),
+        "{}",
+        prompt_reminder.text
+    );
+
+    // 3. Regular step (without pending rollover reminder) still exposes live revision in dynamic tail.
+    subject.pending_reminder = None;
+    let mut prompt_regular = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt_regular);
+    assert!(
+        prompt_regular.text.contains("[工作笔记状态]")
+            && prompt_regular.text.contains("revision=12")
+            && prompt_regular.text.contains("expected_revision=12"),
+        "{}",
+        prompt_regular.text
+    );
+
+    // 4. Static system_prompt prefix stays byte-for-byte stable across all notebook mutations.
+    let stable_after = crate::loop_runner::stable_system_prompt(&subject).text;
+    assert_eq!(stable_before, stable_after);
+    Ok(())
+}
+
+#[tokio::test]
+async fn working_note_projection_header_shows_window_snapshot_bytes_without_breaking_prefix()
+-> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let scope = EntityId(subject.head.branch_id.0);
+
+    // Seed raw event + committed window carrying an older revision-9 notebook snapshot.
+    let event = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "继续整理当前笔记"}),
+        source: "web".into(),
+        created_at: chrono::Utc::now(),
+    };
+    store.retain_inbox_event(agent, &event)?;
+    let snap_text = "## 初始记录\n窗口开窗时的笔记快照。";
+    let window_log = Arc::new(shenko_context_policy::StoreWindowLog::new(
+        Arc::clone(&store),
+        scope,
+    ));
+    let ledger = shenko_context_policy::WindowLedger::new(window_log);
+    let history = shenko_context_policy::StoreHistory::new(
+        Arc::clone(&store),
+        scope,
+        Arc::new(shenko_context_policy::estimate_tokens),
+    );
+    let current_window = ledger.current()?;
+    ledger.commit(
+        shenko_context_policy::PreparedWindow {
+            base: shenko_context_policy::WindowBase {
+                source_window: current_window.id,
+                leaf_seq: 0,
+                model_generation: 0,
+                policy_epoch: 0,
+            },
+            policy: shenko_context_policy::PolicyManifest::default(),
+            entries: vec![shenko_context_policy::WindowEntry::Note {
+                revision: 9,
+                source: shenko_context_policy::NoteSource::Tool,
+                text: snap_text.into(),
+                tokens: shenko_context_policy::estimate_tokens(snap_text),
+            }],
+            carried_calls: Vec::new(),
+            derivatives: Vec::new(),
+            cost: shenko_context_policy::CostReport::default(),
+        },
+        &history,
+    )?;
+
+    // Live journal advances to revision 10 inside the same window without mutating the frozen window.
+    let journal = shenko_context_policy::StoreNotesJournal::new(Arc::clone(&store), scope);
+    let mut rev = 0;
+    for i in 1..=10 {
+        rev = shenko_context_policy::NotesJournal::replace(
+            &journal,
+            rev,
+            &format!("## 当前进度\n第 {i} 版内容"),
+            shenko_context_policy::NoteSource::Tool,
+        )?
+        .revision;
+    }
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    execute_step(1, &[event], &mut subject, &cancel).await?;
+    let frozen = super::frozen_input(&store, &subject.step)?;
+    let note_msg = frozen
+        .payload
+        .messages
+        .iter()
+        .find_map(|msg| {
+            msg.parts.iter().find_map(|part| match part {
+                shenko_broker::request::InferencePart::Text { text }
+                    if text.contains("branch working notebook snapshot at window start") =>
+                {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+        })
+        .expect("working note projection message");
+    assert!(
+        note_msg.contains("revision 9 (tool)")
+            && note_msg.contains(&format!(
+                "{}/{} UTF-8 bytes",
+                snap_text.len(),
+                shenko_context_policy::MAX_NOTE_BYTES
+            )),
+        "{note_msg}"
+    );
+    let step_ctx = frozen
+        .context
+        .payload_layout
+        .as_ref()
+        .unwrap()
+        .step_context(&frozen.payload)
+        .unwrap();
+    assert!(
+        step_ctx.contains("revision=10") && step_ctx.contains("expected_revision=10"),
+        "{step_ctx}"
+    );
+    Ok(())
+}

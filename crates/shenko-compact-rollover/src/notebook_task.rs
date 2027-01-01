@@ -22,8 +22,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use shenko_context_policy::{
     MAX_NOTE_BYTES, NoteRevision, NoteSource, NotesError, NotesJournal, PolicyRegistry,
-    RolloverRequest, merge_note_append, merge_note_remove_section, merge_note_upsert_section,
-    normalize_section_title,
+    RolloverRequest, format_section_size_summary, merge_note_append, merge_note_remove_section,
+    merge_note_upsert_section, normalize_section_title, note_usage_percent, notebook_section_sizes,
 };
 use shenko_store::Store;
 use shenko_kernel::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation, task::ShellCommand};
@@ -59,11 +59,16 @@ enum NotebookOp {
     Rollover,
 }
 
+/// Upper bound accepted during input freeze so normal oversize writes (>16384B)
+/// still reach `write_note` and return a structured `note_oversize` receipt
+/// with per-section byte breakdown, while rejecting absurdly huge payloads early.
+const MAX_FROZEN_NOTE_INPUT_BYTES: usize = MAX_NOTE_BYTES * 8;
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NotebookInput {
     op: NotebookOp,
-    /// The revision the caller last read; 0 means "no note yet".
+    /// Latest working notebook revision (NOT session event seq; 0 only when no notebook revision exists yet). Use the latest revision from the step notebook status, rollover reminder, or last context.notebook receipt.
     expected_revision: Option<u64>,
     /// Heading title for `upsert_section` / `remove_section` (without leading `##`).
     section: Option<String>,
@@ -145,8 +150,8 @@ impl ContextNotebookHandler {
                 let text = text.context("replace requires text")?;
                 ensure!(!text.trim().is_empty(), "replace requires non-empty text; use op=clear to end the notebook");
                 ensure!(
-                    text.len() <= MAX_NOTE_BYTES,
-                    "note text of {} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit; the previous note is unchanged",
+                    text.len() <= MAX_FROZEN_NOTE_INPUT_BYTES,
+                    "note text of {} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit (and the {MAX_FROZEN_NOTE_INPUT_BYTES}-byte input cap); the previous note is unchanged",
                     text.len()
                 );
                 FrozenOp::Replace {
@@ -160,8 +165,8 @@ impl ContextNotebookHandler {
                 let text = text.context("append requires text")?;
                 ensure!(!text.trim().is_empty(), "append requires non-empty text");
                 ensure!(
-                    text.len() <= MAX_NOTE_BYTES,
-                    "appended text of {} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit; the previous note is unchanged",
+                    text.len() <= MAX_FROZEN_NOTE_INPUT_BYTES,
+                    "appended text of {} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit (and the {MAX_FROZEN_NOTE_INPUT_BYTES}-byte input cap); the previous note is unchanged",
                     text.len()
                 );
                 FrozenOp::Append {
@@ -178,8 +183,8 @@ impl ContextNotebookHandler {
                 let text = text.context("upsert_section requires text")?;
                 ensure!(!text.trim().is_empty(), "upsert_section requires non-empty text; use op=remove_section to drop a section");
                 ensure!(
-                    text.len() <= MAX_NOTE_BYTES,
-                    "section text of {} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit; the previous note is unchanged",
+                    text.len() <= MAX_FROZEN_NOTE_INPUT_BYTES,
+                    "section text of {} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit (and the {MAX_FROZEN_NOTE_INPUT_BYTES}-byte input cap); the previous note is unchanged",
                     text.len()
                 );
                 FrozenOp::UpsertSection {
@@ -258,9 +263,13 @@ impl ContextNotebookHandler {
     }
 
     fn note_view(note: &NoteRevision) -> serde_json::Value {
+        let bytes = if note.visible { note.text.len() } else { 0 };
         serde_json::json!({
             "revision": note.revision,
             "visible": note.visible,
+            "bytes": bytes,
+            "limit_bytes": MAX_NOTE_BYTES,
+            "usage_percent": note_usage_percent(bytes),
             "text": note.text,
             "source": note.source.label(),
             "written_at_ms": note.written_at_ms,
@@ -275,14 +284,23 @@ impl ContextNotebookHandler {
         // one a later write is compared against.
         let page = self.notes.revisions(1)?;
         let head = page.first().cloned();
+        let visible_note = head.as_ref().filter(|note| note.visible);
+        let bytes = visible_note.map_or(0, |note| note.text.len());
+        let sections = visible_note
+            .map(|note| notebook_section_sizes(&note.text))
+            .unwrap_or_default();
         let mut result = serde_json::json!({
             "schema_version": 1,
             "status": "ok",
             "op": "read",
             "scope": frozen.scope_id,
             "revision": head.as_ref().map(|note| note.revision).unwrap_or(0),
+            "bytes": bytes,
+            "limit_bytes": MAX_NOTE_BYTES,
+            "usage_percent": note_usage_percent(bytes),
+            "sections": sections,
             "head": head.as_ref().map(Self::note_view),
-            "visible": head.as_ref().filter(|note| note.visible).map(Self::note_view),
+            "visible": visible_note.map(Self::note_view),
             "journal_page": page.iter().map(Self::note_view).collect::<Vec<_>>(),
             "raw_history": "original raw events of this branch stay readable through history.query by seq or event_id",
         });
@@ -318,11 +336,30 @@ impl ContextNotebookHandler {
             .map(|note| note.text.as_str())
             .unwrap_or("");
         let (note, op, arm_rollover) = match &frozen.op {
-            FrozenOp::Replace { expected_revision, text } => (
-                self.notes.replace(*expected_revision, text, NoteSource::Tool)?,
-                "replace",
-                true,
-            ),
+            FrozenOp::Replace { expected_revision, text } => {
+                if current_rev != *expected_revision {
+                    return Err(NotesError::StaleRevision {
+                        expected: *expected_revision,
+                        current: current_head.map(|note| note.revision),
+                    }.into());
+                }
+                if text.len() > MAX_NOTE_BYTES {
+                    return Ok((
+                        self.refused_oversize(
+                            text.len(),
+                            MAX_NOTE_BYTES,
+                            current_head.as_ref(),
+                            Some(text),
+                        ),
+                        OperationOutcome::Failed,
+                    ));
+                }
+                (
+                    self.notes.replace(*expected_revision, text, NoteSource::Tool)?,
+                    "replace",
+                    true,
+                )
+            }
             FrozenOp::Append { expected_revision, text, rollover } => {
                 if current_rev != *expected_revision {
                     return Err(NotesError::StaleRevision {
@@ -331,6 +368,17 @@ impl ContextNotebookHandler {
                     }.into());
                 }
                 let merged = merge_note_append(existing_visible, text);
+                if merged.len() > MAX_NOTE_BYTES {
+                    return Ok((
+                        self.refused_oversize(
+                            merged.len(),
+                            MAX_NOTE_BYTES,
+                            current_head.as_ref(),
+                            Some(&merged),
+                        ),
+                        OperationOutcome::Failed,
+                    ));
+                }
                 (
                     self.notes.replace(*expected_revision, &merged, NoteSource::Tool)?,
                     "append",
@@ -346,6 +394,17 @@ impl ContextNotebookHandler {
                 }
                 let merged = merge_note_upsert_section(existing_visible, section, text)
                     .context("invalid section title")?;
+                if merged.len() > MAX_NOTE_BYTES {
+                    return Ok((
+                        self.refused_oversize(
+                            merged.len(),
+                            MAX_NOTE_BYTES,
+                            current_head.as_ref(),
+                            Some(&merged),
+                        ),
+                        OperationOutcome::Failed,
+                    ));
+                }
                 (
                     self.notes.replace(*expected_revision, &merged, NoteSource::Tool)?,
                     "upsert_section",
@@ -393,12 +452,17 @@ impl ContextNotebookHandler {
                 "scope": frozen.scope_id,
             })
         };
+        let bytes = if note.visible { note.text.len() } else { 0 };
         Ok((
             serde_json::json!({
                 "schema_version": 1,
                 "status": "ok",
                 "op": op,
                 "scope": frozen.scope_id,
+                "revision": note.revision,
+                "bytes": bytes,
+                "limit_bytes": MAX_NOTE_BYTES,
+                "usage_percent": note_usage_percent(bytes),
                 "note": Self::note_view(&note),
                 "rollover": armed,
             }),
@@ -406,11 +470,68 @@ impl ContextNotebookHandler {
         ))
     }
 
+    fn refused_oversize(
+        &self,
+        attempted_bytes: usize,
+        limit_bytes: usize,
+        current_head: Option<&NoteRevision>,
+        attempted_text: Option<&str>,
+    ) -> serde_json::Value {
+        let current_revision = current_head.map_or(0, |note| note.revision);
+        let current_visible = current_head
+            .filter(|note| note.visible)
+            .map(|note| note.text.as_str())
+            .unwrap_or("");
+        let current_bytes = current_visible.len();
+        let over_by_bytes = attempted_bytes.saturating_sub(limit_bytes);
+        let current_sections = notebook_section_sizes(current_visible);
+        let attempted_sections = attempted_text.map(notebook_section_sizes);
+
+        let mut message = format!(
+            "note of {attempted_bytes} UTF-8 bytes exceeds the {limit_bytes}-byte limit (over by {over_by_bytes} bytes); the previous note (revision {current_revision}, {current_bytes}/{limit_bytes} bytes) is unchanged."
+        );
+        if !current_sections.is_empty() {
+            message.push_str(" 当前各小节大小：");
+            message.push_str(&format_section_size_summary(&current_sections, 12));
+            message.push('。');
+        }
+        if let Some(sections) = attempted_sections.as_ref().filter(|sections| !sections.is_empty()) {
+            message.push_str(" 本次拟写入后各小节大小：");
+            message.push_str(&format_section_size_summary(sections, 12));
+            message.push('。');
+        }
+        message.push_str(&format!(
+            " 可用 remove_section 删除陈旧小节，或用 upsert_section / replace 精简后再写（expected_revision={current_revision}）。"
+        ));
+
+        let mut err = serde_json::json!({
+            "code": "note_oversize",
+            "message": message,
+            "current_revision": current_revision,
+            "current_bytes": current_bytes,
+            "attempted_bytes": attempted_bytes,
+            "limit_bytes": limit_bytes,
+            "over_by_bytes": over_by_bytes,
+            "current_sections": current_sections,
+        });
+        if let Some(sections) = attempted_sections {
+            err["attempted_sections"] = serde_json::to_value(sections).unwrap_or_default();
+        }
+        serde_json::json!({
+            "schema_version": 1,
+            "status": "failed",
+            "error": err,
+        })
+    }
+
     /// A refused write is reported with its exact cause and the journal stays
     /// untouched; the caller re-reads the head and tries again.
     fn refused(&self, error: &NotesError) -> serde_json::Value {
         let (code, message) = match error {
-            NotesError::Oversize { .. } => ("note_oversize", error.to_string()),
+            NotesError::Oversize { bytes, limit } => {
+                let current_head = self.notes.head().ok().flatten();
+                return self.refused_oversize(*bytes, *limit, current_head.as_ref(), None);
+            }
             NotesError::StaleRevision { current, .. } => {
                 let mut err = serde_json::json!({
                     "code": "stale_revision", "message": error.to_string(),
@@ -421,8 +542,18 @@ impl ContextNotebookHandler {
                     Ok(Some(head)) => {
                         const PREVIEW: usize = 2000;
                         let mut chars = head.text.chars();
+                        let bytes = if head.visible { head.text.len() } else { 0 };
                         err["current_revision"] = json_number(head.revision);
                         err["current_visible"] = head.visible.into();
+                        err["current_bytes"] = bytes.into();
+                        err["limit_bytes"] = MAX_NOTE_BYTES.into();
+                        err["current_usage_percent"] = note_usage_percent(bytes).into();
+                        err["current_sections"] = serde_json::to_value(if head.visible {
+                            notebook_section_sizes(&head.text)
+                        } else {
+                            Vec::new()
+                        })
+                        .unwrap_or_default();
                         err["current_preview"] = chars.by_ref().take(PREVIEW).collect::<String>().into();
                         err["current_preview_truncated"] = chars.next().is_some().into();
                     }
@@ -757,7 +888,7 @@ impl NativeTaskHandler for ContextNotebookHandler {
             role_revision: "native-context-notebook/1".into(),
             authority_refs: vec!["store.context_notes.read_write.own_subject/v1".into()],
             prompt_section: Some(
-                "context.notebook/v1 是你自己这条线的工作笔记和换窗口工具（不会调用摘要模型，也不会改写原话历史）。读取：{\"op\":\"read\"}。按小节更新（不动其他小节，默认不换窗口，想顺便换窗口可加 \"rollover\":true）：{\"op\":\"upsert_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\",\"text\":\"...\"}；删掉某个小节：{\"op\":\"remove_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\"}；末尾追加：{\"op\":\"append\",\"expected_revision\":<revision>,\"text\":\"...\"}。整篇重写并请求换窗口：{\"op\":\"replace\",\"expected_revision\":<revision，0 表示还没有>,\"text\":\"...\"}。清空笔记：{\"op\":\"clear\",\"expected_revision\":<revision>}。只请求换新窗口：{\"op\":\"rollover\"}。笔记最多 16384 字节，超长或 revision 过期会被拒掉，原来的内容不变。更早的原话随时可以用 history.query 按 seq 或 event_id 查。"
+                "context.notebook/v1 是你自己这条线的工作笔记和换窗口工具（不会调用摘要模型，也不会改写原话历史）。读取：{\"op\":\"read\"}。按小节更新（不动其他小节，默认不换窗口，想顺便换窗口可加 \"rollover\":true）：{\"op\":\"upsert_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\",\"text\":\"...\"}；删掉某个小节：{\"op\":\"remove_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\"}；末尾追加：{\"op\":\"append\",\"expected_revision\":<revision>,\"text\":\"...\"}。整篇重写并请求换窗口：{\"op\":\"replace\",\"expected_revision\":<revision，0 仅表示从未建过>,\"text\":\"...\"}。清空笔记：{\"op\":\"clear\",\"expected_revision\":<revision>}。只请求换新窗口：{\"op\":\"rollover\"}。expected_revision 必须是当前工作笔记最新 revision（不是事件 seq），可直接取自本轮工作笔记状态/切窗提醒或上次 context.notebook 成功回执返回的 revision，无需反复 read。笔记最多 16384 字节，已用偏高时优先用 upsert_section / remove_section / replace 整理精简；超长拒收会返回各小节字节分布，revision 过期会返回最新 revision，原内容均不变。更早的原话随时可以用 history.query 按 seq 或 event_id 查。"
                     .into(),
             ),
         })
@@ -920,6 +1051,131 @@ mod tests {
             .expect("current_preview string");
         assert!(preview.starts_with("## 现状摘要"), "{preview}");
         assert_eq!(preview.chars().count(), 2000);
+        assert_eq!(refused["error"]["current_bytes"], serde_json::json!(long_body.len()));
+        assert_eq!(refused["error"]["limit_bytes"], serde_json::json!(MAX_NOTE_BYTES));
+        assert!(refused["error"]["current_sections"].as_array().is_some_and(|a| a.len() == 2));
+        drop(handler);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn write_and_read_receipts_report_revision_bytes_and_sections() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-notebook-receipts-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let scope = EntityId::new();
+        let handler = ContextNotebookHandler::new(
+            Arc::clone(&store),
+            Arc::new(StoreNotesJournal::new(Arc::clone(&store), scope)),
+            Arc::new(PolicyRegistry::with_ledger(shenko_context_policy::WindowLedger::new(Arc::new(
+                shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), scope),
+            )))),
+        );
+
+        let frozen_upsert = handler.freeze(
+            serde_json::json!({
+                "op": "upsert_section",
+                "expected_revision": 0,
+                "section": "当前任务",
+                "text": "完成接口核对。"
+            }),
+            scope,
+        )?;
+        let (write_res, outcome, _) = handler.query(&frozen_upsert)?;
+        assert_eq!(outcome, OperationOutcome::Succeeded);
+        assert_eq!(write_res["revision"], 1);
+        assert_eq!(write_res["limit_bytes"], MAX_NOTE_BYTES);
+        let written_bytes = write_res["bytes"].as_u64().expect("bytes u64");
+        assert!(written_bytes > 0);
+        assert_eq!(write_res["note"]["bytes"], written_bytes);
+        assert_eq!(write_res["note"]["limit_bytes"], MAX_NOTE_BYTES);
+
+        let frozen_read = handler.freeze(serde_json::json!({"op": "read"}), scope)?;
+        let (read_res, read_outcome, _) = handler.query(&frozen_read)?;
+        assert_eq!(read_outcome, OperationOutcome::Succeeded);
+        assert_eq!(read_res["revision"], 1);
+        assert_eq!(read_res["bytes"], written_bytes);
+        assert_eq!(read_res["limit_bytes"], MAX_NOTE_BYTES);
+        let sections = read_res["sections"].as_array().expect("sections array");
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0]["section"], "当前任务");
+        assert_eq!(sections[0]["bytes"], written_bytes);
+
+        drop(handler);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn note_oversize_reports_current_and_attempted_section_sizes() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-notebook-oversize-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let scope = EntityId::new();
+        let journal = Arc::new(StoreNotesJournal::new(Arc::clone(&store), scope));
+        let base_body = format!(
+            "## 旧构建日志\n{}\n\n## 当前待办\n保留关键里程碑。",
+            "日志条目。".repeat(950),
+        );
+        assert!(base_body.len() > 14_000 && base_body.len() < MAX_NOTE_BYTES);
+        let head = journal.replace(0, &base_body, NoteSource::Tool)?;
+        let handler = ContextNotebookHandler::new(
+            Arc::clone(&store),
+            Arc::clone(&journal),
+            Arc::new(PolicyRegistry::new()),
+        );
+
+        // 1. Append triggering note_oversize reports both current and attempted section distributions.
+        let frozen_append = handler.freeze(
+            serde_json::json!({
+                "op": "append",
+                "expected_revision": head.revision,
+                "text": format!("## 新增记录\n{}", "补充内容。".repeat(250)),
+            }),
+            scope,
+        )?;
+        let (res_append, outcome_append, effect_append) = handler.query(&frozen_append)?;
+        assert_eq!(outcome_append, OperationOutcome::Failed);
+        assert_eq!(effect_append, EffectStatus::None);
+        assert_eq!(res_append["error"]["code"], "note_oversize");
+        assert_eq!(res_append["error"]["current_revision"], head.revision);
+        assert_eq!(res_append["error"]["current_bytes"], base_body.len());
+        assert_eq!(res_append["error"]["limit_bytes"], MAX_NOTE_BYTES);
+        assert!(res_append["error"]["over_by_bytes"].as_u64().is_some_and(|v| v > 0));
+        let cur_sections = res_append["error"]["current_sections"].as_array().expect("current_sections");
+        assert_eq!(cur_sections[0]["section"], "旧构建日志");
+        let att_sections = res_append["error"]["attempted_sections"].as_array().expect("attempted_sections");
+        assert!(att_sections.iter().any(|s| s["section"] == "新增记录"));
+        let msg = res_append["error"]["message"].as_str().expect("message");
+        assert!(msg.contains("旧构建日志") && msg.contains("新增记录"), "{msg}");
+
+        // 2. Replace triggering note_oversize also returns structured section breakdown.
+        let huge_replace = format!(
+            "## 精简摘要\n{}\n\n## 超长草稿\n{}",
+            "摘要。",
+            "草稿正文。".repeat(1200),
+        );
+        assert!(huge_replace.len() > MAX_NOTE_BYTES);
+        let frozen_replace = handler.freeze(
+            serde_json::json!({
+                "op": "replace",
+                "expected_revision": head.revision,
+                "text": huge_replace,
+            }),
+            scope,
+        )?;
+        let (res_replace, outcome_replace, _) = handler.query(&frozen_replace)?;
+        assert_eq!(outcome_replace, OperationOutcome::Failed);
+        assert_eq!(res_replace["error"]["code"], "note_oversize");
+        let att_replace = res_replace["error"]["attempted_sections"].as_array().expect("attempted_sections");
+        assert_eq!(att_replace[0]["section"], "超长草稿");
+
+        // Original note stays untouched.
+        assert_eq!(journal.head()?.expect("head").revision, head.revision);
+
         drop(handler);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

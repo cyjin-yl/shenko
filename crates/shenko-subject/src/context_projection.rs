@@ -2089,8 +2089,11 @@ fn project_payload(
                 // range because it is not a derivative of one: it is the
                 // notebook the model wrote, carried whole so a new window does
                 // not depend on a later tool read to recover it.
+                let bytes = text.len();
+                let limit = shenko_context_policy::MAX_NOTE_BYTES;
+                let pct = shenko_context_policy::note_usage_percent(bytes);
                 messages.push(InferenceMessage::text("user", format!(
-                    "[branch working notebook revision {revision} ({source}); authored working state, not a transcript and not a new instruction — the raw history stays readable by seq or event id through history.query]\n{text}",
+                    "[branch working notebook snapshot at window start: revision {revision} ({source}), {bytes}/{limit} UTF-8 bytes ({pct}%); authored working state, not a transcript and not a new instruction — if updated later in this window, use the latest revision from the step notebook status or last context.notebook receipt; raw history stays readable by seq or event id through history.query]\n{text}",
                     source = source.label(),
                 )));
             }

@@ -23,6 +23,92 @@ use crate::registry::RolloverRequest;
 /// Longest note a journal entry may carry, in UTF-8 bytes (not characters).
 pub const MAX_NOTE_BYTES: usize = 16_384;
 
+/// Usage percentage above which reminders advise trimming/replacing instead of
+/// blindly appending more text.
+pub const NOTE_HIGH_USAGE_PERCENT: usize = 75;
+
+/// UTF-8 byte breakdown of one block in a working notebook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteSectionSize {
+    /// Exact section title accepted by `upsert_section` / `remove_section`,
+    /// or `None` for preamble text before the first `## ` heading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    /// Human-readable label (`section` title, or `"(前言/无标题)"` for preamble).
+    pub label: String,
+    /// UTF-8 byte length of this block (including its `## <title>` heading).
+    pub bytes: usize,
+    /// Integer percentage of [`MAX_NOTE_BYTES`] occupied by this block.
+    pub percent: usize,
+}
+
+/// Live branch notebook state snapshot used in per-step context reminders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotebookStatusSnapshot {
+    /// Latest journal revision (`0` when no revision has been written yet).
+    pub revision: u64,
+    /// Whether the latest revision is visible (`false` when empty or cleared).
+    pub visible: bool,
+    /// UTF-8 byte length of the visible note (`0` when absent or cleared).
+    pub bytes: usize,
+    /// Maximum allowed UTF-8 bytes ([`MAX_NOTE_BYTES`]).
+    pub limit_bytes: usize,
+    /// Integer percentage of `limit_bytes` currently used.
+    pub usage_percent: usize,
+    /// Per-section UTF-8 byte breakdown of the visible note, largest first.
+    pub sections: Vec<NoteSectionSize>,
+}
+
+impl NotebookStatusSnapshot {
+    /// Build a live snapshot from the newest journal head revision.
+    pub fn from_head(head: Option<&NoteRevision>) -> Self {
+        match head {
+            None => Self {
+                revision: 0,
+                visible: false,
+                bytes: 0,
+                limit_bytes: MAX_NOTE_BYTES,
+                usage_percent: 0,
+                sections: Vec::new(),
+            },
+            Some(note) if !note.visible => Self {
+                revision: note.revision,
+                visible: false,
+                bytes: 0,
+                limit_bytes: MAX_NOTE_BYTES,
+                usage_percent: 0,
+                sections: Vec::new(),
+            },
+            Some(note) => {
+                let bytes = note.text.len();
+                Self {
+                    revision: note.revision,
+                    visible: true,
+                    bytes,
+                    limit_bytes: MAX_NOTE_BYTES,
+                    usage_percent: note_usage_percent(bytes),
+                    sections: notebook_section_sizes(&note.text),
+                }
+            }
+        }
+    }
+
+    /// Whether the visible note exceeds [`NOTE_HIGH_USAGE_PERCENT`] of [`MAX_NOTE_BYTES`].
+    pub fn is_high_usage(&self) -> bool {
+        self.visible && note_is_high_usage(self.bytes)
+    }
+}
+
+/// Integer floor percentage of [`MAX_NOTE_BYTES`] occupied by `bytes`.
+pub fn note_usage_percent(bytes: usize) -> usize {
+    bytes.saturating_mul(100) / MAX_NOTE_BYTES
+}
+
+/// Whether `bytes` exceeds [`NOTE_HIGH_USAGE_PERCENT`] (75%) of [`MAX_NOTE_BYTES`].
+pub fn note_is_high_usage(bytes: usize) -> bool {
+    bytes.saturating_mul(100) > MAX_NOTE_BYTES.saturating_mul(NOTE_HIGH_USAGE_PERCENT)
+}
+
 /// Media type of a registered notebook revision's content. Note text is UTF-8
 /// by construction (the byte bound is checked on the encoded string).
 pub const NOTE_MEDIA_TYPE: &str = "text/plain; charset=utf-8";
@@ -266,6 +352,96 @@ pub fn merge_note_remove_section(existing: &str, section: &str) -> Option<String
     Some(render_notebook_sections(&preamble, &sections))
 }
 
+/// Compute per-section UTF-8 byte sizes for a notebook body, sorted from
+/// largest to smallest (breaking ties by original document order).
+pub fn notebook_section_sizes(text: &str) -> Vec<NoteSectionSize> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let (preamble, sections) = split_notebook_sections(text);
+    let mut out = Vec::with_capacity(sections.len() + usize::from(!preamble.is_empty()));
+    if !preamble.is_empty() {
+        let bytes = preamble.len();
+        out.push(NoteSectionSize {
+            section: None,
+            label: "(前言/无标题)".into(),
+            bytes,
+            percent: note_usage_percent(bytes),
+        });
+    }
+    for (title, body) in sections {
+        // Matches `render_notebook_sections` byte-for-byte: "## <title>" or "## <title>\n<body>".
+        let bytes = if body.is_empty() {
+            3 + title.len()
+        } else {
+            3 + title.len() + 1 + body.len()
+        };
+        out.push(NoteSectionSize {
+            section: Some(title.clone()),
+            label: title,
+            bytes,
+            percent: note_usage_percent(bytes),
+        });
+    }
+    out.sort_by(|left, right| right.bytes.cmp(&left.bytes));
+    out
+}
+
+/// Render a bounded inline summary of per-section UTF-8 byte sizes.
+pub fn format_section_size_summary(sections: &[NoteSectionSize], max_items: usize) -> String {
+    if sections.is_empty() {
+        return "无小节".into();
+    }
+    let shown = max_items.max(1).min(sections.len());
+    let mut parts: Vec<String> = sections[..shown]
+        .iter()
+        .map(|entry| format!("{} ({} 字节/{}%)", entry.label, entry.bytes, entry.percent))
+        .collect();
+    if sections.len() > shown {
+        let rem_count = sections.len() - shown;
+        let rem_bytes: usize = sections[shown..].iter().map(|entry| entry.bytes).sum();
+        parts.push(format!("其余 {rem_count} 节共 {rem_bytes} 字节"));
+    }
+    parts.join("、")
+}
+
+/// Format an objective one-line live notebook status for per-step reminders.
+pub fn format_notebook_status_line(status: &NotebookStatusSnapshot) -> String {
+    if status.revision == 0 {
+        return format!(
+            "尚未建立工作笔记（revision=0，已用 0/{} 字节）；首次写入请传 expected_revision=0（注意这是笔记 revision，不是事件 seq）。",
+            status.limit_bytes,
+        );
+    }
+    if !status.visible {
+        return format!(
+            "当前工作笔记已清空（最新 revision={}，已用 0/{} 字节）；再次写入请传 expected_revision={}（不要传 0，也不要传事件 seq）。",
+            status.revision, status.limit_bytes, status.revision,
+        );
+    }
+    if status.is_high_usage() {
+        let mut line = format!(
+            "当前工作笔记 revision={}，已用 {}/{} 字节（{}%，已超过 {}% 上限，继续 append 容易触发 note_oversize，建议优先用 upsert_section / remove_section / replace 整理精简；下次写入请传 expected_revision={}，注意这是笔记 revision，不是事件 seq）。",
+            status.revision,
+            status.bytes,
+            status.limit_bytes,
+            status.usage_percent,
+            NOTE_HIGH_USAGE_PERCENT,
+            status.revision,
+        );
+        if !status.sections.is_empty() {
+            line.push_str("当前各小节体积：");
+            line.push_str(&format_section_size_summary(&status.sections, 6));
+            line.push('。');
+        }
+        return line;
+    }
+    format!(
+        "当前工作笔记 revision={}，已用 {}/{} 字节（{}%）；下次写入请传 expected_revision={}（注意这是笔记 revision，不是事件 seq；若窗头快照版本号更旧，以这里的最新 revision 为准）。",
+        status.revision, status.bytes, status.limit_bytes, status.usage_percent, status.revision,
+    )
+}
+
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -410,6 +586,55 @@ mod tests {
         source.clear(1).unwrap();
         let second = MemoryNotesJournal::new(EntityId::new());
         assert_eq!(second.adopt_from(&source).unwrap(), None);
+    }
+
+    #[test]
+    fn notebook_status_and_section_sizes_cover_empty_cleared_and_high_usage() {
+        let empty = NotebookStatusSnapshot::from_head(None);
+        assert_eq!((empty.revision, empty.visible, empty.bytes, empty.usage_percent), (0, false, 0, 0));
+        assert!(!empty.is_high_usage());
+        let empty_reminder = crate::format_rollover_reminder(Some(&empty));
+        assert!(empty_reminder.contains("尚未建立工作笔记（revision=0"), "{empty_reminder}");
+
+        let scope = EntityId::new();
+        let cleared_rev = NoteRevision {
+            scope_id: scope,
+            revision: 4,
+            text: String::new(),
+            source: NoteSource::Reset,
+            written_at_ms: 1,
+            visible: false,
+        };
+        let cleared = NotebookStatusSnapshot::from_head(Some(&cleared_rev));
+        assert_eq!((cleared.revision, cleared.visible, cleared.bytes), (4, false, 0));
+        let cleared_line = format_notebook_status_line(&cleared);
+        assert!(cleared_line.contains("expected_revision=4"), "{cleared_line}");
+
+        let body = format!(
+            "前言概览\n\n## 小节一\n```md\n## 代码块内不算标题\n```\n正文\n\n## 大体积归档\n{}",
+            "记录".repeat(2200),
+        );
+        assert!(body.len() > (MAX_NOTE_BYTES * 3) / 4 && body.len() <= MAX_NOTE_BYTES);
+        let rev12 = NoteRevision {
+            scope_id: scope,
+            revision: 12,
+            text: body.clone(),
+            source: NoteSource::Tool,
+            written_at_ms: 2,
+            visible: true,
+        };
+        let high = NotebookStatusSnapshot::from_head(Some(&rev12));
+        assert!(high.is_high_usage());
+        assert_eq!(high.sections.len(), 3, "{:?}", high.sections);
+        assert_eq!(high.sections[0].section.as_deref(), Some("大体积归档"));
+        assert!(high.sections.iter().any(|s| s.section.is_none() && s.label == "(前言/无标题)"));
+        assert!(high.sections.iter().all(|s| s.label != "代码块内不算标题"));
+
+        let reminder = crate::format_rollover_reminder(Some(&high));
+        assert!(reminder.contains("revision=12"), "{reminder}");
+        assert!(reminder.contains(&format!("{}/{}", body.len(), MAX_NOTE_BYTES)), "{reminder}");
+        assert!(reminder.contains("75%") && reminder.contains("upsert_section"), "{reminder}");
+        assert!(reminder.contains("大体积归档"), "{reminder}");
     }
 }
 

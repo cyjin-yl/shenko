@@ -2605,6 +2605,30 @@ pub(super) fn append_step_context(
 
     prompt.finish_section("留意变动反馈", "Store · semantic_wait_receipt");
 
+    let notebook_status = shenko_context_policy::NotesJournal::head(
+        &shenko_context_policy::StoreNotesJournal::new(
+            Arc::clone(&state.store),
+            EntityId(state.head.branch_id.0),
+        ),
+    )
+    .ok()
+    .map(|head| shenko_context_policy::NotebookStatusSnapshot::from_head(head.as_ref()));
+
+    // Keep the live branch notebook revision and byte usage in the per-step
+    // dynamic tail (never mutating the sealed window prefix) whenever a note
+    // already exists on this branch and no rollover reminder is already
+    // carrying the same status line.
+    if state.pending_reminder.is_none()
+        && let Some(status) = notebook_status.as_ref().filter(|status| status.revision > 0)
+    {
+        prompt.text.push_str("\n\n[工作笔记状态] ");
+        prompt
+            .text
+            .push_str(&shenko_context_policy::format_notebook_status_line(status));
+        prompt.text.push('\n');
+    }
+    prompt.finish_section("工作笔记状态", "shenko-context-policy · StoreNotesJournal");
+
     // Once per committed window, when the observed pressure crosses the
     // installed notes strategy's own threshold. This is a capability
     // reminder, not a required procedure: it never cuts a window by itself.
@@ -2612,7 +2636,11 @@ pub(super) fn append_step_context(
     // prompt and the answer recorded at commit name the same fact.
     if state.pending_reminder.is_some() {
         prompt.text.push_str("\n\n");
-        prompt.text.push_str(shenko_context_policy::ROLLOVER_REMINDER);
+        prompt
+            .text
+            .push_str(&shenko_context_policy::format_rollover_reminder(
+                notebook_status.as_ref(),
+            ));
         prompt.text.push('\n');
     }
     prompt.finish_section("上下文提醒", "shenko-context-policy · ROLLOVER_REMINDER");

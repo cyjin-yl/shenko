@@ -86,6 +86,19 @@ struct ReminderThreshold {
 /// model's reasoning.
 pub const ROLLOVER_REMINDER: &str = "这轮对话快到自动切窗口的位置了。如果手头有重要的进展或约定，可以先用 context.notebook 的 upsert_section（按主题小节更新，不动其他小节）、append 或 replace 把要点记下来，最新一版会原样带进新窗口；想手动换新窗口可以用 rollover。更早的原话随时都能用 history.query 按 seq 或 event_id 翻回来。";
 
+/// Render the rollover reminder with the branch's live notebook status so the
+/// model sees the current `revision` and byte usage instead of relying on an
+/// older window-start snapshot or passing `expected_revision: 0`.
+pub fn format_rollover_reminder(status: Option<&crate::notes::NotebookStatusSnapshot>) -> String {
+    match status {
+        Some(snapshot) => format!(
+            "{ROLLOVER_REMINDER}\n{}",
+            crate::notes::format_notebook_status_line(snapshot),
+        ),
+        None => ROLLOVER_REMINDER.to_owned(),
+    }
+}
+
 /// Facts of one issued reminder, for honest reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RolloverReminder {
