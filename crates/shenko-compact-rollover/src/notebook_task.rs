@@ -1125,7 +1125,11 @@ mod tests {
         let handler = ContextNotebookHandler::new(
             Arc::clone(&store),
             Arc::clone(&journal) as Arc<dyn NotesJournal>,
-            Arc::new(PolicyRegistry::new()),
+            Arc::new(PolicyRegistry::with_ledger(
+                shenko_context_policy::WindowLedger::new(Arc::new(
+                    shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), scope),
+                )),
+            )),
         );
 
         // 1. Append triggering note_oversize reports both current and attempted section distributions.
