@@ -162,6 +162,7 @@ impl Store {
         if sources.is_empty() {
             return Ok(report);
         }
+        let _phase = crate::timing::Phase::new("inbox.archive_unwired");
         let sources_json = serde_json::to_string(&sources)?;
         let agent_str = agent_id.to_string();
         // Capture a fixed startup snapshot upper bound (`MAX(rowid)`) so live
@@ -200,8 +201,7 @@ impl Store {
     ) -> Result<(), ShenkoError> {
         struct ArchiveBatchOutcome {
             counts: BTreeMap<String, u64>,
-            selected: usize,
-            last_rowid: Option<i64>,
+            next_rowid: i64,
         }
 
         let mut cursor_rowid: i64 = 0;
@@ -212,6 +212,19 @@ impl Store {
                     || -> anyhow::Result<ArchiveBatchOutcome> {
                         let mut conn = self.ledger.conn.lock();
                         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        // LIMIT 只约束命中数。每个来源按索引取一页，最早的页尾给出
+                        // 本次许可内要核对的上界。所有来源都不足一页时才扫到快照末尾。
+                        let through: i64 = tx.query_row(
+                            "SELECT COALESCE(MIN((
+                                 SELECT i.rowid FROM inbox_events i INDEXED BY inbox_channel_source
+                                 WHERE i.agent_id=?1 AND i.source=s.value
+                                   AND i.kind IN ('message','media_priority')
+                                   AND i.rowid > ?3 AND i.rowid <= ?4
+                                 ORDER BY i.rowid LIMIT 1 OFFSET ?5
+                             )), ?4) FROM json_each(?2) s",
+                            params![agent_str, sources_json, cursor_rowid, max_rowid, batch_size as i64 - 1],
+                            |row| row.get(0),
+                        )?;
                         let mut stmt = tx.prepare_cached(
                             "WITH RECURSIVE lineage(branch_id, depth) AS (
                                  SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
@@ -222,7 +235,7 @@ impl Store {
                                  WHERE l.depth < (SELECT COUNT(*) FROM subject_branch_forks)
                              )
                              SELECT i.rowid, i.event_id, i.source
-                             FROM inbox_events i
+                             FROM inbox_events i INDEXED BY inbox_channel_source
                              WHERE i.agent_id=?1
                                AND i.rowid > ?3
                                AND i.rowid <= ?4
@@ -263,7 +276,7 @@ impl Store {
                                     agent_str,
                                     sources_json,
                                     cursor_rowid,
-                                    max_rowid,
+                                    through,
                                     batch_size as i64,
                                 ],
                                 |row| {
@@ -276,13 +289,15 @@ impl Store {
                             )?
                             .collect::<rusqlite::Result<Vec<_>>>()?;
                         drop(stmt);
-                        let selected = rows.len();
-                        let last_rowid = rows.last().map(|(rowid, _, _)| *rowid);
+                        // 满批时后面可能还有其他来源的命中。未满批（包括空批）才可越过整页。
+                        let next_rowid = match rows.last() {
+                            Some((rowid, _, _)) if rows.len() == batch_size => *rowid,
+                            _ => through,
+                        };
                         if rows.is_empty() {
                             return Ok(ArchiveBatchOutcome {
                                 counts: BTreeMap::new(),
-                                selected: 0,
-                                last_rowid: None,
+                                next_rowid,
                             });
                         }
                         let seq = self.ledger.allocate_seq(&tx)?;
@@ -320,16 +335,13 @@ impl Store {
                         tx.commit()?;
                         Ok(ArchiveBatchOutcome {
                             counts,
-                            selected,
-                            last_rowid,
+                            next_rowid,
                         })
                     },
                     |error| error.is::<rusqlite::Error>(),
                 )
                 .map_err(|error| ShenkoError::storage(format!("{error:#}")))?;
-            let Some(next_rowid) = outcome.last_rowid else {
-                break;
-            };
+            let next_rowid = outcome.next_rowid;
             if next_rowid <= cursor_rowid {
                 return Err(ShenkoError::storage(format!(
                     "unwired inbox archive cursor failed to advance past rowid {cursor_rowid}"
@@ -344,7 +356,7 @@ impl Store {
                     *report.per_source.entry(source).or_insert(0) += count;
                 }
             }
-            if outcome.selected < batch_size || cursor_rowid >= max_rowid {
+            if cursor_rowid >= max_rowid {
                 break;
             }
         }
@@ -750,6 +762,53 @@ mod tests {
 
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn archive_seeks_unwired_pages_and_keeps_nearest_branch_dispositions() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("store.db"), dir.path().join("cas"))?;
+        let agent = init_subject(&store);
+        let settled = admit_message(&store, agent, "a", "settled on parent");
+        let overridden = admit_message(&store, agent, "a", "settled here");
+        let deferred = admit_message(&store, agent, "b", "deferred here");
+        let sibling = admit_message(&store, agent, "a", "only settled elsewhere");
+        let tail = admit_message(&store, agent, "b", "tail");
+        {
+            let conn = store.ledger.conn.lock();
+            let (branch, step): (String, String) = conn.query_row(
+                "SELECT branch_id, next_step_id FROM subject_branch_heads WHERE agent_id=?1",
+                [agent.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            conn.execute("INSERT INTO subject_branch_forks(branch_id, agent_id, parent_branch_id, data, created_commit_seq)
+                VALUES(?1,?2,'parent','{}',1)", params![branch, agent.to_string()])?;
+            let done = r#"{"disposition":"accepted"}"#;
+            for (event, on_branch, disposition) in [
+                (settled, "parent", done),
+                (overridden, "parent", r#""deferred""#),
+                (overridden, branch.as_str(), done),
+                (deferred, "parent", done),
+                (deferred, branch.as_str(), r#"{"disposition":"deferred"}"#),
+                (sibling, "sibling", done),
+            ] {
+                conn.execute("INSERT INTO subject_event_dispositions(branch_id,event_id,step_id,disposition,commit_seq)
+                    VALUES(?1,?2,?3,?4,1)", params![on_branch, event.to_string(), step, disposition])?;
+            }
+            conn.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+                INSERT INTO inbox_events(event_id,agent_id,kind,source,data)
+                SELECT i,?1,'message','wired','{}' FROM n", [agent.to_string()])?;
+            // 允许处理目标渠道的几行，但不能逐行扫描仍在线的渠道。
+            conn.progress_handler(10_000, Some(|| true));
+        }
+        let result = store.archive_unwired_channel_inbox(agent, &["a", "b"], 2);
+        store.ledger.conn.lock().progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(result?.archived, 3);
+        let rows = store.archived_unwired_inbox_events(agent, None, 8)?;
+        for expected in [deferred, sibling, tail] {
+            assert!(rows.iter().any(|row| row.event_id == expected));
+        }
+        assert_eq!(store.archive_unwired_channel_inbox(agent, &["a", "b"], 2)?.archived, 0);
+        Ok(())
     }
 
     #[test]
