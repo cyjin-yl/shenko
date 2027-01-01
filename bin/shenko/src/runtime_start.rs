@@ -777,7 +777,25 @@ async fn run_deterministic_ui(
         .with_owner(owner)
         .with_inference_status(model_profile.model, model_profile.configured);
     let live = ui.ws_state().live;
-    live.set_subject_blocked(Some(reason));
+    let initial_blocked = if !model_profile.configured {
+        let mut blocked = shenko_ui::ws::SubjectBlockedState::new(
+            "model_unconfigured",
+            "warning",
+            "还没配置可用模型，暂时没法回复；新消息会先收好，配好模型就能开始。",
+        );
+        blocked.auto_resume = false;
+        blocked
+    } else if let Some(facts) = model_health.refusal(runtime_instance) {
+        crate::runtime_subject::model_blocked_state(&facts, None, None, None, None, None)
+    } else {
+        shenko_ui::ws::SubjectBlockedState::new(
+            "model_unavailable",
+            "warning",
+            "还没确认当前模型可用，暂时没法回复；新消息照常收着，确认可用后会自动接着处理。",
+        )
+    };
+    tracing::info!(%reason, kind = %initial_blocked.kind, "starting recovery-only UI");
+    live.set_subject_blocked_state(Some(initial_blocked));
     println!("Shenko UI: http://{}", ui.bind);
     println!("  Subject: capacity blocked; durable input and recovery remain available");
     let restored = async {
