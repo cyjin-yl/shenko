@@ -53,6 +53,12 @@ pub(crate) const RETIRED_PLUGIN_COGNITION_DIGESTS: &[(&str, &str, &str)] = &[
         "0.1.0",
         "blake3:9131d48371a731f16b0b2c9693e94091cb18d71ce761924991171cf8586537a6",
     ),
+    // shenko-constitution 0.2.0 chapter 5 (upgraded to 0.2.1 with DM debrief cross-room boundary)
+    (
+        "constitution.05-principals-and-rooms",
+        "0.2.0",
+        "blake3:dbe9b61f98e4e69405bd9863ff566909cd782fbedb1454d05a903ac64cc437f8",
+    ),
     // values-compass 0.1.0 room-boundaries
     (
         "awareness.room-boundaries",
@@ -946,7 +952,7 @@ mod seed_upgrade_tests {
             .into_iter()
             .find(|u| u.unit_id == "awareness.reading-the-room")
             .expect("legacy directory must auto-install awareness.reading-the-room");
-        assert_eq!(installed.revision, "0.1.0");
+        assert_eq!(installed.revision, "0.2.0");
         assert!(installed.enabled);
 
         // Manually disabling it must survive subsequent restarts.
@@ -960,9 +966,57 @@ mod seed_upgrade_tests {
             .unwrap();
         assert!(!disabled.enabled);
 
+        // Retired unmodified 0.1.0 seed auto-upgrades to 0.2.0 while preserving
+        // a disabled local choice; a user-edited 0.1.0 stays untouched.
+        let mut retired_010 = shenko_awareness_core::parse_cognition_entry(
+            include_str!("../../../crates/shenko-awareness-core/retired-seeds/reading-the-room-0.1.0.txt"),
+            std::path::Path::new("seed-awareness/reading-the-room/AWARENESS.md"),
+        )
+        .unwrap();
+        retired_010.enabled = false;
+        let retired_dir = dir.join("retired-010");
+        std::fs::create_dir_all(&retired_dir).unwrap();
+        let rs = Arc::new(shenko_store::Store::open(retired_dir.join("shenko.db"), retired_dir.join("cas")).unwrap());
+        let rn = Arc::new(parking_lot::Mutex::new(crate::node_sync::open_node(&retired_dir, &rs).unwrap()));
+        let rc = shenko_awareness_core::CognitionCatalog::new(Arc::clone(&rn));
+        let rr = shenko_awareness_core::cognition_package_root(&retired_dir);
+        rc.install(&retired_010, &rr).unwrap();
+        install_seed_packages(&rc, &rr).unwrap();
+        let upgraded = rc
+            .units()
+            .unwrap()
+            .into_iter()
+            .find(|u| u.unit_id == "awareness.reading-the-room")
+            .unwrap();
+        assert_eq!(upgraded.revision, "0.2.0");
+        assert!(!upgraded.enabled, "auto-upgrade from retired 0.1.0 must preserve disabled choice");
+
+        let custom_010 = shenko_awareness_core::parse_cognition_entry(
+            "---\nid: awareness.reading-the-room\nversion: 0.1.0\nkind: awareness\ncapability_card: 本地定制版 0.1.0\n---\n本地修订的正文。\n",
+            std::path::Path::new("seed-awareness/reading-the-room/AWARENESS.md"),
+        )
+        .unwrap();
+        let custom_010_digest = custom_010.export().unwrap().1.0;
+        let custom_010_dir = dir.join("custom-010");
+        std::fs::create_dir_all(&custom_010_dir).unwrap();
+        let cs = Arc::new(shenko_store::Store::open(custom_010_dir.join("shenko.db"), custom_010_dir.join("cas")).unwrap());
+        let cn = Arc::new(parking_lot::Mutex::new(crate::node_sync::open_node(&custom_010_dir, &cs).unwrap()));
+        let cc = shenko_awareness_core::CognitionCatalog::new(Arc::clone(&cn));
+        let cr = shenko_awareness_core::cognition_package_root(&custom_010_dir);
+        cc.install(&custom_010, &cr).unwrap();
+        install_seed_packages(&cc, &cr).unwrap();
+        let kept_010 = cc
+            .units()
+            .unwrap()
+            .into_iter()
+            .find(|u| u.unit_id == "awareness.reading-the-room")
+            .unwrap();
+        assert_eq!(kept_010.revision, "0.1.0");
+        assert_eq!(kept_010.artifact_digest, custom_010_digest);
+
         // Locally revising the unit must not be overwritten on restart.
         let mut custom = shenko_awareness_core::parse_cognition_entry(
-            "---\nid: awareness.reading-the-room\nversion: 0.1.1\nkind: awareness\ncapability_card: 本地定制版听懂话里的梗\n---\n本地修订的正文。\n",
+            "---\nid: awareness.reading-the-room\nversion: 0.2.1\nkind: awareness\ncapability_card: 本地定制版听懂话里的梗\n---\n本地修订的正文。\n",
             std::path::Path::new("seed-awareness/reading-the-room/AWARENESS.md"),
         )
         .unwrap();
@@ -976,7 +1030,7 @@ mod seed_upgrade_tests {
             .into_iter()
             .find(|u| u.unit_id == "awareness.reading-the-room")
             .unwrap();
-        assert_eq!(preserved.revision, "0.1.1");
+        assert_eq!(preserved.revision, "0.2.1");
         assert_eq!(preserved.artifact_digest, custom_digest);
         assert!(!preserved.enabled);
 

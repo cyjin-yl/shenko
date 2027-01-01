@@ -837,6 +837,13 @@ mod tests {
         Ok(pack_dir)
     }
 
+    fn bundled_constitution_chapter_revision(unit_id: &str) -> &'static str {
+        match unit_id {
+            "constitution.05-principals-and-rooms" => "0.2.1",
+            _ => "0.2.0",
+        }
+    }
+
     fn write_old_constitution_0_1_0_pack(root: &Path) -> Result<PathBuf> {
         write_synthetic_constitution_pack(root, "0.1.0")
     }
@@ -863,19 +870,20 @@ mod tests {
         };
         assert_eq!(old_digests.len(), 8);
 
-        // Restart runs install_default_plugins: upgrades enabled 0.1.0 -> bundled 0.2.0.
+        // Restart runs install_default_plugins: upgrades enabled 0.1.0 -> bundled 0.2.1.
         let upgraded = install_default_plugins(&dir, &store)?;
         assert_eq!(upgraded, vec!["shenko-constitution".to_string()]);
         let node = Arc::new(Mutex::new(crate::node_sync::open_node(&dir, &store)?));
-        assert_eq!(package::installed_package(&node.lock(), "shenko-constitution")?.package.manifest.version, "0.2.0");
+        assert_eq!(package::installed_package(&node.lock(), "shenko-constitution")?.package.manifest.version, "0.2.1");
         let catalog = CognitionCatalog::new(Arc::clone(&node));
         for (unit_id, old_digest) in &old_digests {
+            let expected_rev = bundled_constitution_chapter_revision(unit_id);
             let unit = catalog
                 .units()?
                 .into_iter()
                 .find(|u| u.unit_id == *unit_id)
                 .expect("upgraded chapter present");
-            assert_eq!(unit.revision, "0.2.0", "{unit_id} should upgrade to 0.2.0");
+            assert_eq!(unit.revision, expected_rev, "{unit_id} should upgrade to {expected_rev}");
             assert!(unit.enabled, "{unit_id} should stay enabled");
             assert_ne!(unit.artifact_digest, *old_digest);
             assert!(
@@ -884,11 +892,11 @@ mod tests {
                     .any(|s| s.revision == "0.1.0" && s.artifact_digest == *old_digest),
                 "{unit_id} supersedes must reference prior 0.1.0 digest"
             );
-            let read = catalog.read(unit_id, "0.2.0")?;
-            assert!(!read.body.contains("Pack 0.1.0 body"), "{unit_id} body must reflect 0.2.0 content");
+            let read = catalog.read(unit_id, expected_rev)?;
+            assert!(!read.body.contains("Pack 0.1.0 body"), "{unit_id} body must reflect {expected_rev} content");
         }
 
-        // Subsequent restart at 0.2.0 is a clean no-op.
+        // Subsequent restart at current bundled version is a clean no-op.
         drop(catalog);
         drop(node);
         assert!(install_default_plugins(&dir, &store)?.is_empty());
@@ -972,7 +980,7 @@ mod tests {
         assert!(!ch8.enabled, "manually disabled chapter must remain disabled after upgrade");
         assert!(ch8.supersedes.iter().any(|s| s.revision == "0.1.0" && s.artifact_digest == ch8_old_digest));
 
-        // Remaining 6 unmodified chapters upgrade to 0.2.0 and remain enabled.
+        // Remaining 6 unmodified chapters upgrade to their bundled revisions and remain enabled.
         for unit_id in [
             "constitution.01-overview-and-hierarchy",
             "constitution.02-being-broadly-safe",
@@ -981,8 +989,9 @@ mod tests {
             "constitution.06-being-genuinely-helpful",
             "constitution.07-agency-tools-memory-and-rsi",
         ] {
+            let expected_rev = bundled_constitution_chapter_revision(unit_id);
             let unit = &units[unit_id];
-            assert_eq!(unit.revision, "0.2.0", "{unit_id} should upgrade to 0.2.0");
+            assert_eq!(unit.revision, expected_rev, "{unit_id} should upgrade to {expected_rev}");
             assert!(unit.enabled, "{unit_id} should remain enabled");
         }
 
@@ -1223,8 +1232,9 @@ mod tests {
             if unit_id == "constitution.04-being-broadly-ethical-and-honest" {
                 assert_eq!(unit.artifact_digest, custom_digest);
             } else {
-                assert_eq!(unit.revision, "0.2.0");
-                assert_eq!(&unit.artifact_digest, expected_digest, "{unit_id} digest must match raw bundled 0.2.0 even with supersedes");
+                let expected_rev = bundled_constitution_chapter_revision(unit_id);
+                assert_eq!(unit.revision, expected_rev);
+                assert_eq!(&unit.artifact_digest, expected_digest, "{unit_id} digest must match raw bundled {expected_rev} even with supersedes");
                 assert!(!unit.supersedes.is_empty(), "{unit_id} should record supersedes provenance");
             }
         }
@@ -1350,8 +1360,8 @@ mod tests {
             "ch8 0.3.0 must supersede 0.2.0"
         );
 
-        // Remaining 6 unmodified chapters upgrade 0.1.0 -> 0.2.0 -> 0.3.0, stay enabled,
-        // retain all 3 versions, and supersede 0.2.0.
+        // Remaining 6 unmodified chapters upgrade 0.1.0 -> bundled -> 0.3.0, stay enabled,
+        // retain all 3 versions, and supersede the bundled revision.
         for unit_id in [
             "constitution.01-overview-and-hierarchy",
             "constitution.02-being-broadly-safe",
@@ -1360,17 +1370,18 @@ mod tests {
             "constitution.06-being-genuinely-helpful",
             "constitution.07-agency-tools-memory-and-rsi",
         ] {
+            let expected_mid = bundled_constitution_chapter_revision(unit_id);
             let unit = &after_030[unit_id];
-            assert_eq!(unit.revision, "0.3.0", "{unit_id} must upgrade from 0.2.0 to 0.3.0");
+            assert_eq!(unit.revision, "0.3.0", "{unit_id} must upgrade from {expected_mid} to 0.3.0");
             assert!(unit.enabled, "{unit_id} must stay enabled");
             assert!(
                 unit.supersedes
                     .iter()
-                    .any(|s| s.revision == "0.2.0" && s.artifact_digest == digests_020[unit_id]),
-                "{unit_id} 0.3.0 must record supersedes pointing to 0.2.0"
+                    .any(|s| s.revision == expected_mid && s.artifact_digest == digests_020[unit_id]),
+                "{unit_id} 0.3.0 must record supersedes pointing to {expected_mid}"
             );
             assert!(catalog.read(unit_id, "0.3.0")?.body.contains("Pack 0.3.0 body"));
-            assert!(catalog.versions(unit_id)?.len() >= 3, "{unit_id} must retain 0.1.0, 0.2.0, and 0.3.0");
+            assert!(catalog.versions(unit_id)?.len() >= 3, "{unit_id} must retain 0.1.0, {expected_mid}, and 0.3.0");
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1434,7 +1445,7 @@ mod tests {
         //    and preserve chapter 1 enabled=true and chapter 8 enabled=false.
         assert_eq!(install_default_plugins(&dir, &store)?, vec!["shenko-constitution".to_string()]);
         let node = Arc::new(Mutex::new(crate::node_sync::open_node(&dir, &store)?));
-        assert_eq!(package::installed_package(&node.lock(), "shenko-constitution")?.package.manifest.version, "0.2.0");
+        assert_eq!(package::installed_package(&node.lock(), "shenko-constitution")?.package.manifest.version, "0.2.1");
         let catalog = CognitionCatalog::new(Arc::clone(&node));
         let after_reupgrade: BTreeMap<String, _> = catalog
             .units()?

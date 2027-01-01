@@ -1256,6 +1256,10 @@ pub const CAP_SUBJECT_CONSTITUTION: &str = "cap.subject-constitution";
 /// Optional capability contract marking constitution chapters that stay pinned
 /// in full when constitution projection runs in `layered` mode.
 pub const CAP_SUBJECT_CONSTITUTION_PINNED: &str = "cap.subject-constitution.pinned";
+/// Optional capability contract marking an enabled cognition unit for stable
+/// pinned disclosure at the front of the bounded cognition index (ahead of the
+/// cyclic rotation window), while remaining pluggable, toggleable, and editable.
+pub const CAP_COGNITION_DISCLOSURE_PINNED: &str = "cap.cognition.disclosure.pinned";
 
 /// One enabled constitution chapter provided by an installed cognition unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -33,11 +33,11 @@ use shenko_node::{
 };
 use shenko_kernel::services::CognitionProjectionHandle;
 use shenko_types::cognition::{
-    CAP_ATTENTION_POLICY, CAP_CHILD_ROLE_FRAME, CAP_IDLE_PERCEPTION, CAP_SUBJECT_CONSTITUTION,
-    CAP_SUBJECT_CONSTITUTION_PINNED, CAP_SUBJECT_FRAME, CapabilityCandidate,
-    CognitionAdoptionProjection, CognitionCall, CognitionDependencyProjection,
-    CognitionMetapackageProjection, CognitionProjection, ConstitutionChapter, LIST_TOOL,
-    READ_TOOL, TOOL_VERSION,
+    CAP_ATTENTION_POLICY, CAP_CHILD_ROLE_FRAME, CAP_COGNITION_DISCLOSURE_PINNED,
+    CAP_IDLE_PERCEPTION, CAP_SUBJECT_CONSTITUTION, CAP_SUBJECT_CONSTITUTION_PINNED,
+    CAP_SUBJECT_FRAME, CapabilityCandidate, CognitionAdoptionProjection, CognitionCall,
+    CognitionDependencyProjection, CognitionMetapackageProjection, CognitionProjection,
+    ConstitutionChapter, LIST_TOOL, READ_TOOL, TOOL_VERSION,
 };
 use shenko_types::object::Digest;
 
@@ -452,6 +452,7 @@ pub const RETIRED_SEEDS: &[(&str, &str)] = &[
     ("awareness.own-time", "0.1.0"),
     ("awareness.rest", "0.1.0"),
     ("awareness.participation", "0.1.0"),
+    ("awareness.reading-the-room", "0.1.0"),
 ];
 
 pub fn is_retired_seed(unit: &CognitionUnit) -> bool {
@@ -476,6 +477,9 @@ pub fn is_retired_seed(unit: &CognitionUnit) -> bool {
         ("awareness.participation", "0.1.0") => {
             matches(include_bytes!("../retired-seeds/participation-0.1.0-spec57-4.txt"))
                 || matches(include_bytes!("../retired-seeds/participation-0.1.0.txt"))
+        }
+        ("awareness.reading-the-room", "0.1.0") => {
+            matches(include_bytes!("../retired-seeds/reading-the-room-0.1.0.txt"))
         }
         // 原有 child-frame 迁移淘汰了已无法执行的文本调用协议。
         _ => true,
@@ -564,13 +568,14 @@ pub fn seed_packages() -> Result<Vec<CognitionPackage>> {
 /// the subject's next step is built from, so it is a self-modification and
 /// leaves a reason-bearing attitude record
 /// (cognition-units spec §57.9).
-pub const HARNESS_READ_CAPABILITIES: [&str; 6] = [
+pub const HARNESS_READ_CAPABILITIES: [&str; 7] = [
     CAP_SUBJECT_FRAME,
     CAP_ATTENTION_POLICY,
     CAP_IDLE_PERCEPTION,
     CAP_CHILD_ROLE_FRAME,
     CAP_SUBJECT_CONSTITUTION,
     CAP_SUBJECT_CONSTITUTION_PINNED,
+    CAP_COGNITION_DISCLOSURE_PINNED,
 ];
 
 /// Whether a version's declarations name a contract the harness reads.
@@ -1112,29 +1117,88 @@ impl CognitionCatalog {
         const FOOTER_RESERVE: usize = 320;
         let budget = MAX_INDEX_BYTES.saturating_sub(FOOTER_RESERVE);
         let now = chrono::Utc::now();
+        let pinned_indices: Vec<usize> = cards
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, card)| is_disclosure_pinned(card).then_some(idx))
+            .collect();
+        let has_rotating = pinned_indices.len() < total;
+        // Reserve at most half the index budget for pinned units whenever
+        // non-pinned cards exist so the cyclic rotation pool can never starve.
+        let pinned_budget = if has_rotating { budget / 2 } else { budget };
         let mut lines: Vec<String> = Vec::new();
+        let mut included = vec![false; total];
         let mut used = 0_usize;
-        for card in cards.iter().cycle().skip(start).take(total) {
-            let line = card_line(card, call, now);
+        let mut pinned_shown = 0_usize;
+        if !pinned_indices.is_empty() {
+            let pinned_start = (rotation % pinned_indices.len() as u64) as usize;
+            for &idx in pinned_indices
+                .iter()
+                .cycle()
+                .skip(pinned_start)
+                .take(pinned_indices.len())
+            {
+                let full_line = card_line(&cards[idx], call, now);
+                let chosen = if used + full_line.len() < pinned_budget {
+                    Some(full_line)
+                } else if pinned_shown == 0 {
+                    let compact = compact_pinned_card_line(&cards[idx], call, now);
+                    (used + compact.len() < pinned_budget).then_some(compact)
+                } else {
+                    None
+                };
+                let Some(line) = chosen else {
+                    break;
+                };
+                used += line.len() + 1;
+                lines.push(line);
+                included[idx] = true;
+                pinned_shown += 1;
+            }
+        }
+        let mut rotating_indices: Vec<usize> = Vec::new();
+        for offset in 0..total {
+            let idx = (start + offset) % total;
+            if included[idx] {
+                continue;
+            }
+            let line = card_line(&cards[idx], call, now);
             if used + line.len() + 1 > budget {
                 break;
             }
-            used += line.len();
+            used += line.len() + 1;
             lines.push(line);
+            included[idx] = true;
+            rotating_indices.push(idx);
         }
+        let next_index = |rotating: &[usize]| -> usize {
+            if total == 0 {
+                0
+            } else if let Some(&last) = rotating.last() {
+                (last + 1) % total
+            } else {
+                start
+            }
+        };
         // A page past the end has no reader-independent continuation: the
         // footer only offers one when this reader can actually make the call.
-        let footer = |shown: usize| -> String {
+        let footer = |shown: usize, pinned_count: usize, next: usize| -> String {
+            let pinned_note = if pinned_count > 0 {
+                format!("，其中常驻 {pinned_count} 个")
+            } else {
+                String::new()
+            };
             if shown >= total {
-                return format!("（共 {total} 个单元，已全部显示；目录修订 {revision}；轮转 {rotation}，起点 {start}）\n");
+                return format!(
+                    "（共 {total} 个单元，已全部显示{pinned_note}；目录修订 {revision}；轮转 {rotation}，起点 {start}）\n"
+                );
             }
-            let next = if total == 0 { 0 } else { (start + shown) % total };
             match call.and_then(|call| list_op_for(call, next, MAX_PAGE_CARDS, revision)) {
                 Some(op) => format!(
-                    "（共 {total} 个单元，此处显示 {shown} 个；目录修订 {revision}；轮转 {rotation}，起点 {start}；其余按规范序号分页读取：{op}）\n"
+                    "（共 {total} 个单元，此处显示 {shown} 个{pinned_note}；目录修订 {revision}；轮转 {rotation}，起点 {start}；其余按规范序号分页读取：{op}）\n"
                 ),
                 None => format!(
-                    "（共 {total} 个单元，此处显示 {shown} 个；目录修订 {revision}；轮转 {rotation}，起点 {start}；其余本轮不可分页读取）\n"
+                    "（共 {total} 个单元，此处显示 {shown} 个{pinned_note}；目录修订 {revision}；轮转 {rotation}，起点 {start}；其余本轮不可分页读取）\n"
                 ),
             }
         };
@@ -1144,19 +1208,24 @@ impl CognitionCatalog {
             text.push_str(line);
             text.push('\n');
         }
-        text.push_str(&footer(shown));
+        text.push_str(&footer(shown, pinned_shown, next_index(&rotating_indices)));
         if text.len() > MAX_INDEX_BYTES {
             // The reserve is generous, but the bound is the contract: drop
             // whole cards until the text fits rather than truncating one.
             while text.len() > MAX_INDEX_BYTES && !lines.is_empty() {
                 lines.pop();
-                shown -= 1;
+                if !rotating_indices.is_empty() {
+                    rotating_indices.pop();
+                } else {
+                    pinned_shown = pinned_shown.saturating_sub(1);
+                }
+                shown = lines.len();
                 text.clear();
                 for line in &lines {
                     text.push_str(line);
                     text.push('\n');
                 }
-                text.push_str(&footer(shown));
+                text.push_str(&footer(shown, pinned_shown, next_index(&rotating_indices)));
             }
         }
         Ok(text)
@@ -1610,6 +1679,41 @@ pub fn list_op_for(
     Some(format!(
         "{address} {{\"start\":{start},\"count\":{count},\"catalog_revision\":{catalog_revision}}}"
     ))
+}
+
+fn is_disclosure_pinned(card: &CognitionCard) -> bool {
+    card.enabled == Some(true)
+        && card.provides.as_ref().is_some_and(|provides| {
+            provides
+                .iter()
+                .any(|name| name == CAP_COGNITION_DISCLOSURE_PINNED)
+        })
+}
+
+fn compact_pinned_card_line(
+    card: &CognitionCard,
+    call: Option<CognitionCall>,
+    now: DateTime<Utc>,
+) -> String {
+    let (compact_card, _) = truncate_utf8(card.capability_card.trim(), MAX_CARD_BYTES);
+    let mut line = format!(
+        "- {}@{} [{}] {}",
+        card.unit_id,
+        card.revision,
+        card.kind.as_str(),
+        compact_card
+    );
+    if card.state != CognitionState::Enabled {
+        line.push_str(&format!("（状态：{}）", card.state.as_str()));
+    }
+    if let Some(perception) = card.perception.as_ref() {
+        line.push_str(&format!("（{}）", perception.line(now)));
+    }
+    match call.and_then(|call| read_op_for(call, &card.unit_id, &card.revision)) {
+        Some(op) => line.push_str(&format!("。正文按需读取：{op}")),
+        None => line.push_str("。本轮没有读取正文的手段，这里只是已安装单元的名录"),
+    }
+    line
 }
 
 fn card_line(card: &CognitionCard, call: Option<CognitionCall>, now: DateTime<Utc>) -> String {
@@ -2275,9 +2379,20 @@ mod tests {
             .into_iter()
             .find(|unit| unit.unit_id == "awareness.reading-the-room")
             .expect("awareness.reading-the-room must be shipped in seed_packages()");
-        assert_eq!(pkg.revision, "0.1.0");
+        assert_eq!(pkg.revision, "0.2.0");
         assert_eq!(pkg.kind, UnitKind::Awareness);
         assert!(pkg.enabled);
+        assert!(
+            pkg.provides
+                .iter()
+                .any(|cap| cap == CAP_COGNITION_DISCLOSURE_PINNED),
+            "awareness.reading-the-room should declare {CAP_COGNITION_DISCLOSURE_PINNED}"
+        );
+        assert!(
+            pkg.capability_card.len() <= MAX_CARD_BYTES,
+            "capability_card ({} bytes) should stay within MAX_CARD_BYTES ({MAX_CARD_BYTES})",
+            pkg.capability_card.len()
+        );
         assert!(pkg.provenance_refs.iter().any(|p| p == "docs/specs/cognition-units.md#reading-the-room-20261229"));
         assert!(!pkg.capability_card.trim().is_empty());
         assert!(!pkg.cues.is_empty());
@@ -2300,7 +2415,96 @@ mod tests {
             .find(|unit| unit.unit_id == "awareness.reading-the-room")
             .expect("installed unit should be discoverable");
         assert!(installed.enabled);
-        assert_eq!(installed.revision, "0.1.0");
+        assert_eq!(installed.revision, "0.2.0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_disclosure_survives_rotation_respects_disable_and_never_starves_rotating_pool()
+    -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-pinned-disclosure-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let root = dir.join("cognition");
+        std::fs::create_dir_all(&root)?;
+        let node = Arc::new(Mutex::new(Node::open(&dir.join("node"))?));
+        let catalog = CognitionCatalog::new(node);
+
+        // Install a realistic 26-unit catalog (including pinned reading-the-room
+        // plus one custom plugin-agnostic pinned unit).
+        for pkg in seed_packages()? {
+            catalog.install(&pkg, &root)?;
+        }
+        for i in 0..11 {
+            let mut filler = package(&format!("test.filler.{i:02}"), UnitKind::Awareness);
+            filler.capability_card = format!("日常参考卡片第 {i:02} 号，用来模拟 26 单元轮转目录。");
+            catalog.install(&filler, &root)?;
+        }
+        assert!(catalog.cards()?.len() >= 26);
+
+        // Across every rotation step, pinned reading-the-room appears once at the
+        // front, strict MAX_INDEX_BYTES holds, and rotating cards still advance.
+        let mut rotating_seen = std::collections::HashSet::new();
+        for step in 0..30_u64 {
+            let text = catalog.disclosure_at(step)?;
+            assert!(text.len() <= MAX_INDEX_BYTES, "step {step} exceeded MAX_INDEX_BYTES: {}", text.len());
+            assert_eq!(
+                text.matches("- awareness.reading-the-room@0.2.0 ").count(),
+                1,
+                "step {step} must disclose pinned unit exactly once: {text}"
+            );
+            assert!(text.contains("其中常驻 1 个"), "step {step} footer missing pinned count: {text}");
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("- test.filler.")
+                    && let Some(id) = rest.split('@').next()
+                {
+                    rotating_seen.insert(id.to_owned());
+                }
+            }
+        }
+        assert_eq!(
+            rotating_seen.len(),
+            11,
+            "pinned disclosure must not starve rotating units; saw {rotating_seen:?}"
+        );
+
+        // Disabling the pinned unit removes it immediately from disclosure.
+        catalog.set_enabled("awareness.reading-the-room", false)?;
+        for step in [0_u64, 5, 17] {
+            let text = catalog.disclosure_at(step)?;
+            assert!(!text.contains("awareness.reading-the-room"), "disabled unit must not appear: {text}");
+            assert!(!text.contains("其中常驻"), "no pinned units should remain: {text}");
+        }
+
+        // Any other unit declaring the generic contract is pinned without
+        // hardcoding its unit_id; removing the declaration returns it to rotation.
+        let custom_pinned = parse_cognition_entry(
+            "---\nid: awareness.custom-pinned\nversion: 0.1.0\nkind: awareness\ncapability_card: 自定义常驻视角。\nprovides: [\"cap.cognition.disclosure.pinned\"]\n---\n自定义正文。\n",
+            Path::new("custom-pinned.md"),
+        )?;
+        catalog.install(&custom_pinned, &root)?;
+        for step in [0_u64, 7, 19] {
+            let text = catalog.disclosure_at(step)?;
+            assert!(text.contains("- awareness.custom-pinned@0.1.0 "), "custom pinned unit missing at step {step}");
+        }
+        let custom_unpinned = parse_cognition_entry(
+            "---\nid: awareness.custom-pinned\nversion: 0.2.0\nkind: awareness\ncapability_card: 取消常驻后的普通视角。\n---\n自定义正文 v2。\n",
+            Path::new("custom-pinned.md"),
+        )?;
+        catalog.install(&custom_unpinned, &root)?;
+        let mut absent_on_some_step = false;
+        for step in 0..26_u64 {
+            let text = catalog.disclosure_at(step)?;
+            assert!(!text.contains("其中常驻"));
+            if !text.contains("- awareness.custom-pinned@0.2.0 ") {
+                absent_on_some_step = true;
+                break;
+            }
+        }
+        assert!(absent_on_some_step, "removing pinned declaration must return unit to cyclic rotation");
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

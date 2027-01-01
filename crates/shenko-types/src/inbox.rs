@@ -71,6 +71,223 @@ impl InboxEvent {
     pub fn is_interactive(&self) -> bool {
         matches!(self.kind, InboxEventKind::Message | InboxEventKind::MediaPriority)
     }
+
+    /// Purely structural origin classification derived from ingress metadata
+    /// (`source`, `kind`, `reply_target`, `account`, platform `mentions`).
+    /// Never inspects message body text or keywords.
+    pub fn category(&self) -> InboxEventCategory {
+        let kind_str = match self.kind {
+            InboxEventKind::Message => "message",
+            InboxEventKind::TaskResult => "task_result",
+            InboxEventKind::MemoryResult => "memory_result",
+            InboxEventKind::SemanticWaitCheck => "semantic_wait_check",
+            InboxEventKind::SystemEvent => "system_event",
+            InboxEventKind::ArtifactChanged => "artifact_changed",
+            InboxEventKind::MediaRevision => "media_revision",
+            InboxEventKind::MediaStream => "media_stream",
+            InboxEventKind::MediaRecording => "media_recording",
+            InboxEventKind::MediaPriority => "media_priority",
+            InboxEventKind::SelfWake => "self_wake",
+        };
+        classify_inbox_event_parts(&self.source, kind_str, &self.payload)
+    }
+}
+
+/// Structural origin category of one inbox event for grouped projection and
+/// objective `dispose` receipt reporting. Derived strictly from platform/ingress
+/// metadata, never from message prose or keywords.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxEventCategory {
+    /// Direct console (`web_ui`) or one-to-one private conversation.
+    Direct {
+        conversation_key: String,
+        label: String,
+    },
+    /// Group conversation where platform-structured `mentions` explicitly hits self.
+    GroupMentionSelf {
+        conversation_key: String,
+        label: String,
+    },
+    /// Non-message / system / child-dialogue / unclassified event.
+    Other {
+        conversation_key: String,
+        label: String,
+    },
+    /// Group conversation without platform-structured `@self` mention.
+    GroupOther {
+        conversation_key: String,
+        label: String,
+    },
+}
+
+impl InboxEventCategory {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Direct { label, .. }
+            | Self::GroupMentionSelf { label, .. }
+            | Self::Other { label, .. }
+            | Self::GroupOther { label, .. } => label,
+        }
+    }
+
+    pub fn conversation_key(&self) -> &str {
+        match self {
+            Self::Direct { conversation_key, .. }
+            | Self::GroupMentionSelf { conversation_key, .. }
+            | Self::Other { conversation_key, .. }
+            | Self::GroupOther { conversation_key, .. } => conversation_key,
+        }
+    }
+}
+
+/// Whether platform-structured mention metadata explicitly targets this bot's
+/// own account (not `@all`, not another member, and not an echo of own output).
+pub fn payload_mentions_self(payload: &serde_json::Value) -> bool {
+    if payload
+        .pointer("/actor/own_account")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return false;
+    }
+    let segment_mentions_you = payload
+        .pointer("/content/segments")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|segments| {
+            segments.iter().any(|seg| {
+                seg.get("kind").and_then(serde_json::Value::as_str) == Some("mention")
+                    && seg.get("is_you").and_then(serde_json::Value::as_bool) == Some(true)
+            })
+        });
+    if segment_mentions_you {
+        return true;
+    }
+    let Some(mentions) = payload
+        .pointer("/content/mentions")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    if mentions.is_empty() {
+        return false;
+    }
+    let account = payload
+        .get("account")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            payload
+                .pointer("/reply_target/account")
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|acct| !acct.is_empty());
+    let own_id = account.and_then(|acct| {
+        acct.strip_prefix("qq:")
+            .or_else(|| acct.strip_prefix("qq_official:"))
+            .or_else(|| acct.strip_prefix("napcat:"))
+            .or_else(|| acct.strip_prefix("discord:"))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    });
+    mentions
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .any(|id| {
+            own_id.is_some_and(|own| id == own)
+                || account.is_some_and(|acct| id == acct)
+        })
+}
+
+/// Classify an inbox event from its stored `source`, serialized `kind` string,
+/// and `payload` JSON value.
+pub fn classify_inbox_event_parts(
+    source: &str,
+    kind: &str,
+    payload: &serde_json::Value,
+) -> InboxEventCategory {
+    if source == WEB_INPUT_SOURCE {
+        return InboxEventCategory::Direct {
+            conversation_key: WEB_INPUT_SOURCE.to_owned(),
+            label: "网页直聊".to_owned(),
+        };
+    }
+    if kind != "message" {
+        let label = match source {
+            CHILD_DIALOGUE_SOURCE => "子任务消息",
+            SUBJECT_WAKE_SOURCE => "系统提醒",
+            SUBJECT_ATTENTION_SOURCE => "注意力提醒",
+            _ => source,
+        };
+        return InboxEventCategory::Other {
+            conversation_key: format!("other:{source}:{kind}"),
+            label: label.to_owned(),
+        };
+    }
+    if let Some(reply_target) = payload.get("reply_target").and_then(serde_json::Value::as_object) {
+        let shape = reply_target.get("shape").and_then(serde_json::Value::as_str);
+        let rt_kind = reply_target.get("kind").and_then(serde_json::Value::as_str);
+        let rt_id = reply_target
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let rt_label = reply_target
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let is_direct = shape == Some("one_to_one")
+            || (shape.is_none()
+                && matches!(
+                    rt_kind,
+                    Some("private" | "c2c" | "dm" | "p2p" | "direct")
+                ));
+        if is_direct {
+            let label = rt_label
+                .map(str::to_owned)
+                .or_else(|| rt_id.map(|id| format!("私聊 {id}")))
+                .unwrap_or_else(|| source.to_owned());
+            return InboxEventCategory::Direct {
+                conversation_key: format!(
+                    "direct:{source}:{}:{}",
+                    rt_kind.unwrap_or("private"),
+                    rt_id.unwrap_or("")
+                ),
+                label,
+            };
+        }
+
+        let is_group = shape == Some("group")
+            || (shape.is_none()
+                && matches!(rt_kind, Some("group" | "channel" | "guild" | "thread")));
+        if is_group {
+            let label = rt_label
+                .map(str::to_owned)
+                .or_else(|| rt_id.map(|id| format!("群 {id}")))
+                .unwrap_or_else(|| format!("{source} 群聊"));
+            let conversation_key = format!(
+                "group:{source}:{}:{}",
+                rt_kind.unwrap_or("group"),
+                rt_id.unwrap_or("")
+            );
+            return if payload_mentions_self(payload) {
+                InboxEventCategory::GroupMentionSelf {
+                    conversation_key,
+                    label,
+                }
+            } else {
+                InboxEventCategory::GroupOther {
+                    conversation_key,
+                    label,
+                }
+            };
+        }
+    }
+    InboxEventCategory::Other {
+        conversation_key: format!("other:{source}"),
+        label: source.to_owned(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
