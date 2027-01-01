@@ -463,4 +463,38 @@ test('blocked banner humanizes model outages, deduplicates mirrored runtime erro
   }, beforeRetry);
   assert.equal(paused.kind, 'paused');
   assert.equal(paused.tone, 'neutral');
+
+  const pauseRequested = mod.describeBlockedBanner({
+    status: 'blocked',
+    blocked_state: {
+      kind: 'pause_requested',
+      severity: 'neutral',
+      summary: '已收到暂停请求，第 42 轮正停在重试边界，尚未完成持久暂停；新消息照常收着。',
+      pause_state: 'requested',
+    },
+  }, beforeRetry);
+  assert.equal(pauseRequested.kind, 'pause_requested');
+  assert.equal(pauseRequested.tone, 'neutral');
+  assert.notEqual(pauseRequested.statusLabel, paused.statusLabel);
+
+  const distinctSupervisorErr = mod.describeBlockedBanner({
+    status: 'blocked',
+    blocked_state: {
+      kind: 'step_incomplete',
+      severity: 'warning',
+      summary: '第 918 轮还没处理完，稍后会自动重试；新消息照常收着。',
+      step_no: 918,
+    },
+    recent_runtime_errors: [{
+      kind: 'subject_incarnation_blocked',
+      source_module: 'shenko::runtime_subject',
+      message: 'recovery_blocked: missing retry evidence',
+      step_no: 918,
+    }],
+  }, beforeRetry);
+  assert.equal(distinctSupervisorErr.kind, 'step_incomplete');
+  assert.equal(
+    distinctSupervisorErr.detailRows.some((row) => row.value.includes('recovery_blocked: missing retry evidence')),
+    true,
+  );
 });

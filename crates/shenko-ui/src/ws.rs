@@ -310,8 +310,8 @@ fn is_stream_retired_or_superseded(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubjectBlockedState {
     /// Machine category: `"model_unavailable"`, `"model_rejected"`,
-    /// `"model_unconfigured"`, `"paused"`, `"disk_low"`, `"step_incomplete"`,
-    /// or `"other"`.
+    /// `"model_unconfigured"`, `"paused"`, `"pause_requested"`, `"disk_low"`,
+    /// `"step_incomplete"`, or `"other"`.
     pub kind: String,
     /// Visual severity hint: `"warning"`, `"neutral"`, or `"error"`.
     pub severity: String,

@@ -317,7 +317,9 @@ pub(crate) async fn supervise(
             ..Default::default()
         });
         let pause = store.open_subject_quiesce(agent)?.map(|p| p.state);
-        let paused = pause.is_some();
+        let pause_open = pause.is_some();
+        let pause_confirmed = pause == Some(shenko_store::runtime_boundary::SubjectQuiesceState::Paused);
+        let pause_requested = pause == Some(shenko_store::runtime_boundary::SubjectQuiesceState::Requested);
         let (kind, severity, auto_resume, summary) = if missing_policy_revision.is_some() {
             (
                 "step_incomplete",
@@ -325,12 +327,19 @@ pub(crate) async fn supervise(
                 false,
                 format!("上下文策略配置不完整，第 {round} 轮暂时没法继续；调整配置后会自动恢复，新消息照常收着。"),
             )
-        } else if paused {
+        } else if pause_confirmed {
             (
                 "paused",
                 "neutral",
                 false,
                 format!("已手动暂停，第 {round} 轮暂时停在这里；新消息照常收着，恢复后会接着处理。"),
+            )
+        } else if pause_requested {
+            (
+                "pause_requested",
+                "neutral",
+                false,
+                format!("已收到暂停请求，第 {round} 轮正停在重试边界，尚未完成持久暂停；新消息照常收着。"),
             )
         } else {
             (
@@ -360,7 +369,7 @@ pub(crate) async fn supervise(
                 retry_delay = std::time::Duration::from_secs(1);
                 break;
             }
-            if missing_policy_revision.is_none() && !paused && tokio::time::Instant::now() >= deadline {
+            if missing_policy_revision.is_none() && !pause_open && tokio::time::Instant::now() >= deadline {
                 retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
                 break;
             }

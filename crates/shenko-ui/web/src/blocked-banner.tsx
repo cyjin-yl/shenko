@@ -11,6 +11,7 @@ export type BlockedKind =
   | 'model_rejected'
   | 'model_unconfigured'
   | 'paused'
+  | 'pause_requested'
   | 'disk_low'
   | 'step_incomplete'
   | 'other';
@@ -150,6 +151,7 @@ function normalizeKind(raw: string | undefined): BlockedKind | undefined {
     case 'model_rejected':
     case 'model_unconfigured':
     case 'paused':
+    case 'pause_requested':
     case 'disk_low':
     case 'step_incomplete':
     case 'other':
@@ -180,6 +182,7 @@ export function statusLabelForKind(kind: BlockedKind): string {
     case 'model_rejected': return t('status.modelRejected');
     case 'model_unconfigured': return t('status.modelUnconfigured');
     case 'paused': return t('status.paused');
+    case 'pause_requested': return t('status.pauseRequested');
     case 'disk_low': return t('status.diskLow');
     case 'step_incomplete': return t('status.recovering');
     default: return t('status.blocked');
@@ -257,7 +260,7 @@ export function describeBlockedBanner(
   }
 
   let tone: BlockedTone = 'warning';
-  if (kind === 'paused') {
+  if (kind === 'paused' || kind === 'pause_requested') {
     tone = 'neutral';
   } else if (kind === 'model_rejected' || kind === 'disk_low' || structured?.severity === 'error') {
     tone = 'error';
@@ -307,6 +310,10 @@ export function describeBlockedBanner(
       title = t('blocked.title.paused');
       summary = t('blocked.summary.paused');
       break;
+    case 'pause_requested':
+      title = t('blocked.title.pauseRequested');
+      summary = asString(structured?.summary) ?? t('blocked.summary.pauseRequested');
+      break;
     case 'disk_low': {
       title = t('blocked.title.diskLow');
       const free = asNonNegativeInt(structured?.free_mib);
@@ -330,23 +337,24 @@ export function describeBlockedBanner(
     }
   }
 
-  // Deduplicate recent_runtime_errors: if the latest runtime error is just a
-  // journal mirror of the same subject_incarnation_blocked state, do not repeat
-  // its prose; keep only its structured metadata in the folded details drawer.
+  // Deduplicate recent_runtime_errors: suppress only matching prose or
+  // confirmed model-gate mirror records so distinct supervisor failures (such
+  // as retry-evidence mismatches on step_incomplete) remain visible in Details.
   let distinctErrorText: string | undefined;
   if (latestErr !== undefined) {
     const rawBlock = selfInfo?.blocked_reason ?? structured?.summary ?? '';
-    const isIncarnationMirror = latestErrKind === 'subject_incarnation_blocked'
-      && (kind !== 'other' || (latestErrRawMessage !== undefined
-        && normalizeForDedup(latestErrRawMessage) === normalizeForDedup(rawBlock)));
+    const isModelGateMirror = latestErrKind === 'subject_incarnation_blocked'
+      && (isEligibilityObject(latestErrExtra?.model_eligibility)
+        || (latestErrRawMessage !== undefined
+          && parseLegacyBlockedReason(latestErrRawMessage).isModelGateTemplate));
     const isSameProse = latestErrRawMessage !== undefined
       && rawBlock !== ''
       && normalizeForDedup(latestErrRawMessage) === normalizeForDedup(rawBlock);
-    if (!isIncarnationMirror && !isSameProse) {
+    if (!isModelGateMirror && !isSameProse) {
       const cleanedMessage = latestErrRawMessage
-        ? parseLegacyBlockedReason(latestErrRawMessage).cleanProse
+        ? (parseLegacyBlockedReason(latestErrRawMessage).cleanProse || latestErrRawMessage.trim())
         : typeof latestErr === 'string'
-          ? parseLegacyBlockedReason(latestErr).cleanProse
+          ? (parseLegacyBlockedReason(latestErr).cleanProse || latestErr.trim())
           : formatRuntimeErrorRow(latestErr as Record<string, unknown>);
       if (cleanedMessage && cleanedMessage !== summary) {
         distinctErrorText = cleanedMessage;
