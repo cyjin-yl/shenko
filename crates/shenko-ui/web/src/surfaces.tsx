@@ -16,6 +16,7 @@ import type {
 } from './projection';
 import { ConfigEntries } from './config-panel';
 import { InferenceEndpoints } from './inference-endpoints';
+import { describeBlockedBanner, formatSubjectStatus, isSelfBlocked } from './blocked-banner';
 import { TaskHierarchy, PendingDecisionBanner, type PendingDecisionNotice } from './inspector-trees';
 import { PlaygroundWidgets } from './playground-widgets';
 import type { DemoWidgetPreview, TrajectoryResponse } from './threads';
@@ -469,7 +470,8 @@ export function ConfigSurface({ node, projection, emit }: { node?: UiNode; proje
           ? (config.api_key_configured ? t('config.keyConfigured') : t('config.keyMissing'))
           : t('common.unknown');
   const unknownText = t('common.unknown');
-  const subjectStateValue = unknown(self?.status);
+  const blockedInfo = isSelfBlocked(self) ? describeBlockedBanner(self) : undefined;
+  const subjectStateValue = formatSubjectStatus(self, self?.status) ?? unknownText;
   const commitValue = node.props.step ? t('config.commit', { step: node.props.step }) : t('config.noCommit');
   return (
     <Page title={t('config.title')} lead={t('config.lead')} hidden={node.props.hidden} className="config">
@@ -482,10 +484,10 @@ export function ConfigSurface({ node, projection, emit }: { node?: UiNode; proje
           <dt>{t('config.subjectState')}</dt>
           <dd className={subjectStateValue === unknownText ? 'is-muted' : undefined}>{subjectStateValue}</dd>
         </div>
-        {self?.blocked_reason && (
+        {blockedInfo && (
           <div className="inspector-kv-row">
-            <dt>{t('inspect.blockedTitle')}</dt>
-            <dd className="is-error">{self.blocked_reason}</dd>
+            <dt>{t('config.statusNote')}</dt>
+            <dd className={blockedInfo.tone === 'error' ? 'is-error' : undefined} title={blockedInfo.summary}>{blockedInfo.summary}</dd>
           </div>
         )}
         <div className="inspector-kv-row">
@@ -775,7 +777,7 @@ function PanelSectionBody({ name, node }: { name: string; node: UiNode }) {
   const self = node.props.self;
   const config = node.props.config;
   if (name === 'status') return <dl className="facts is-compact">
-    <Fact label={t('config.subjectState')} value={self?.status && self.status !== 'unknown' ? self.status : t('common.unknown')} />
+    <Fact label={t('config.subjectState')} value={formatSubjectStatus(self, self?.status) ?? t('common.unknown')} />
     <Fact label={t('config.transport')} value={connectionAnnouncement(node.props.connection)} />
     <Fact label={t('config.latestCommit')} value={node.props.step ? t('config.commit', { step: node.props.step }) : t('config.noCommit')} />
     <Fact label={t('config.clients')} value={typeof self?.connected_clients === 'number' ? String(self.connected_clients) : t('common.unknown')} />

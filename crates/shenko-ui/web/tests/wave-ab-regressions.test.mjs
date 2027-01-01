@@ -16,6 +16,7 @@ const compiled = await build({
       "export { findSupersededRootIds, registerTaskDetailRenderer, resolveTaskDetailRenderer } from './src/inspector-trees.tsx';",
       "export { buildProjection } from './src/projection.ts';",
       "export { initialState } from './src/live-state.ts';",
+      "export { describeBlockedBanner, formatSubjectStatus, parseLegacyBlockedReason } from './src/blocked-banner.tsx';",
     ].join('\n'),
     resolveDir: webRoot,
     sourcefile: 'wave-ab-consumer.mjs',
@@ -408,4 +409,92 @@ test('step inputs show the model-visible staged text and actor labels with histo
   assert.ok(html.includes('<span class="muted inspect-actor-tag">Group alias 小例</span>'), html);
   assert.ok(html.includes('<span class="muted inspect-actor-tag">Group 示例群</span>'), html);
   assert.ok(html.includes('历史记录正文'), html);
+});
+
+test('blocked banner humanizes model outages, deduplicates mirrored runtime errors, and folds diagnostics', () => {
+  const sampleReason = '模型缺少当前可用证据，不能发起新工作。仍接收消息，可用 CLI pause/resume。资格恢复后自动继续，只有既有 DispatchLost 债务可人工对账。步骤 918，修订 4，暂停请求 None，已观察到 0 次持久状态变化，十分钟复查 2 次。{"evidence_fresh":false,"evidence_present":false,"generation_blocked":false,"generation_failures":2,"half_open_until":null,"next_recovery_probe_after":"2027-01-01T11:44:54.229966391Z","retry_after":"2027-01-01T11:44:54.229966391Z"}';
+  const legacySelf = {
+    status: 'blocked',
+    blocked_reason: sampleReason,
+    control_reconciliations: 72,
+    recent_runtime_errors: [{
+      kind: 'subject_incarnation_blocked',
+      source_module: 'shenko::runtime_subject',
+      message: sampleReason.replace('十分钟复查 2 次', '十分钟复查 1 次'),
+      step_no: 918,
+    }],
+  };
+  const beforeRetry = Date.parse('2027-01-01T11:40:00Z');
+  const model = mod.describeBlockedBanner(legacySelf, beforeRetry);
+  assert.equal(model.kind, 'model_unavailable');
+  assert.equal(model.tone, 'warning');
+  assert.ok(!model.summary.includes('{') && !model.summary.includes('2027-01-01T'), model.summary);
+  assert.ok(!model.summary.includes('DispatchLost') && !model.summary.includes('CLI pause/resume'), model.summary);
+  assert.equal(model.detailRows.some((row) => row.value === 'subject_incarnation_blocked'), true);
+  assert.equal(model.detailRows.some((row) => row.value.includes('72')), true);
+  assert.equal(model.detailRows.some((row) => row.value.includes('模型缺少当前可用证据')), false);
+  assert.ok(model.eligibilityJson && model.eligibilityJson.includes('"generation_failures": 2'));
+
+  const statusLabel = mod.formatSubjectStatus(legacySelf, 'blocked');
+  assert.ok(statusLabel && statusLabel !== 'blocked', statusLabel);
+
+  const rejected = mod.describeBlockedBanner({
+    status: 'blocked',
+    blocked_state: {
+      kind: 'model_rejected',
+      severity: 'error',
+      summary: '模型接口拒绝了当前请求',
+      generation_blocked: true,
+    },
+    recent_runtime_errors: [{
+      kind: 'inference_rejected',
+      source_module: 'shenko_broker',
+      message: 'HTTP 401 Unauthorized',
+    }],
+  }, beforeRetry);
+  assert.equal(rejected.kind, 'model_rejected');
+  assert.equal(rejected.tone, 'error');
+  assert.equal(rejected.canOpenConfig, true);
+  assert.equal(rejected.detailRows.some((row) => row.value.includes('HTTP 401 Unauthorized')), true);
+
+  const paused = mod.describeBlockedBanner({
+    status: 'blocked',
+    blocked_state: { kind: 'paused', severity: 'neutral', summary: 'paused', pause_state: 'paused' },
+  }, beforeRetry);
+  assert.equal(paused.kind, 'paused');
+  assert.equal(paused.tone, 'neutral');
+
+  const pauseRequested = mod.describeBlockedBanner({
+    status: 'blocked',
+    blocked_state: {
+      kind: 'pause_requested',
+      severity: 'neutral',
+      summary: '已收到暂停请求，第 42 轮正停在重试边界，尚未完成持久暂停；新消息照常收着。',
+      pause_state: 'requested',
+    },
+  }, beforeRetry);
+  assert.equal(pauseRequested.kind, 'pause_requested');
+  assert.equal(pauseRequested.tone, 'neutral');
+  assert.notEqual(pauseRequested.statusLabel, paused.statusLabel);
+
+  const distinctSupervisorErr = mod.describeBlockedBanner({
+    status: 'blocked',
+    blocked_state: {
+      kind: 'step_incomplete',
+      severity: 'warning',
+      summary: '第 918 轮还没处理完，稍后会自动重试；新消息照常收着。',
+      step_no: 918,
+    },
+    recent_runtime_errors: [{
+      kind: 'subject_incarnation_blocked',
+      source_module: 'shenko::runtime_subject',
+      message: 'recovery_blocked: missing retry evidence',
+      step_no: 918,
+    }],
+  }, beforeRetry);
+  assert.equal(distinctSupervisorErr.kind, 'step_incomplete');
+  assert.equal(
+    distinctSupervisorErr.detailRows.some((row) => row.value.includes('recovery_blocked: missing retry evidence')),
+    true,
+  );
 });

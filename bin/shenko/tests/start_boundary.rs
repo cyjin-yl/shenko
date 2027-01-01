@@ -1070,8 +1070,12 @@ fn provider_refusal_isolates_the_subject_without_replaying_the_request() -> Resu
         thread::sleep(Duration::from_millis(250));
     }
     let denied = wait_for_self(&mut runtime, port, Duration::from_secs(5), Some("blocked"))?;
-    ensure!(denied["blocked_reason"].as_str().is_some_and(|reason|
-        reason.contains("\"generation_blocked\":true") && reason.contains("Requested")), "{denied}");
+    ensure!(
+        denied["blocked_state"]["generation_blocked"] == true
+            && denied["blocked_state"]["pause_state"] == "requested"
+            && denied["blocked_reason"].as_str().is_some_and(|reason| !reason.contains('{')),
+        "{denied}"
+    );
     ensure!(control(&data_dir, "resume", pause)?["state"] == "cancelled");
     #[cfg(target_os = "linux")]
     for task in fs::read_dir(format!("/proc/{}/task", runtime.0.id()))? {

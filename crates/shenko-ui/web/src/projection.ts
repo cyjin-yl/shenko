@@ -497,10 +497,31 @@ export interface ConfigEntryView {
   error?: string;
 }
 
+export interface SubjectBlockedStateView {
+  kind?: string;
+  severity?: string;
+  summary?: string;
+  ingress_available?: boolean;
+  auto_resume?: boolean;
+  retry_after?: string | null;
+  next_recovery_probe_after?: string | null;
+  generation_failures?: number | null;
+  generation_blocked?: boolean | null;
+  pause_state?: string | null;
+  step_no?: number | null;
+  record_revision?: number | null;
+  observed_changes?: number | null;
+  watchdog_checks?: number | null;
+  model_eligibility?: Record<string, unknown> | null;
+  free_mib?: number | null;
+  required_mib?: number | null;
+}
+
 export interface SelfView {
   status?: string;
   status_source?: string;
   blocked_reason?: string | null;
+  blocked_state?: SubjectBlockedStateView | null;
   model_configured?: boolean;
   auth_mode?: 'local_model' | 'api_key' | 'unconfigured' | 'unknown' | string;
   inference_capacity?: string;

@@ -33,7 +33,7 @@ import { Composer } from './composer';
 import { SubmissionHistory } from './submission-history';
 import { InspectorLayout } from './inspector-layout';
 import { useConversations } from './conversation-data';
-import { latestRuntimeError, formatRuntimeErrorRow } from './inspect-facets';
+import { BlockedBanner, formatSubjectStatus, isSelfBlocked } from './blocked-banner';
 
 export interface ProjectionRenderer {
   render(projection: UiProjection, dispatch: Dispatch): void;
@@ -200,23 +200,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
     projection.conversations_revision ?? 0,
   );
   const selfInfo = projection.self;
-  const recentSelfErrors = Array.isArray(selfInfo?.recent_runtime_errors) ? selfInfo.recent_runtime_errors : [];
-  const latestSelfError = latestRuntimeError(recentSelfErrors as Array<Record<string, unknown> | string>);
-  const latestSelfErrorText = latestSelfError !== undefined
-    ? formatRuntimeErrorRow(latestSelfError as Record<string, unknown> | string)
-    : undefined;
-  const blockedSummary = selfInfo?.blocked_reason || latestSelfErrorText || t('inspect.blockedDefault');
-  const blockedLatestErrorDetail = (
-    latestSelfErrorText
-    && latestSelfErrorText.trim() !== ''
-    && latestSelfErrorText.trim() !== blockedSummary.trim()
-  ) ? latestSelfErrorText : undefined;
-  const isBlocked = !demo && (
-    selfInfo?.status === 'blocked'
-    || Boolean(selfInfo?.blocked_reason)
-    || selfInfo?.model_configured === false
-  );
-  const pendingReconciliations = selfInfo?.control_reconciliations ?? 0;
+  const isBlocked = !demo && isSelfBlocked(selfInfo);
   const loadDemoTrajectory = React.useMemo(
     () => (demo && demoData ? (id: string) => Promise.resolve(demoData.trajectory(id)) : undefined),
     [demo, demoData],
@@ -306,6 +290,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
 
   // Text streams in many times a second and changes nothing up here.
   const { step, subject_status: subjectStatus, wrap } = timeline.props;
+  const statusLabel = formatSubjectStatus(demo ? undefined : selfInfo, subjectStatus as string);
   const pending = Boolean(pendingDecision);
   const topbar = React.useMemo(() => (
       <header className="topbar">
@@ -322,7 +307,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
             </span>
             <Attention
               step={step as number | null}
-              status={subjectStatus as string}
+              statusLabel={statusLabel}
               tasks={tasks}
               hasPendingDecision={pending}
             />
@@ -382,7 +367,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
           </div>
         </div>
       </header>
-  ), [name, demo, step, subjectStatus, tasks, pending, tab, openId, current, lenses, projection.connection, wrap, theme, emit]);
+  ), [name, demo, step, statusLabel, tasks, pending, tab, openId, current, lenses, projection.connection, wrap, theme, emit]);
 
   return (
     <div className="shell" data-source={projection.source} data-lens={openId ?? 'none'}>
@@ -438,25 +423,10 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
       >
         <main className="stream" id="main" data-tab={tab}>
           {isBlocked && (
-            <div className="blocked-banner" role="alert">
-              <div className="blocked-banner-head">
-                <strong>{t('inspect.blockedTitle')}</strong>
-                {pendingReconciliations > 0 && (
-                  <span className="blocked-banner-badge">
-                    {t('inspect.reconciliations', { count: pendingReconciliations })}
-                  </span>
-                )}
-              </div>
-              <p className="blocked-banner-body">
-                {blockedSummary}
-              </p>
-              {blockedLatestErrorDetail && (
-                <p className="blocked-banner-detail">
-                  <span className="blocked-banner-detail-label">{t('inspect.latestError')}</span>
-                  <span className="is-mono">{blockedLatestErrorDetail}</span>
-                </p>
-              )}
-            </div>
+            <BlockedBanner
+              selfInfo={selfInfo}
+              onOpenConfig={() => openLens(lenses.find((lens) => lens.id === 'config'))}
+            />
           )}
           {tab === 'files'
             ? <FilesView source={demoData?.files ?? liveFiles} recentHints={recentFileHints} openRequest={fileOpenRequest} />
@@ -573,9 +543,9 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
  * the last committed round, the reported status. Nothing is inferred; with no
  * facts the line says so.
  */
-function Attention({ step, status, tasks, hasPendingDecision }: {
+function Attention({ step, statusLabel, tasks, hasPendingDecision }: {
   step: number | null;
-  status: string;
+  statusLabel?: string;
   tasks: TaskSummary[];
   hasPendingDecision?: boolean;
 }) {
@@ -586,6 +556,6 @@ function Attention({ step, status, tasks, hasPendingDecision }: {
   else if (active.length > 1) facts.push(t('shell.activeMany', { count: active.length }));
   facts.push(step ? t('timeline.round', { step: step ?? 0 }) : t('shell.noSteps'));
   if (hasPendingDecision) facts.push(t('shell.pendingDecision'));
-  if (status && status !== 'unknown') facts.push(status);
+  if (statusLabel) facts.push(statusLabel);
   return <span className="attention">{facts.join(' · ')}</span>;
 }
