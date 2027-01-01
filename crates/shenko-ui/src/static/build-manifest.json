@@ -5,12 +5,12 @@
     "commit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
     "previous_reviewed_commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
-    "source_checkout": "/tmp/shenko-swarm/proto-ui",
+    "source_checkout": "/tmp/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/tmp/shenko-swarm/upstream-build.json",
-      "receipt_sha256": "f09df9964c291f3135c1f212753e59ab95bf7385e7a3f5cd8ffd6efeaebe9602"
+      "receipt_path": "/tmp/upstream-build.json",
+      "receipt_sha256": "9477a3e7a3baf7bfb41e8a706271c5d283135cc108ee01d6d6fea2acfe16fb57"
     }
   },
   "packages": [
@@ -318,7 +318,7 @@
   },
   "adoption": {
     "runtime": null,
-    "browser_inputs": 244,
+    "browser_inputs": 245,
     "compiled_runtime_inputs": [],
     "style_profile": "rhea (explicit); no Shadow split profile",
     "source_assets": [
@@ -345,28 +345,28 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/tmp/shenko-swarm/wt/sw3b/crates/shenko-ui/web",
-  "built_at": "2026-12-30T10:46:15.719Z",
+  "web_root": "/tmp/shenko-web-final/crates/shenko-ui/web",
+  "built_at": "2027-01-01T15:27:44.142Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 848420,
-      "sha256": "04fe649562fae9977790346b8ac809f2c96c0a10b05b96ba6ddf47983caf468b"
+      "bytes": 856407,
+      "sha256": "c631d98185a3c6118fdc984eee9968e4e3e9bd9a5c7c7e942ba30efdc2f2672c"
     },
-    "chunks/chunk-CDQYNJCZ.js": {
-      "bytes": 87043,
-      "sha256": "e92f631a51bb9a0347f8b8dca7151a98169b9132d7bec3fbca804c89773b743e"
+    "chunks/chunk-XSV7FPRR.js": {
+      "bytes": 94955,
+      "sha256": "5a90d88e3f730f68296ff5cfea6a414c442d06b05c85c59325de9a222b8fd644"
     },
-    "chunks/demo-controller-2ZD2IZBF.js": {
+    "chunks/demo-controller-TT6QL7LW.js": {
       "bytes": 32581,
-      "sha256": "e0dbde165eb04f9a51b9d1037cc238b0137010f35e8ee84752cf7fcfb0fe4021"
+      "sha256": "7f6f2a127c7bd6176fc5fb09e79b7e5ad1ae2023ed711d100fe06f8a8bdeeb34"
     },
     "app.css": {
-      "bytes": 118593,
-      "sha256": "c332cd8fa5ba04ec9ddfbc5610f67dbc85c1e4e4f5bfe63882a0a901423ad524"
+      "bytes": 123257,
+      "sha256": "6e46b781702912b0fb930c1dc72e50d4393e219040fba09bfc5a2b52f6e26b8c"
     },
     "proto-ui-style.css": {
       "bytes": 294,

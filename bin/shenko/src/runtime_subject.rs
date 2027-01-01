@@ -53,22 +53,37 @@ impl ModelGate {
                     Err(error) => return Err(error),
                 }
             }
-            let reason = format!("模型缺少当前可用证据，不能发起新工作。仍接收消息，可用 CLI pause/resume。资格恢复后自动继续，只有既有 DispatchLost 债务可人工对账。步骤 {}，修订 {}，暂停请求 {pause:?}，已观察到 {observed_changes} 次持久状态变化，十分钟复查 {checks} 次。{facts}", step.step_no, step.record_revision.0);
-            live.set_subject_blocked(Some(reason.clone()));
+            let blocked = model_blocked_state(
+                &facts,
+                Some(step.step_no),
+                Some(step.record_revision.0),
+                pause,
+                Some(observed_changes),
+                Some(checks),
+            );
+            let reason = blocked.summary.clone();
+            live.set_subject_blocked_state(Some(blocked));
             if entry && self.last_journal.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60)) {
                 self.last_journal = Some(now);
                 store.journal_runtime_error(agent, shenko_store::RuntimeErrorContext {
                     kind: "subject_incarnation_blocked".into(), source_module: module_path!().into(),
                     message: reason.clone(), step_no: Some(step.step_no),
-                    extra: serde_json::json!({"model_eligibility":facts,"step_id":step.step_id,"ingress_available":true}),
+                    extra: serde_json::json!({
+                        "model_eligibility": facts,
+                        "step_id": step.step_id,
+                        "ingress_available": true,
+                        "pause_state": pause.map(pause_state_label),
+                        "observed_changes": observed_changes,
+                        "watchdog_checks": checks,
+                    }),
                     ..Default::default()
                 });
             }
             if now >= diagnostic {
-                tracing::warn!(%agent, %reason, "model evidence still unavailable after ten minutes");
+                tracing::warn!(%agent, %reason, step_no = step.step_no, record_revision = step.record_revision.0, ?pause, observed_changes, checks, %facts, "model evidence still unavailable after ten minutes");
                 diagnostic = now + watchdog;
             } else if entry {
-                tracing::info!(%agent, %reason, "model evidence unavailable");
+                tracing::info!(%agent, %reason, step_no = step.step_no, record_revision = step.record_revision.0, ?pause, %facts, "model evidence unavailable");
             }
             entry = false;
             loop {
@@ -81,7 +96,7 @@ impl ModelGate {
                 };
                 check_writer(store)?;
                 if self.health.is_eligible(self.runtime) {
-                    live.set_subject_blocked(None);
+                    live.set_subject_blocked_state(None);
                     return Ok(());
                 }
                 let mut changed = false;
@@ -95,7 +110,7 @@ impl ModelGate {
                 }
                 if notified || changed || Instant::now() >= diagnostic {
                     let Some(next) = self.health.refusal(self.runtime) else {
-                        live.set_subject_blocked(None);
+                        live.set_subject_blocked_state(None);
                         return Ok(());
                     };
                     if next != facts || changed || Instant::now() >= diagnostic {
@@ -106,6 +121,73 @@ impl ModelGate {
             }
         }
     }
+}
+
+fn pause_state_label(pause: shenko_store::runtime_boundary::SubjectQuiesceState) -> &'static str {
+    use shenko_store::runtime_boundary::SubjectQuiesceState;
+    match pause {
+        SubjectQuiesceState::Requested => "requested",
+        SubjectQuiesceState::Paused => "paused",
+        SubjectQuiesceState::Cancelled => "cancelled",
+        SubjectQuiesceState::Resumed => "resumed",
+    }
+}
+
+pub(crate) fn model_blocked_state(
+    facts: &serde_json::Value,
+    step_no: Option<u64>,
+    record_revision: Option<u64>,
+    pause: Option<shenko_store::runtime_boundary::SubjectQuiesceState>,
+    observed_changes: Option<u64>,
+    watchdog_checks: Option<u64>,
+) -> shenko_ui::ws::SubjectBlockedState {
+    use shenko_store::runtime_boundary::SubjectQuiesceState;
+    let generation_blocked = facts["generation_blocked"].as_bool().unwrap_or(false);
+    let generation_failures = facts["generation_failures"].as_u64().unwrap_or(0);
+    let retry_after = facts["retry_after"].as_str().map(ToOwned::to_owned);
+    let next_recovery_probe_after = facts["next_recovery_probe_after"].as_str().map(ToOwned::to_owned);
+    let (kind, severity, auto_resume, summary) = if generation_blocked {
+        let text = if pause == Some(SubjectQuiesceState::Paused) {
+            "模型接口拒绝了当前请求，且已按要求停在安全边界。请检查模型配置或密钥；新消息照常收着。"
+        } else {
+            "模型接口拒绝了当前请求，暂时没法回复。请检查模型配置或密钥；新消息照常收着。"
+        };
+        ("model_rejected", "error", false, text.to_owned())
+    } else if pause == Some(SubjectQuiesceState::Paused) {
+        (
+            "paused",
+            "neutral",
+            false,
+            "已手动暂停，暂时不会发起新回复；新消息照常收着，恢复后会接着处理。".to_owned(),
+        )
+    } else if generation_failures > 0 {
+        (
+            "model_unavailable",
+            "warning",
+            true,
+            format!("模型刚连续失败 {generation_failures} 次，暂时没法回复；新消息照常收着，恢复后会自动接着处理。"),
+        )
+    } else {
+        (
+            "model_unavailable",
+            "warning",
+            true,
+            "还没确认当前模型可用，暂时没法回复；新消息照常收着，确认可用后会自动接着处理。".to_owned(),
+        )
+    };
+    let mut state = shenko_ui::ws::SubjectBlockedState::new(kind, severity, summary);
+    state.auto_resume = auto_resume;
+    state.retry_after = retry_after;
+    state.next_recovery_probe_after = next_recovery_probe_after;
+    state.generation_failures = Some(generation_failures);
+    state.generation_blocked = Some(generation_blocked);
+    state.pause_state = pause.map(|p| pause_state_label(p).to_owned());
+    state.step_no = step_no;
+    state.record_revision = record_revision;
+    state.observed_changes = observed_changes;
+    state.watchdog_checks = watchdog_checks;
+    state.model_eligibility = Some(facts.clone());
+    state
 }
 
 fn check_writer(store: &Store) -> Result<(), ShenkoError> {
@@ -166,13 +248,13 @@ pub(crate) async fn supervise(
     let mut retry_delay = std::time::Duration::from_secs(1);
     loop {
         if cancel.is_cancelled() { return Ok(()); }
-        crate::disk_room::wait(store.cas.base(), |reason| live.set_subject_blocked(reason),
+        crate::disk_room::wait(store.cas.base(), |state| live.set_subject_blocked_state(state),
             || check_writer(&store).map(|()| cancel.is_cancelled())).await?;
         gate.wait_until_eligible(&store, agent, &live, &cancel).await?;
         if cancel.is_cancelled() { return Ok(()); }
         let result = match make() {
             Ok(state) => {
-                live.set_subject_blocked(None);
+                live.set_subject_blocked_state(None);
                 let stop = cancel.clone();
                 let health = gate.health.clone();
                 let runtime = gate.runtime;
@@ -234,11 +316,37 @@ pub(crate) async fn supervise(
                 "step_id": step.step_id, "branch_id": step.branch_id, "cumulative_step_no": round}),
             ..Default::default()
         });
-        live.set_subject_blocked(Some(format!(
-            "第 {round} 轮（分支步骤 {}）未完成。新消息继续接收。", step.step_no
-        )));
+        let pause = store.open_subject_quiesce(agent)?.map(|p| p.state);
+        let paused = pause.is_some();
+        let (kind, severity, auto_resume, summary) = if missing_policy_revision.is_some() {
+            (
+                "step_incomplete",
+                "error",
+                false,
+                format!("上下文策略配置不完整，第 {round} 轮暂时没法继续；调整配置后会自动恢复，新消息照常收着。"),
+            )
+        } else if paused {
+            (
+                "paused",
+                "neutral",
+                false,
+                format!("已手动暂停，第 {round} 轮暂时停在这里；新消息照常收着，恢复后会接着处理。"),
+            )
+        } else {
+            (
+                "step_incomplete",
+                "warning",
+                true,
+                format!("第 {round} 轮还没处理完，稍后会自动重试；新消息照常收着。"),
+            )
+        };
+        let mut blocked = shenko_ui::ws::SubjectBlockedState::new(kind, severity, summary);
+        blocked.auto_resume = auto_resume;
+        blocked.pause_state = pause.map(|p| pause_state_label(p).to_owned());
+        blocked.step_no = Some(step.step_no);
+        blocked.record_revision = Some(step.record_revision.0);
+        live.set_subject_blocked_state(Some(blocked));
         let deadline = tokio::time::Instant::now() + retry_delay;
-        let paused = store.open_subject_quiesce(agent)?.is_some();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
