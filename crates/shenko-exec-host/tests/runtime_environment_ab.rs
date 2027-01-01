@@ -234,7 +234,7 @@ fn init_subject(store: &Store) -> Result<SubjectBranchHead, String> {
     store
         .initialize_identity(&DefaultIdentityPolicy::genesis(agent, None))
         .map_err(|e| e.to_string())?;
-    Ok(head)
+    Ok(store.load_subject(agent).map_err(|e| e.to_string())?.0)
 }
 
 fn install_microvm_plugin_fact(node: &mut Node, root: &std::path::Path) -> Result<(), String> {
