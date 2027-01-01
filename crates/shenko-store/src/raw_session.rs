@@ -2306,6 +2306,11 @@ impl Store {
                         if let Some(hint) = recent_reply_in_chat_hint_on(tx, head.agent_id, step.step_id, &targets)? {
                             receipt["recent_reply_in_chat"] = hint;
                         }
+                        if spec.disposition == shenko_types::subject::Disposition::Ignored
+                            && let Some(coverage) = batch_ignored_coverage_fact_on(tx, &targets)?
+                        {
+                            receipt["ignored_coverage"] = coverage;
+                        }
                         receipt
                     }
                     OutputAction::SemanticWait { change, quiet } => {
@@ -2628,6 +2633,126 @@ pub(crate) fn recent_reply_in_chat_hint_on(
     Ok(None)
 }
 
+/// Non-blocking objective composition fact for a batch `dispose(ignored)`
+/// receipt. Reports when one batch `ignored` covers direct/console events,
+/// platform-structured `@self` group mentions, or spans multiple conversations.
+/// Never rejects, blocks, or alters the committed disposition.
+pub(crate) fn batch_ignored_coverage_fact_on(
+    tx: &Transaction<'_>,
+    target_event_ids: &[EntityId],
+) -> Result<Option<serde_json::Value>, ShenkoError> {
+    if target_event_ids.len() <= 1 {
+        return Ok(None);
+    }
+    let mut direct_events = Vec::new();
+    let mut group_mention_self_events = Vec::new();
+    let mut group_other_count = 0usize;
+    let mut other_count = 0usize;
+    let mut conversations: Vec<String> = Vec::new();
+
+    for event_id in target_event_ids {
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT kind, source, data FROM inbox_events WHERE event_id=?1",
+                params![event_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let Some((kind, source, data_json)) = row else {
+            continue;
+        };
+        let payload = serde_json::from_str::<serde_json::Value>(&data_json)
+            .ok()
+            .and_then(|v| v.get("payload").cloned())
+            .unwrap_or(serde_json::Value::Null);
+        let category = shenko_types::inbox::classify_inbox_event_parts(&source, &kind, &payload);
+        let label = category.label().to_owned();
+        if !conversations.iter().any(|existing| existing == &label) {
+            conversations.push(label.clone());
+        }
+        let short_id = shenko_types::output::minimal_event_id_prefix(*event_id, target_event_ids);
+        match category {
+            shenko_types::inbox::InboxEventCategory::Direct { .. } => {
+                direct_events.push(serde_json::json!({
+                    "event_id": event_id,
+                    "short_id": short_id,
+                    "label": label,
+                }));
+            }
+            shenko_types::inbox::InboxEventCategory::GroupMentionSelf { .. } => {
+                group_mention_self_events.push(serde_json::json!({
+                    "event_id": event_id,
+                    "short_id": short_id,
+                    "label": label,
+                }));
+            }
+            shenko_types::inbox::InboxEventCategory::GroupOther { .. } => {
+                group_other_count += 1;
+            }
+            shenko_types::inbox::InboxEventCategory::Other { .. } => {
+                other_count += 1;
+            }
+        }
+    }
+
+    let direct_count = direct_events.len();
+    let group_mention_self_count = group_mention_self_events.len();
+    if direct_count == 0 && group_mention_self_count == 0 && conversations.len() <= 1 {
+        return Ok(None);
+    }
+
+    let format_refs = |items: &[serde_json::Value]| -> String {
+        items
+            .iter()
+            .filter_map(|item| {
+                let label = item.get("label")?.as_str()?;
+                let short_id = item.get("short_id")?.as_str()?;
+                Some(format!("{label}:{short_id}"))
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+
+    let mut highlights = Vec::new();
+    if direct_count > 0 {
+        highlights.push(format!(
+            "{direct_count} 条直聊/操作台消息（{}）",
+            format_refs(&direct_events)
+        ));
+    }
+    if group_mention_self_count > 0 {
+        highlights.push(format!(
+            "{group_mention_self_count} 条平台明确 @你的群聊消息（{}）",
+            format_refs(&group_mention_self_events)
+        ));
+    }
+    let note = if !highlights.is_empty() {
+        format!(
+            "本次批量 ignored 包含{}；此为客观构成事实，未拦截本次 dispose，如原意并非忽略仍可直接回应或跟进。",
+            highlights.join("、")
+        )
+    } else {
+        format!(
+            "本次批量 ignored 跨越 {} 个会话（{}），不含直聊或平台明确 @你的消息。",
+            conversations.len(),
+            conversations.join("、")
+        )
+    };
+
+    Ok(Some(serde_json::json!({
+        "total": target_event_ids.len(),
+        "direct_count": direct_count,
+        "group_mention_self_count": group_mention_self_count,
+        "group_other_count": group_other_count,
+        "other_count": other_count,
+        "direct_events": direct_events,
+        "group_mention_self_events": group_mention_self_events,
+        "conversations": conversations,
+        "note": note,
+    })))
+}
+
 fn identity_snapshot_json(profile: &shenko_types::identity::IdentityProfile) -> serde_json::Value {
     serde_json::json!({
         "revision": profile.revision,
@@ -2779,6 +2904,80 @@ mod pending_page_plan {
             assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[e1]).unwrap().is_none());
             tx.commit().unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_ignored_coverage_fact_reports_direct_and_self_mentions_without_blocking() {
+        use super::batch_ignored_coverage_fact_on;
+        use shenko_types::ids::EntityId;
+
+        let dir = std::env::temp_dir().join(format!("shenko-ignored-coverage-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent = EntityId::new();
+        let store = crate::Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap();
+        drop(store);
+        let mut conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+
+        let g1_a = EntityId::new();
+        let g1_b = EntityId::new();
+        let g1_mention_self = EntityId::new();
+        let g1_mention_all = EntityId::new();
+        let g2_a = EntityId::new();
+        let web_direct = EntityId::new();
+        let qq_dm = EntityId::new();
+
+        let insert = |conn: &rusqlite::Connection, id: EntityId, source: &str, payload: serde_json::Value| {
+            conn.execute(
+                "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at) VALUES(?1,?2,'message',?3,0,?4,datetime('now'))",
+                rusqlite::params![id.to_string(), agent.to_string(), source, serde_json::json!({"payload": payload}).to_string()],
+            ).unwrap();
+        };
+        let group_payload = |gid: &str, label: &str, mentions: serde_json::Value| serde_json::json!({
+            "account": "qq:10000",
+            "actor": {"platform_id": "20001", "own_account": false},
+            "content": {"text": "hello", "mentions": mentions},
+            "reply_target": {"kind": "group", "id": gid, "label": label, "account": "qq:10000", "shape": "group"},
+        });
+        insert(&conn, g1_a, "napcat", group_payload("8001", "群 8001", serde_json::json!([])));
+        insert(&conn, g1_b, "napcat", group_payload("8001", "群 8001", serde_json::json!(["20099"])));
+        insert(&conn, g1_mention_self, "napcat", group_payload("8001", "群 8001", serde_json::json!(["10000"])));
+        insert(&conn, g1_mention_all, "napcat", group_payload("8001", "群 8001", serde_json::json!(["all"])));
+        insert(&conn, g2_a, "napcat", group_payload("8002", "群 8002", serde_json::json!([])));
+        insert(&conn, web_direct, "web_ui", serde_json::json!({"content": "请看状态"}));
+        insert(&conn, qq_dm, "napcat", serde_json::json!({
+            "account": "qq:10000",
+            "actor": {"platform_id": "30001", "own_account": false},
+            "content": {"text": "私聊测试", "mentions": []},
+            "reply_target": {"kind": "private", "id": "30001", "label": "私聊 QQ 30001", "account": "qq:10000", "shape": "one_to_one"},
+        }));
+
+        let tx = conn.transaction().unwrap();
+        // Single-event ignored or single-group ordinary batch ignored -> None.
+        assert!(batch_ignored_coverage_fact_on(&tx, &[web_direct]).unwrap().is_none());
+        assert!(batch_ignored_coverage_fact_on(&tx, &[g1_a, g1_b, g1_mention_all]).unwrap().is_none());
+
+        // Cross-group ordinary batch ignored -> objective multi-conversation fact, zero direct/@self.
+        let cross_group = batch_ignored_coverage_fact_on(&tx, &[g1_a, g2_a]).unwrap().expect("cross-group coverage");
+        assert_eq!(cross_group["direct_count"], 0);
+        assert_eq!(cross_group["group_mention_self_count"], 0);
+        assert_eq!(cross_group["group_other_count"], 2);
+        assert!(cross_group["note"].as_str().unwrap_or_default().contains("跨越 2 个会话"));
+
+        // Mixed batch ignored sweeping web_ui + DM + @self + ordinary group -> highlights exact facts.
+        let mixed = batch_ignored_coverage_fact_on(
+            &tx,
+            &[g1_a, web_direct, g1_mention_self, qq_dm, g2_a],
+        )
+        .unwrap()
+        .expect("mixed coverage");
+        assert_eq!(mixed["total"], 5);
+        assert_eq!(mixed["direct_count"], 2);
+        assert_eq!(mixed["group_mention_self_count"], 1);
+        assert_eq!(mixed["group_other_count"], 2);
+        let note = mixed["note"].as_str().unwrap_or_default();
+        assert!(note.contains("2 条直聊/操作台消息") && note.contains("1 条平台明确 @你的群聊消息") && note.contains("未拦截"), "{note}");
+        tx.commit().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
