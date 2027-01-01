@@ -454,7 +454,7 @@ impl MemoryRecallHandler {
                         priority.push(entry.clone());
                     }
                 }
-                priority.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+                priority.sort_by_key(|entry| std::cmp::Reverse(entry.created_at_ms));
                 for entry in priority {
                     if recent.len() >= reserved_target {
                         break;
