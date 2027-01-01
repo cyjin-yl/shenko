@@ -58,6 +58,16 @@ pub const HOST_CLOCK_SOURCE: &str = "host:clock";
 /// The target that source observes.
 pub const HOST_CLOCK_TARGET: &str = "host.clock";
 
+/// The shipped perception unit about this host's runtime environment and sandbox boundaries.
+pub const RUNTIME_ENVIRONMENT: &str = "perception.runtime-environment";
+/// The source name that unit's runtime observer reports under.
+pub const RUNTIME_ENVIRONMENT_SOURCE: &str = "host:runtime_environment";
+/// The target that source observes.
+pub const RUNTIME_ENVIRONMENT_TARGET: &str = "host.runtime_environment";
+/// Optional environment variable providing a human-readable alias for the host
+/// running this Shenko process (never hardcoded in source).
+pub const HOST_ALIAS_ENV: &str = "SHENKO_HOST_ALIAS";
+
 /// The exact installed unit version an observation source speaks for.
 ///
 /// A source bound to one revision cannot answer for another: the revision and
@@ -1188,10 +1198,241 @@ fn build_host_clock(
     Ok(Arc::new(HostClockSource::new(Arc::clone(node), binding.clone())?))
 }
 
+/// Factual snapshot of the host runtime environment observed by
+/// [`RuntimeEnvironmentSource`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeEnvironmentSnapshot {
+    pub hostname: Option<String>,
+    pub host_alias: Option<String>,
+    pub microvm_plugin_installed: bool,
+}
+
+fn sanitize_host_label(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(truncate_utf8(&cleaned, MAX_NAME_BYTES).0)
+}
+
+/// Read the current process host's hostname dynamically without hardcoding any
+/// deployment-specific name. Returns `None` when unavailable.
+pub fn read_host_hostname() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        && let Some(name) = sanitize_host_label(&raw)
+    {
+        return Some(name);
+    }
+    #[cfg(unix)]
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname")
+        && let Some(name) = sanitize_host_label(&raw)
+    {
+        return Some(name);
+    }
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(raw) = std::env::var(key)
+            && let Some(name) = sanitize_host_label(&raw)
+        {
+            return Some(name);
+        }
+    }
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|raw| sanitize_host_label(&raw))
+}
+
+/// Render a concise, objective summary of the host runtime environment.
+pub fn render_runtime_environment_summary(snapshot: &RuntimeEnvironmentSnapshot) -> String {
+    let host_part = match (
+        snapshot.hostname.as_deref().and_then(sanitize_host_label),
+        snapshot.host_alias.as_deref().and_then(sanitize_host_label),
+    ) {
+        (Some(host), Some(alias)) if !host.eq_ignore_ascii_case(&alias) => {
+            format!("当前进程宿主机：{host}（别名：{alias}）。")
+        }
+        (Some(host), _) => format!("当前进程宿主机：{host}。"),
+        (None, Some(alias)) => format!("当前进程宿主机名未知（别名：{alias}）。"),
+        (None, None) => "当前进程宿主机名未知。".to_string(),
+    };
+    let sandbox_part = "bash 工具运行在隔离的 WASI /home 沙箱中，看不到宿主机文件系统（无法访问或删除宿主机绝对路径），也无直连外网。";
+    let mut summary = format!("{host_part}{sandbox_part}");
+    if snapshot.microvm_plugin_installed {
+        summary.push_str(
+            "microvm 插件管理的是独立子虚拟机（guest VM），与当前宿主机不是同一台机器；microvm.status 只列子虚拟机，不含当前宿主机。",
+        );
+    }
+    truncate_utf8(&summary, MAX_SUMMARY_BYTES).0
+}
+
+/// Model-facing transient contribution text for `perception.runtime-environment`.
+/// Exported so both the pluggable contribution plugin and real-model behavioral
+/// evaluation emit the exact same bytes.
+pub fn runtime_environment_contribution_text(summary: &str) -> String {
+    format!("[当前运行环境] {summary}")
+}
+
+fn has_enabled_microvm_plugin(facts: &[shenko_node::InstalledUnitFact]) -> bool {
+    facts.iter().any(|fact| {
+        if !fact.enabled {
+            return false;
+        }
+        fact.unit_id == "plugin.microvm"
+            || fact.unit_id.starts_with("plugin.microvm.")
+            || fact.descriptor.provides.iter().any(|cap| {
+                cap == "tool:microvm"
+                    || cap.starts_with("tool:microvm.")
+                    || cap.starts_with("microvm.")
+            })
+    })
+}
+
+fn configured_host_alias(facts: &[shenko_node::InstalledUnitFact]) -> Option<String> {
+    let from_unit = facts
+        .iter()
+        .find(|fact| fact.unit_id == RUNTIME_ENVIRONMENT)
+        .and_then(|fact| {
+            fact.descriptor
+                .config
+                .get("host_alias")
+                .or_else(|| fact.descriptor.config.pointer("/cognition/host_alias"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .and_then(sanitize_host_label);
+    from_unit.or_else(|| {
+        std::env::var(HOST_ALIAS_ENV)
+            .ok()
+            .and_then(|raw| sanitize_host_label(&raw))
+    })
+}
+
+/// The runtime source behind the shipped [`RUNTIME_ENVIRONMENT`] unit.
+///
+/// Observes this process's host identity (hostname + optional alias), the
+/// WASI `bash` sandbox boundary, and whether a `microvm`-class guest VM plugin
+/// is currently enabled in the Node authority. Unchanged observations reuse
+/// their previously archived record, preserving `observed_at` and digest.
+pub struct RuntimeEnvironmentSource {
+    node: Arc<Mutex<Node>>,
+    binding: PerceptionBinding,
+    hostname_override: Option<Option<String>>,
+    alias_override: Option<Option<String>>,
+    last: Mutex<Option<(String, PerceptionFact)>>,
+}
+
+impl RuntimeEnvironmentSource {
+    /// A source that speaks for one installed version of `perception.runtime-environment`.
+    pub fn new(node: Arc<Mutex<Node>>, binding: PerceptionBinding) -> Result<Self> {
+        ensure!(
+            binding.unit_id == RUNTIME_ENVIRONMENT,
+            "the runtime-environment source only speaks for '{RUNTIME_ENVIRONMENT}'"
+        );
+        Ok(Self {
+            node,
+            binding,
+            hostname_override: None,
+            alias_override: None,
+            last: Mutex::new(None),
+        })
+    }
+
+    /// Construct a source with an explicit host identity override (e.g. for
+    /// deterministic sandbox fixtures or explicit caller-supplied host labels).
+    pub fn with_host_identity(
+        node: Arc<Mutex<Node>>,
+        binding: PerceptionBinding,
+        hostname: Option<String>,
+        host_alias: Option<String>,
+    ) -> Result<Self> {
+        let mut source = Self::new(node, binding)?;
+        source.hostname_override = Some(hostname.and_then(|raw| sanitize_host_label(&raw)));
+        source.alias_override = Some(host_alias.and_then(|raw| sanitize_host_label(&raw)));
+        Ok(source)
+    }
+
+    pub fn observe_now(&self) -> Result<PerceptionFact> {
+        let mut node = self.node.lock();
+        let facts = node.installed_unit_facts()?;
+        let hostname = match &self.hostname_override {
+            Some(overridden) => overridden.clone(),
+            None => read_host_hostname(),
+        };
+        let host_alias = match &self.alias_override {
+            Some(overridden) => overridden.clone(),
+            None => configured_host_alias(&facts),
+        };
+        let snapshot = RuntimeEnvironmentSnapshot {
+            hostname,
+            host_alias,
+            microvm_plugin_installed: has_enabled_microvm_plugin(&facts),
+        };
+        let summary = render_runtime_environment_summary(&snapshot);
+        let mut fact = PerceptionFact {
+            binding: self.binding.clone(),
+            source: RUNTIME_ENVIRONMENT_SOURCE.to_string(),
+            target: RUNTIME_ENVIRONMENT_TARGET.to_string(),
+            observed_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            valid_until: None,
+            summary,
+            evidence_digest: None,
+            perspective: Some(PerceptionPerspective::Own),
+        };
+        let signature = Digest::blake3(&serde_json::to_vec(&(
+            &fact.binding,
+            &fact.source,
+            &fact.target,
+            &fact.valid_until,
+            &fact.summary,
+        ))?)
+        .0;
+        if let Some((known, archived)) = self.last.lock().as_ref()
+            && known == &signature
+        {
+            return Ok(archived.clone());
+        }
+        let bytes = serde_json::to_vec(&fact)?;
+        let digest = Digest::blake3(&bytes);
+        node.handle_unit_request(UnitRequest::RegisterObservation {
+            unit_id: fact.binding.unit_id.clone(),
+            revision: fact.binding.revision.clone(),
+            artifact_digest: Digest(fact.binding.artifact_digest.clone()),
+            kind: "perception_observation".into(),
+            bytes,
+        })?;
+        fact.evidence_digest = Some(digest.0);
+        *self.last.lock() = Some((signature, fact.clone()));
+        Ok(fact)
+    }
+}
+
+impl PerceptionObserver for RuntimeEnvironmentSource {
+    fn observe(&self) -> Result<PerceptionFact> {
+        self.observe_now()
+    }
+}
+
+fn build_runtime_environment(
+    node: &Arc<Mutex<Node>>,
+    binding: &PerceptionBinding,
+) -> Result<Arc<dyn PerceptionObserver>> {
+    Ok(Arc::new(RuntimeEnvironmentSource::new(
+        Arc::clone(node),
+        binding.clone(),
+    )?))
+}
+
 /// The runtime sources this build ships, one row per unit.
 const BUILTIN_SOURCES: &[BuiltinSource] = &[
     BuiltinSource { unit_id: INSTALLATION_UNITS, build: build_installation_facts },
     BuiltinSource { unit_id: HOST_CLOCK, build: build_host_clock },
+    BuiltinSource { unit_id: RUNTIME_ENVIRONMENT, build: build_runtime_environment },
 ];
 
 /// The runtime source for one exact installed version, when this build ships
