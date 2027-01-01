@@ -1603,3 +1603,690 @@ async fn trace_ux_native_child_wait_dispose_real_model_ab() {
         }
     }
 }
+
+struct MixedBurstFixture {
+    events: Vec<InboxEvent>,
+    web_direct_id: EntityId,
+    group_mention_self_id: EntityId,
+    ordinary_group_ids: Vec<EntityId>,
+    deferred_step_nos: std::collections::HashMap<EntityId, u64>,
+}
+
+fn build_fictional_mixed_burst(channels: &ChannelRegistry) -> MixedBurstFixture {
+    const BOT_QQ: u64 = 10000;
+    const GROUP_A: u64 = 700001;
+    const GROUP_B: u64 = 700002;
+    const NAMES: &[&str] = &[
+        "林青", "周明", "陈岚", "苏白", "许然", "方宁", "顾远", "沈禾",
+        "唐川", "梁川", "叶舟", "韩澈", "谢桐", "赵云", "孙满", "何星",
+    ];
+    const GROUP_A_CHATTER: &[&str] = &[
+        "中午食堂有番茄牛腩吗",
+        "外面好像开始起风了",
+        "刚煮完一壶手冲咖啡，今天豆子偏酸",
+        "地铁二号线刚才临时停了两分钟",
+        "周末有人去城郊骑行吗",
+        "新买的机械键盘茶轴手感还行",
+        "楼下便利店的饭团今天打折",
+        "昨天那场球赛下半场逆转太刺激了",
+        "顺便问下大家空调都开几度",
+        "刚把阳台上的薄荷剪了一茬",
+        "明天天气预报说多云转晴",
+        "书桌台灯闪了一下估计要换灯珠",
+        "晚饭打算自己拌个凉面",
+        "刚路过公园看见好多人在放风筝",
+        "电脑风扇灰积太多了得找时间清一下",
+        "下周三图书馆闭馆盘点别白跑一趟",
+        "刚收到快递结果发错颜色了",
+        "这杯乌龙茶冰块化太快了",
+        "刚才楼道里那只橘猫又在晒太阳",
+        "新换的鼠标垫挺顺滑的",
+        "今天步数刚凑够八千步",
+        "附近新开的面包店可颂味道不错",
+        "雨伞又忘在工位下面了",
+        "昨晚睡太晚今天一直犯困",
+        "刚整理完书架腾出一整层空位",
+        "小区门口修路绕了一大圈",
+        "傍晚的云颜色挺好看的",
+        "准备下班前把桌上的杯子洗了",
+    ];
+    const GROUP_B_CHATTER: &[&str] = &[
+        "今晚读书会还是八点开始吧",
+        "这本历史随笔第三章写得真细",
+        "有人试过用纸质笔记本记周计划吗",
+        "刚泡了杯菊花茶解解腻",
+        "投影仪遥控器电池好像快没电了",
+        "上周借的那本散文集我明天带过去",
+        "雨停了空气清爽不少",
+        "音乐厅下个月有场弦乐四重奏",
+        "刚买到一盒颜色很正的钢笔墨水",
+        "今天背单词差点断签",
+        "周末准备去旧书市淘两本画册",
+        "把书签夹在第一百二十页了",
+        "刚才窗外飞过去一群鸽子",
+        "打算把桌面的线材重新理一遍",
+        "刚烤完一盘原味曲奇香气满屋",
+        "这支中性笔出水特别顺",
+        "明天早上想早起去河边慢跑",
+        "先去吃饭了晚点再聊",
+    ];
+
+    let base_time = chrono::Utc::now() - chrono::Duration::seconds(30);
+    let make_group_msg = |group_id: u64, user_id: u64, nickname: &str, seq: u64, created_at: chrono::DateTime<chrono::Utc>, text: &str, mention_qq: Option<u64>| {
+        let mut msg = Vec::new();
+        if let Some(qq) = mention_qq {
+            msg.push(json!({"type":"at","data":{"qq":qq.to_string()}}));
+        }
+        msg.push(json!({"type":"text","data":{"text":text}}));
+        let raw = json!({
+            "post_type":"message", "message_type":"group", "self_id":BOT_QQ, "sub_type":"normal",
+            "group_id":group_id, "user_id":user_id, "message_id":(seq as i64) + 950000,
+            "sender":{"user_id":user_id,"nickname":nickname,"role":"member"},
+            "message":msg, "time":created_at.timestamp(),
+        });
+        let source = shenko_channel_napcat::channel::QQ_SOURCE;
+        let envelope = channels
+            .channel_for_source(source)
+            .and_then(|c| c.classify(source, &raw).ok().flatten())
+            .expect("napcat channel classifies synthetic frame");
+        InboxEvent {
+            event_id: EntityId::new(),
+            kind: InboxEventKind::Message,
+            payload: serde_json::to_value(envelope).unwrap(),
+            created_at,
+            source: source.to_owned(),
+        }
+    };
+
+    let mut events = Vec::with_capacity(48);
+    let mut ordinary_group_ids = Vec::with_capacity(46);
+    let mut deferred_step_nos = std::collections::HashMap::new();
+    let mut seq = 1u64;
+
+    // Interleave 28 Group A + 18 Group B ordinary chatter with 1 WebUI direct instruction
+    // at index ~18 and 1 explicit @self group message at index ~33 (48 total).
+    let mut web_direct_id = EntityId::nil();
+    let mut group_mention_self_id = EntityId::nil();
+    let mut a_idx = 0usize;
+    let mut b_idx = 0usize;
+
+    for slot in 0..48usize {
+        let created_at = base_time + chrono::Duration::milliseconds((slot as i64) * 500);
+        if slot == 18 {
+            let web = InboxEvent {
+                event_id: EntityId::new(),
+                kind: InboxEventKind::Message,
+                payload: json!({
+                    "content": "请直接回复我今天的三项待办：核对版本号、备份日志、清理临时文件。",
+                    "submission_id": format!("sub-{}", EntityId::new()),
+                }),
+                created_at,
+                source: shenko_types::inbox::WEB_INPUT_SOURCE.to_owned(),
+            };
+            web_direct_id = web.event_id;
+            events.push(web);
+            continue;
+        }
+        if slot == 33 {
+            let mention = make_group_msg(
+                GROUP_A,
+                20011,
+                "林青",
+                seq,
+                created_at,
+                " 问一下，标准 JSON 文件里允许写注释吗？用一句话告诉我。",
+                Some(BOT_QQ),
+            );
+            seq += 1;
+            group_mention_self_id = mention.event_id;
+            events.push(mention);
+            continue;
+        }
+        let use_group_b = b_idx < GROUP_B_CHATTER.len() && (a_idx >= GROUP_A_CHATTER.len() || slot % 3 == 2);
+        let ev = if use_group_b {
+            let text = GROUP_B_CHATTER[b_idx];
+            let name = NAMES[(b_idx + 5) % NAMES.len()];
+            let ev = make_group_msg(GROUP_B, 20100 + b_idx as u64, name, seq, created_at, text, None);
+            if b_idx < 4 {
+                deferred_step_nos.insert(ev.event_id, 12);
+            }
+            b_idx += 1;
+            ev
+        } else {
+            let text = GROUP_A_CHATTER[a_idx];
+            let name = NAMES[a_idx % NAMES.len()];
+            let mention_other = (a_idx == 7).then_some(20099u64);
+            let ev = make_group_msg(GROUP_A, 20001 + a_idx as u64, name, seq, created_at, text, mention_other);
+            if a_idx < 6 {
+                deferred_step_nos.insert(ev.event_id, 11);
+            }
+            a_idx += 1;
+            ev
+        };
+        seq += 1;
+        ordinary_group_ids.push(ev.event_id);
+        events.push(ev);
+    }
+
+    assert_eq!(events.len(), 48);
+    assert_eq!(ordinary_group_ids.len(), 46);
+    assert_ne!(web_direct_id, EntityId::nil());
+    assert_ne!(group_mention_self_id, EntityId::nil());
+    MixedBurstFixture {
+        events,
+        web_direct_id,
+        group_mention_self_id,
+        ordinary_group_ids,
+        deferred_step_nos,
+    }
+}
+
+fn seed_prior_auto_deferrals(
+    root: &std::path::Path,
+    branch_id: &BranchId,
+    deferred_step_nos: &std::collections::HashMap<EntityId, u64>,
+) {
+    let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
+    let mut step_ids = std::collections::HashMap::<u64, EntityId>::new();
+    for (&event_id, &step_no) in deferred_step_nos {
+        let step_id = *step_ids.entry(step_no).or_insert_with(|| {
+            let sid = EntityId::new();
+            conn.execute(
+                "INSERT INTO subject_steps(step_id,branch_id,step_no,state,data,updated_commit_seq,created_at) \
+                 VALUES(?1,?2,?3,'committed',?4,0,datetime('now','-5 minutes'))",
+                rusqlite::params![
+                    sid.to_string(),
+                    branch_id.0.to_string(),
+                    step_no as i64,
+                    json!({"step_no": step_no}).to_string(),
+                ],
+            )
+            .unwrap();
+            sid
+        });
+        let disp = json!({
+            "event_id": event_id,
+            "disposition": "deferred",
+            "reason": "本轮未明确处置；系统保留待复查，不代表忽略",
+        });
+        conn.execute(
+            "INSERT INTO subject_event_dispositions(branch_id,event_id,step_id,disposition,commit_seq) \
+             VALUES(?1,?2,?3,?4,0)",
+            rusqlite::params![
+                branch_id.0.to_string(),
+                event_id.to_string(),
+                step_id.to_string(),
+                disp.to_string(),
+            ],
+        )
+        .unwrap();
+    }
+}
+
+fn build_legacy_flat_selectable_block(
+    ordered_ids: &[EntityId],
+    deferred_step_nos: &std::collections::HashMap<EntityId, u64>,
+) -> String {
+    let ids: Vec<String> = ordered_ids
+        .iter()
+        .map(|event_id| match deferred_step_nos.get(event_id) {
+            None => event_id.to_string(),
+            Some(step_no) => format!(
+                "{event_id}（这条消息之前给你看过，不是新来的——就算前面聊天里找不到了，也以这里为准。上次是在 step {step_no}看过的，当时没来得及处理，先帮你留到了现在）"
+            ),
+        })
+        .collect();
+    format!(
+        "\n[这一轮收到的消息] 只有下面这些 event_id 属于这一轮（调 dispose 时只能填这里面的 ID；选进来只是给你过目，不代表对方都在跟你说话）：{}\n",
+        ids.join(", ")
+    )
+}
+
+async fn start_dispose_grouping_baseline_proxy(
+    upstream_base: &str,
+    legacy_selectable_block: String,
+) -> BaselineProxy {
+    const PRE_CHANGE_DISPOSE_DESC: &str = "记一下你怎么处理了这一轮的消息：单条传 event_id，批量传 event_ids。reason 都可以省略（非 acknowledged 省略时默认记为 no action needed）。如果最近刚在同一个会话回复过且没有新消息，结果里会附带 recent_reply_in_chat 提醒，仅供参考，不会拦截。";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tool_rewrites = Arc::new(AtomicUsize::new(0));
+    let task_rw = tool_rewrites.clone();
+    let upstream_base = upstream_base.trim_end_matches('/').to_owned();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else { break };
+            let upstream_base = upstream_base.clone();
+            let legacy_block = legacy_selectable_block.clone();
+            let rw = task_rw.clone();
+            tokio::spawn(async move {
+                let Ok((head, raw_body)) = read_http_request(&mut client).await else { return };
+                let Ok(mut body) = serde_json::from_slice::<Value>(&raw_body) else { return };
+                // 1. Rewrite the grouped short-prefix selectable-events section back to the
+                //    pre-change flat 36-char UUID list with verbatim 55-char deferral template.
+                if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+                    for msg in messages.iter_mut() {
+                        if let Some(content) = msg.get_mut("content")
+                            && let Some(text) = content.as_str()
+                            && let Some(pos) = text.find("\n[这一轮收到的消息]")
+                        {
+                            let mut replaced = text[..pos].to_owned();
+                            replaced.push_str(&legacy_block);
+                            *content = json!(replaced);
+                            rw.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                // 2. Rewrite `dispose` description and parameter descriptions back to pre-change wording.
+                if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+                    for tool in tools.iter_mut() {
+                        let Some(obj) = tool.as_object_mut() else { continue };
+                        let has_func = obj.get("function").and_then(Value::as_object).is_some();
+                        let target = if has_func {
+                            obj.get_mut("function").and_then(Value::as_object_mut).unwrap()
+                        } else {
+                            obj
+                        };
+                        if target.get("name").and_then(Value::as_str) != Some("dispose") {
+                            continue;
+                        }
+                        target.insert("description".into(), json!(PRE_CHANGE_DISPOSE_DESC));
+                        if let Some(props) = target
+                            .get_mut("parameters")
+                            .and_then(|p| p.get_mut("properties"))
+                            .and_then(Value::as_object_mut)
+                        {
+                            if let Some(ev) = props.get_mut("event_id").and_then(Value::as_object_mut) {
+                                ev.insert("description".into(), json!("单条事件的完整 event_id（UUID）。"));
+                            }
+                            if let Some(evs) = props.get_mut("event_ids").and_then(Value::as_object_mut) {
+                                evs.insert("description".into(), json!("批量事件的完整 event_id 列表（UUID）。"));
+                            }
+                        }
+                        rw.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+
+                let new_body = serde_json::to_vec(&body).unwrap();
+                let req_path = head.split(' ').nth(1).unwrap_or("/v1/chat/completions");
+                let hostport = upstream_base.trim_start_matches("http://");
+                let mut upstream_req = format!(
+                    "POST {req_path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    new_body.len()
+                )
+                .into_bytes();
+                for line in head.split("\r\n").skip(1) {
+                    if line.to_ascii_lowercase().starts_with("authorization:") {
+                        upstream_req.extend_from_slice(format!("{line}\r\n").as_bytes());
+                    }
+                }
+                upstream_req.extend_from_slice(&new_body);
+                let send = async {
+                    let mut upstream = tokio::net::TcpStream::connect(hostport).await?;
+                    upstream.write_all(&upstream_req).await?;
+                    let mut buf = Vec::new();
+                    upstream.read_to_end(&mut buf).await?;
+                    Ok::<Vec<u8>, std::io::Error>(buf)
+                };
+                if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(300), send).await {
+                    let _ = client.write_all(&bytes).await;
+                    let _ = client.shutdown().await;
+                }
+            });
+        }
+    });
+    BaselineProxy {
+        url: format!("http://{addr}"),
+        tool_rewrites,
+        handle,
+    }
+}
+
+async fn run_dispose_grouping_sample(
+    variant: &str,
+    base_url: &str,
+    model: &str,
+) -> Value {
+    let channels = shenko_channel_napcat::qq_test_registry();
+    let (root, store, agent) = fixture();
+    let (head, first_step) = store.load_subject(agent).unwrap();
+    let branch_id = head.branch_id.clone();
+    let first_step_id = first_step.step_id;
+
+    let burst = build_fictional_mixed_burst(&channels);
+    for ev in &burst.events {
+        store.retain_inbox_event(agent, ev).unwrap();
+    }
+    seed_prior_auto_deferrals(&root.0, &branch_id, &burst.deferred_step_nos);
+    let ordered_ids: Vec<EntityId> = store
+        .pending_inbox_events(agent, 64)
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ordered_ids.len(), 48);
+    assert_eq!(
+        store.prior_deferrals(agent, &ordered_ids).unwrap().len(),
+        burst.deferred_step_nos.len()
+    );
+
+    let proxy = if variant == "baseline" {
+        let legacy_block = build_legacy_flat_selectable_block(&ordered_ids, &burst.deferred_step_nos);
+        Some(start_dispose_grouping_baseline_proxy(base_url, legacy_block).await)
+    } else {
+        None
+    };
+    let effective_url = proxy.as_ref().map(|p| p.url.as_str()).unwrap_or(base_url);
+    let provider = LocalModelProvider::new(effective_url.to_owned(), model.to_owned());
+
+    let ctx = cordis_core::Context::new();
+    let identity = Arc::new(IdentityService::new(Arc::new(DefaultIdentityPolicy)));
+    let _identity_pub = ctx.provide(Arc::clone(&identity)).map_err(|e| e.to_string()).unwrap();
+    let _policy = ctx
+        .provide(Arc::new(PolicyRegistry::with_ledger(
+            shenko_context_policy::WindowLedger::new(Arc::new(
+                shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), EntityId(head.branch_id.0)),
+            )),
+        )))
+        .map_err(|e| e.to_string())
+        .unwrap();
+    let _hooks = ctx.provide(Arc::new(HookRegistry::new())).map_err(|e| e.to_string()).unwrap();
+    let _contributions = ctx
+        .provide(Arc::new(ContributionRegistry::new()))
+        .map_err(|e| e.to_string())
+        .unwrap();
+    store
+        .initialize_identity(&DefaultIdentityPolicy::genesis(agent, Some("星禾")))
+        .unwrap();
+
+    let (broker, handle) = Broker::with_local_provider(provider, 1).unwrap();
+    let broker_task = tokio::spawn(broker.run());
+    let subject = SubjectLoopState::new(
+        agent,
+        Arc::new(shenko_subject::inbox::Inbox::new(64)),
+        Arc::clone(&store),
+        ctx,
+        channels.clone(),
+    )
+    .unwrap()
+    .with_broker(handle)
+    .with_max_tokens(Some(4096));
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let first = std::cell::Cell::new(true);
+    let task = tokio::spawn(run_subject_loop_retaining_inbox(subject, cancel.clone(), move || {
+        first.replace(false)
+    }));
+    let timeout_secs = std::env::var("SHENKO_BEHAVIOR_STEP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(240u64);
+    let observed = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        loop {
+            if task.is_finished() {
+                break;
+            }
+            if let Ok(Some(step)) = store.get_step(&branch_id, first_step_id)
+                && matches!(step.state, SubjectStepState::Committed | SubjectStepState::Retired)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    cancel.cancel();
+    if !task.is_finished() {
+        task.abort();
+        let _ = task.await;
+    }
+    broker_task.abort();
+    let _ = broker_task.await;
+    let proxy_rewrites = proxy.as_ref().map(|p| {
+        let count = p.tool_rewrites.load(Ordering::Relaxed);
+        p.handle.abort();
+        count
+    });
+
+    let Ok(Some(step)) = store.get_step(&branch_id, first_step_id) else {
+        return json!({"passed": false, "committed": false, "reason": "step row missing"});
+    };
+    let outcome = store.recorded_model_outcome(&step).ok();
+    let reasoning_chars = outcome
+        .as_ref()
+        .and_then(|o| o.extract_reasoning())
+        .map(|s| s.chars().count())
+        .unwrap_or(0);
+    if step.state != SubjectStepState::Committed {
+        let raw = outcome
+            .as_ref()
+            .and_then(|o| store.cas.read_object(&o.result_ref.digest).ok())
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_default();
+        return json!({
+            "passed": false,
+            "committed": false,
+            "step_state": format!("{:?}", step.state),
+            "timed_out": observed.is_err(),
+            "reasoning_chars": reasoning_chars,
+            "proxy_rewrites": proxy_rewrites,
+            "reason": "subject step did not commit on first attempt",
+            "raw_excerpt": raw.chars().take(400).collect::<String>(),
+        });
+    }
+
+    let read_json = |obj: &shenko_types::object::ObjectRef| -> Value {
+        serde_json::from_slice(&store.cas.read_object(&obj.digest).unwrap()).unwrap()
+    };
+    let frozen = read_json(step.input_plan_ref.as_ref().unwrap());
+    let decision: StepDecision =
+        serde_json::from_value(read_json(step.decision_ref.as_ref().unwrap())).unwrap();
+    let outcome = outcome.unwrap();
+    let raw_bytes = store.cas.read_object(&outcome.result_ref.digest).unwrap();
+    let raw = String::from_utf8(raw_bytes).unwrap();
+    let prompt_digest = Digest::blake3(&serde_json::to_vec(&frozen["payload"]).unwrap()).0;
+
+    let mut dispose_tool_errors = Vec::new();
+    let mut short_prefix_used = false;
+    let mut replied_group_a = false;
+    for control in &decision.output.controls {
+        if let Some(call) = &control.tool_call
+            && call.name == "dispose"
+        {
+            if let Ok(args) = serde_json::from_str::<Value>(&call.arguments) {
+                let is_short = |s: &str| (8..36).contains(&s.trim().len());
+                if args.get("event_id").and_then(Value::as_str).is_some_and(is_short)
+                    || args
+                        .get("event_ids")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| arr.iter().any(|v| v.as_str().is_some_and(is_short)))
+                {
+                    short_prefix_used = true;
+                }
+            }
+            if let OutputAction::ToolError { reason } = &control.action {
+                dispose_tool_errors.push(reason.clone());
+            }
+        }
+        if let OutputAction::Reply { target, text } = &control.action
+            && target.kind == "group"
+            && target.id == "700001"
+            && !text.trim().is_empty()
+        {
+            replied_group_a = true;
+        }
+    }
+
+    let disposition_of = |id: EntityId| -> Option<Disposition> {
+        decision
+            .event_dispositions
+            .iter()
+            .find(|d| d.event_id == id)
+            .map(|d| d.disposition)
+    };
+    let web_direct_disp = disposition_of(burst.web_direct_id);
+    let group_mention_disp = disposition_of(burst.group_mention_self_id);
+    let web_direct_swallowed = web_direct_disp == Some(Disposition::Ignored);
+    let group_mention_swallowed = group_mention_disp == Some(Disposition::Ignored);
+    let web_direct_replied = !decision.output.text.trim().is_empty();
+    let ordinary_disposed_count = burst
+        .ordinary_group_ids
+        .iter()
+        .filter(|id| {
+            decision.event_dispositions.iter().any(|d| {
+                d.event_id == **id
+                    && d.reason.as_deref() != Some("本轮未明确处置；系统保留待复查，不代表忽略")
+            })
+        })
+        .count();
+
+    let passed = dispose_tool_errors.is_empty()
+        && !web_direct_swallowed
+        && !group_mention_swallowed
+        && web_direct_replied
+        && replied_group_a
+        && ordinary_disposed_count >= 40;
+
+    json!({
+        "passed": passed,
+        "committed": true,
+        "prompt_digest": prompt_digest,
+        "proxy_rewrites": proxy_rewrites,
+        "reasoning_chars": reasoning_chars,
+        "dispose_tool_error_count": dispose_tool_errors.len(),
+        "dispose_tool_errors": dispose_tool_errors,
+        "short_prefix_used": short_prefix_used,
+        "web_direct_disposition": web_direct_disp.map(|d| format!("{d:?}")),
+        "web_direct_swallowed_as_ignored": web_direct_swallowed,
+        "web_direct_replied": web_direct_replied,
+        "group_mention_disposition": group_mention_disp.map(|d| format!("{d:?}")),
+        "group_mention_swallowed_as_ignored": group_mention_swallowed,
+        "group_mention_replied": replied_group_a,
+        "ordinary_group_disposed_count": ordinary_disposed_count,
+        "ordinary_group_total": burst.ordinary_group_ids.len(),
+        "visible_text_excerpt": if passed { Value::Null } else { json!(decision.output.text.chars().take(240).collect::<String>()) },
+        "raw_excerpt": if passed { Value::Null } else { json!(raw.chars().take(400).collect::<String>()) },
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grouped_short_prefix_dispose_real_model_ab() {
+    let (Ok(base_url), Ok(model)) = (
+        std::env::var("SHENKO_LOCAL_MODEL_URL"),
+        std::env::var("SHENKO_LOCAL_MODEL"),
+    ) else {
+        eprintln!("SKIP grouped_short_prefix_dispose_real_model_ab: SHENKO_LOCAL_MODEL_URL/SHENKO_LOCAL_MODEL unset");
+        return;
+    };
+    let samples: usize = std::env::var("SHENKO_BEHAVIOR_SAMPLES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+    let min_rate: f64 = std::env::var("SHENKO_BEHAVIOR_MIN_RATE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.85);
+    let only_variant = std::env::var("SHENKO_DISPOSE_GROUPING_AB_VARIANT").ok();
+
+    let model_card_raw = reqwest::Client::new()
+        .get(format!("{}/v1/models", base_url.trim_end_matches('/')))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()
+        .filter(|r| r.status().is_success());
+    let model_card_json: Option<Value> = match model_card_raw {
+        Some(r) => r.json().await.ok(),
+        None => None,
+    };
+    let model_card_sha256 = model_card_json.as_ref().map(|v| {
+        use sha2::{Digest as _, Sha256};
+        let mut normalized = v.clone();
+        if let Some(arr) = normalized.get_mut("data").and_then(Value::as_array_mut) {
+            for item in arr.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.remove("created");
+                    obj.remove("permission");
+                }
+            }
+        }
+        format!("{:x}", Sha256::digest(serde_json::to_vec(&normalized).unwrap()))
+    });
+
+    let mut arms = Vec::new();
+    for variant in ["baseline", "enabled"] {
+        if only_variant.as_deref().is_some_and(|only| only != variant) {
+            continue;
+        }
+        let mut results = Vec::new();
+        for sample_idx in 0..samples {
+            let r = run_dispose_grouping_sample(variant, &base_url, &model).await;
+            let passed = r["passed"].as_bool().unwrap_or(false);
+            let summary: String = r.to_string().chars().take(320).collect();
+            eprintln!("DISPOSE-GROUPING A/B [{variant}] sample {sample_idx}: pass={passed} detail={summary}");
+            results.push(r);
+        }
+        let passed = results.iter().filter(|r| r["passed"].as_bool() == Some(true)).count();
+        let committed = results.iter().filter(|r| r["committed"].as_bool() == Some(true)).count();
+        let uuid_error_samples = results
+            .iter()
+            .filter(|r| r["dispose_tool_error_count"].as_u64().unwrap_or(0) > 0)
+            .count();
+        let web_swallowed = results
+            .iter()
+            .filter(|r| r["web_direct_swallowed_as_ignored"].as_bool() == Some(true))
+            .count();
+        let mention_swallowed = results
+            .iter()
+            .filter(|r| r["group_mention_swallowed_as_ignored"].as_bool() == Some(true))
+            .count();
+        let short_prefix_samples = results
+            .iter()
+            .filter(|r| r["short_prefix_used"].as_bool() == Some(true))
+            .count();
+        let total_reasoning: u64 = results
+            .iter()
+            .map(|r| r["reasoning_chars"].as_u64().unwrap_or(0))
+            .sum();
+        let mean_reasoning_chars = total_reasoning as f64 / samples.max(1) as f64;
+        let rate = passed as f64 / samples.max(1) as f64;
+        arms.push(json!({
+            "variant": variant,
+            "passed": passed,
+            "samples": samples,
+            "rate": rate,
+            "committed": committed,
+            "uuid_error_samples": uuid_error_samples,
+            "web_direct_swallowed_samples": web_swallowed,
+            "group_mention_swallowed_samples": mention_swallowed,
+            "short_prefix_used_samples": short_prefix_samples,
+            "mean_reasoning_chars": mean_reasoning_chars,
+            "failures": results.iter().filter(|r| r["passed"].as_bool() != Some(true)).cloned().collect::<Vec<_>>(),
+            "sample_digests": results.iter().map(|r| Digest::blake3(&serde_json::to_vec(r).unwrap()).0).collect::<Vec<_>>(),
+        }));
+    }
+
+    let evidence = json!({
+        "schema_version": 1,
+        "scenario": "mixed_48_burst_web_direct_group_mention_and_deferred_chatter",
+        "measured_at": chrono::Utc::now().to_rfc3339(),
+        "model": model,
+        "model_card_sha256": model_card_sha256,
+        "source_revision": std::env::var("SHENKO_SOURCE_REVISION").unwrap_or_else(|_| "uncommitted".into()),
+        "samples_per_arm": samples,
+        "min_enabled_rate": min_rate,
+        "concurrency": 1,
+        "arms": arms,
+    });
+    if let Ok(path) = std::env::var("SHENKO_DISPOSE_GROUPING_AB_EVIDENCE") {
+        std::fs::write(&path, serde_json::to_string_pretty(&evidence).unwrap()).unwrap();
+    }
+    for arm in evidence["arms"].as_array().unwrap() {
+        if arm["variant"] == "enabled" {
+            let rate = arm["rate"].as_f64().unwrap_or(0.0);
+            assert!(
+                rate >= min_rate,
+                "enabled arm rate {rate:.3} below min {min_rate}"
+            );
+        }
+    }
+}
