@@ -14906,11 +14906,7 @@ async fn working_note_projection_header_shows_window_snapshot_bytes_without_brea
     };
     store.retain_inbox_event(agent, &event)?;
     let snap_text = "## 初始记录\n窗口开窗时的笔记快照。";
-    let window_log = Arc::new(shenko_context_policy::StoreWindowLog::new(
-        Arc::clone(&store),
-        scope,
-    ));
-    let ledger = shenko_context_policy::WindowLedger::new(window_log);
+    let ledger = subject.context_registry.ledger();
     let history = shenko_context_policy::StoreHistory::new(
         Arc::clone(&store),
         scope,

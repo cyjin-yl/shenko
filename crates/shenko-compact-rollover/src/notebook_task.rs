@@ -1124,7 +1124,7 @@ mod tests {
         let head = journal.replace(0, &base_body, NoteSource::Tool)?;
         let handler = ContextNotebookHandler::new(
             Arc::clone(&store),
-            Arc::clone(&journal),
+            Arc::clone(&journal) as Arc<dyn NotesJournal>,
             Arc::new(PolicyRegistry::new()),
         );
 

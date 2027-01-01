@@ -23,7 +23,6 @@ use shenko_context_policy::{
     contribution::ContributionRegistry,
 };
 use shenko_identity::{DefaultIdentityPolicy, IdentityService};
-use shenko_kernel::hooks::HookRegistry;
 use shenko_kernel::supervisor::Supervisor;
 use shenko_store::Store;
 use shenko_subject::native_output::{self, DecisionContext};
@@ -384,12 +383,15 @@ async fn run_one_sample(
         .await
         .expect("native child plugin");
 
-    let window_log = Arc::new(StoreWindowLog::new(Arc::clone(&store), scope));
-    let ledger = WindowLedger::new(window_log);
+    let ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(Arc::clone(&store), scope)));
     let registry = Arc::new(PolicyRegistry::with_ledger(ledger));
     let notes = Arc::new(StoreNotesJournal::new(Arc::clone(&store), scope));
     let handler: Arc<dyn shenko_kernel::NativeTaskHandler> = Arc::new(
-        ContextNotebookHandler::new(Arc::clone(&store), Arc::clone(&notes), Arc::clone(&registry)),
+        ContextNotebookHandler::new(
+            Arc::clone(&store),
+            Arc::clone(&notes) as Arc<dyn NotesJournal>,
+            Arc::clone(&registry),
+        ),
     );
     supervisor
         .spawn(NativeTaskHandlerPlugin, handler)
@@ -407,11 +409,6 @@ async fn run_one_sample(
         .provide(Arc::clone(&registry))
         .map_err(|e| e.to_string())
         .expect("registry");
-    let _hook_guard = supervisor
-        .context()
-        .provide(Arc::new(HookRegistry::new()))
-        .map_err(|e| e.to_string())
-        .expect("hooks");
     let _contrib_guard = supervisor
         .context()
         .provide(Arc::new(ContributionRegistry::new()))
@@ -572,7 +569,6 @@ async fn run_one_sample(
     }
 
     // Commit the window covering up to seq 43 so seq 44..=47 stay verbatim.
-    let _ = entries.len();
     registry
         .ledger()
         .commit(
@@ -584,7 +580,7 @@ async fn run_one_sample(
                     policy_epoch: 0,
                 },
                 policy: PolicyManifest::default(),
-                entries: std::mem::take(&mut entries),
+                entries,
                 carried_calls: Vec::new(),
                 derivatives: Vec::new(),
                 cost: CostReport::default(),
