@@ -36,7 +36,7 @@ use shenko_types::ids::*;
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
 use shenko_types::object::Digest;
 use shenko_types::output::OutputAction;
-use shenko_types::store::{RawSessionEvent, WriteBatch};
+use shenko_types::store::{RawSession, RawSessionEvent, WriteBatch};
 use shenko_types::subject::*;
 use shenko_types::task::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -450,6 +450,12 @@ async fn run_one_sample(
 
     // Seed raw session events with seq reaching 47 so `seq` != `revision` is realistic.
     let mut batch = WriteBatch::new();
+    batch.raw_session_upserts.push(RawSession {
+        session_id: scope,
+        agent_id: agent,
+        started_at: "2027-01-01T00:00:00Z".into(),
+        data: "{}".into(),
+    });
     for seq in 1..=45i64 {
         batch.session_event_upserts.push(RawSessionEvent {
             event_id: EntityId::new(),
@@ -535,10 +541,11 @@ async fn run_one_sample(
             event_type: "tool_call".into(),
             role: "assistant".into(),
             data: json!({
+                "v": 1,
                 "call_id": "call_prev_oversize",
                 "tool": "context.notebook",
-                "arguments": {"op":"append","expected_revision":12,"text":"## 新里程碑总结\n..."},
-                "status": "failed",
+                "args_ref": "append",
+                "text": json!({"op":"append","expected_revision":12,"text":"## 新里程碑总结\n..."}).to_string(),
             })
             .to_string(),
         });
@@ -549,10 +556,10 @@ async fn run_one_sample(
             event_type: "tool_result".into(),
             role: "user".into(),
             data: json!({
+                "v": 1,
                 "call_id": "call_prev_oversize",
                 "tool": "context.notebook",
-                "status": "failed",
-                "result": oversize_receipt,
+                "text": oversize_receipt.to_string(),
             })
             .to_string(),
         });

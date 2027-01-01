@@ -14908,6 +14908,14 @@ async fn working_note_projection_header_shows_window_snapshot_bytes_without_brea
     let snap_text = "## 初始记录\n窗口开窗时的笔记快照。";
     let mut raw_batch = shenko_types::store::WriteBatch::new();
     raw_batch
+        .raw_session_upserts
+        .push(shenko_types::store::RawSession {
+            session_id: scope,
+            agent_id: agent,
+            started_at: "2027-01-01T00:00:00Z".into(),
+            data: "{}".into(),
+        });
+    raw_batch
         .session_event_upserts
         .push(shenko_types::store::RawSessionEvent {
             event_id: EntityId::new(),
