@@ -1277,7 +1277,8 @@ async fn self_status_handler(state: State<ApiState>) -> Json<Value> {
 fn self_status_view(State(state): State<ApiState>) -> Json<Value> {
     let values = config_values(&state);
     // Recent output is not evidence of current thinking or idleness.
-    let blocked_reason = state.live.as_ref().and_then(|live| live.subject_blocked());
+    let blocked_state = state.live.as_ref().and_then(|live| live.subject_blocked_state());
+    let blocked_reason = blocked_state.as_ref().map(|state| state.summary.clone());
     let status = if values.model_configured == Some(false) || blocked_reason.is_some() { "blocked" } else { "unknown" };
     let connected_clients = state.live.as_ref().map(|live| live.connections());
     let step = state.live.as_ref().and_then(|live| live.last_step());
@@ -1339,6 +1340,7 @@ fn self_status_view(State(state): State<ApiState>) -> Json<Value> {
         "status": status,
         "status_source": if blocked_reason.is_some() { "subject supervisor" } else { "recent outbox is not a thinking signal" },
         "blocked_reason": blocked_reason,
+        "blocked_state": blocked_state,
         "recent_runtime_errors": recent_runtime_errors,
         "subject_id": subject_id.map(|id| id.to_string()),
         "outbox_wired": outbox_wired,

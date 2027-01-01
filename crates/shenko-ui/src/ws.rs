@@ -304,6 +304,73 @@ fn is_stream_retired_or_superseded(
     }
 }
 
+/// Structured supervisor observation of why the subject loop is not advancing.
+/// Keeps a concise human-readable `summary` separate from machine/diagnostic
+/// fields so UIs can present clear copy by default and fold diagnostics cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubjectBlockedState {
+    /// Machine category: `"model_unavailable"`, `"model_rejected"`,
+    /// `"model_unconfigured"`, `"paused"`, `"pause_requested"`, `"disk_low"`,
+    /// `"step_incomplete"`, or `"other"`.
+    pub kind: String,
+    /// Visual severity hint: `"warning"`, `"neutral"`, or `"error"`.
+    pub severity: String,
+    /// Concise human-readable summary sentence (also exposed as `blocked_reason`).
+    pub summary: String,
+    /// Whether incoming messages are still accepted and durably saved.
+    pub ingress_available: bool,
+    /// Whether the runtime resumes automatically once the condition clears.
+    pub auto_resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_recovery_probe_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_failures: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_blocked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_no: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_changes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog_checks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_eligibility: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_mib: Option<u64>,
+}
+
+impl SubjectBlockedState {
+    pub fn new(kind: impl Into<String>, severity: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            severity: severity.into(),
+            summary: summary.into(),
+            ingress_available: true,
+            auto_resume: true,
+            retry_after: None,
+            next_recovery_probe_after: None,
+            generation_failures: None,
+            generation_blocked: None,
+            pause_state: None,
+            step_no: None,
+            record_revision: None,
+            observed_changes: None,
+            watchdog_checks: None,
+            model_eligibility: None,
+            free_mib: None,
+            required_mib: None,
+        }
+    }
+}
+
 /// Live facts shared by the WS layer and the read-only `/api/self` endpoint.
 #[derive(Debug)]
 pub struct LiveStatus {
@@ -314,7 +381,7 @@ pub struct LiveStatus {
     /// Step number carried by the last observed outbox message; -1 = unknown.
     last_step: AtomicI64,
     /// A direct supervisor observation, not inferred from silence or recency.
-    subject_blocked: std::sync::RwLock<Option<String>>,
+    subject_blocked: std::sync::RwLock<Option<SubjectBlockedState>>,
 }
 
 impl LiveStatus {
@@ -336,12 +403,16 @@ impl LiveStatus {
         self.wired.load(Ordering::Relaxed)
     }
 
-    pub fn set_subject_blocked(&self, reason: Option<String>) {
-        *self.subject_blocked.write().unwrap_or_else(std::sync::PoisonError::into_inner) = reason;
+    pub fn set_subject_blocked_state(&self, state: Option<SubjectBlockedState>) {
+        *self.subject_blocked.write().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    }
+
+    pub fn subject_blocked_state(&self) -> Option<SubjectBlockedState> {
+        self.subject_blocked.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     pub fn subject_blocked(&self) -> Option<String> {
-        self.subject_blocked.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.subject_blocked_state().map(|state| state.summary)
     }
 
     pub fn connection_added(self: &Arc<Self>) -> ConnectionGuard {

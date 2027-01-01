@@ -50,12 +50,20 @@ pub(crate) fn wait_before_start(folder: &Path) {
 
 /// Returns at once while there is room. Otherwise says so once, then waits
 /// until something else has freed enough; `check` may end the wait.
-pub(crate) async fn wait(folder: &Path, say: impl Fn(Option<String>),
+pub(crate) async fn wait(folder: &Path, say: impl Fn(Option<shenko_ui::ws::SubjectBlockedState>),
     check: impl Fn() -> Result<bool, ShenkoError>) -> Result<(), ShenkoError> {
     if enough(folder) { return Ok(()); }
     let free = free_bytes(folder).unwrap_or_default() >> 20;
+    let required = RESUME_BYTES >> 20;
     tracing::warn!(folder=%folder.display(), free_mib = free, "too little room on the disk; waiting for more");
-    say(Some(format!("存放数据的磁盘只剩 {free} MB，写不下新的一步。腾出 {} MB 后自动继续。", RESUME_BYTES >> 20)));
+    let mut blocked = shenko_ui::ws::SubjectBlockedState::new(
+        "disk_low",
+        "error",
+        format!("数据盘只剩 {free} MB，暂时写不下新内容；腾出至少 {required} MB 后会自动继续。"),
+    );
+    blocked.free_mib = Some(free);
+    blocked.required_mib = Some(required);
+    say(Some(blocked));
     while still_short(folder) {
         if check()? { return Ok(()); }
         tokio::time::sleep(POLL).await;

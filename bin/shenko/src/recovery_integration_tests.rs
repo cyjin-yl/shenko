@@ -59,22 +59,28 @@ async fn degraded_subject_observes_ingress_and_waits_for_eligibility() -> Result
         Err(ShenkoError::other("model outcome not conclusive"))
     }, store.clone(), agent, policies, live.clone(), cancel.clone(), gate));
     rx.recv().await.context("first incarnation")?;
-    let reason = live.subject_blocked().context("model refusal missing")?;
-    assert!(reason.contains("CLI pause/resume") && reason.contains("DispatchLost"));
+    let blocked = live.subject_blocked_state().context("model refusal missing")?;
+    let reason = blocked.summary.clone();
+    assert_eq!(blocked.kind, "model_unavailable");
+    assert!(blocked.ingress_available && blocked.auto_resume);
+    assert!(!reason.contains('{'), "raw JSON must not be concatenated into blocked summary: {reason}");
     for false_claim in ["已暂停", "正在核对恢复条件", "语义等待"] { assert!(!reason.contains(false_claim)); }
     let errors = store.recent_runtime_errors(agent, 100)?;
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].message, reason);
     let facts = &errors[0].extra.as_ref().unwrap()["model_eligibility"];
+    let state_facts = blocked.model_eligibility.as_ref().context("model eligibility missing on blocked state")?;
     for key in ["evidence_present", "evidence_fresh", "generation_failures", "generation_blocked",
         "half_open_until", "next_recovery_probe_after", "retry_after"] {
-        assert!(facts.get(key).is_some() && reason.contains(key));
+        assert!(facts.get(key).is_some() && state_facts.get(key).is_some());
     }
     let request = EntityId::new();
     store.request_subject_quiesce(agent, request)?;
     advance(Duration::from_millis(300)).await;
     tokio::task::yield_now().await;
-    assert!(live.subject_blocked().unwrap().contains("Paused"));
+    let paused_state = live.subject_blocked_state().context("paused state missing")?;
+    assert_eq!(paused_state.pause_state.as_deref(), Some("paused"));
+    assert_eq!(paused_state.kind, "paused");
     let (paused, planned) = store.inspect_paused_subject()?.context("missing paused boundary")?;
     assert_eq!(paused.next_step_id, planned.step_id);
     assert!(store.subject_quiesce(request)?.unwrap().boundary_at.is_some());
@@ -93,7 +99,7 @@ async fn degraded_subject_observes_ingress_and_waits_for_eligibility() -> Result
     let before = store.current_commit_seq()?;
     advance(Duration::from_secs(601)).await;
     tokio::task::yield_now().await;
-    assert!(live.subject_blocked().unwrap().contains("十分钟复查 1 次"));
+    assert_eq!(live.subject_blocked_state().and_then(|s| s.watchdog_checks), Some(1));
     assert_eq!(store.current_commit_seq()?, before);
     assert_eq!(store.recent_runtime_errors(agent, 100)?.len(), 1);
     assert!(rx.try_recv().is_err() && !supervisor.is_finished());
