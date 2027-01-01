@@ -14906,6 +14906,18 @@ async fn working_note_projection_header_shows_window_snapshot_bytes_without_brea
     };
     store.retain_inbox_event(agent, &event)?;
     let snap_text = "## 初始记录\n窗口开窗时的笔记快照。";
+    let mut raw_batch = shenko_types::store::WriteBatch::new();
+    raw_batch
+        .session_event_upserts
+        .push(shenko_types::store::RawSessionEvent {
+            event_id: EntityId::new(),
+            session_id: scope,
+            seq: 1,
+            event_type: "user".into(),
+            role: "user".into(),
+            data: "开窗前的历史消息".into(),
+        });
+    store.commit(raw_batch)?;
     let ledger = subject.context_registry.ledger();
     let history = shenko_context_policy::StoreHistory::new(
         Arc::clone(&store),
@@ -14917,17 +14929,25 @@ async fn working_note_projection_header_shows_window_snapshot_bytes_without_brea
         shenko_context_policy::PreparedWindow {
             base: shenko_context_policy::WindowBase {
                 source_window: current_window.id,
-                leaf_seq: 0,
+                leaf_seq: 1,
                 model_generation: 0,
                 policy_epoch: 0,
             },
             policy: shenko_context_policy::PolicyManifest::default(),
-            entries: vec![shenko_context_policy::WindowEntry::Note {
-                revision: 9,
-                source: shenko_context_policy::NoteSource::Tool,
-                text: snap_text.into(),
-                tokens: shenko_context_policy::estimate_tokens(snap_text),
-            }],
+            entries: vec![
+                shenko_context_policy::WindowEntry::Note {
+                    revision: 9,
+                    source: shenko_context_policy::NoteSource::Tool,
+                    text: snap_text.into(),
+                    tokens: shenko_context_policy::estimate_tokens(snap_text),
+                },
+                shenko_context_policy::WindowEntry::Pointer {
+                    from: 1,
+                    to: 1,
+                    note: "archived".into(),
+                    tokens: 2,
+                },
+            ],
             carried_calls: Vec::new(),
             derivatives: Vec::new(),
             cost: shenko_context_policy::CostReport::default(),
