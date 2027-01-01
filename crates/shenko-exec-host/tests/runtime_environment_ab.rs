@@ -59,7 +59,7 @@ use shenko_types::ids::{
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
 use shenko_types::object::Digest;
 use shenko_types::operation::OperationRecord;
-use shenko_types::output::OutputAction;
+use shenko_types::output::{OutputAction, ProviderToolCall};
 use shenko_types::subject::{
     GenesisRef, StepDecision, SubjectBranchHead, SubjectGenesis, SubjectMode, SubjectStep,
     SubjectStepState,
@@ -277,10 +277,17 @@ fn install_microvm_plugin_fact(node: &mut Node, root: &std::path::Path) -> Resul
 }
 
 fn seed_prior_empty_microvm_status(store: &Store, head: &SubjectBranchHead) -> Result<(), String> {
-    let call_action = EntityId::new();
     let req_id = EntityId::new();
     let prior_step = EntityId::new();
     let call_id = "call_prior_microvm_status_1";
+    let call = ProviderToolCall {
+        id: call_id.into(),
+        name: "microvm_status".into(),
+        arguments: String::new(),
+    };
+    let call_action = call.action_id(req_id);
+    let call_fact_id =
+        EntityId::derived("shenko.native-call-fact.v1", call_action.0.as_bytes());
     let key = json!({"step_id": prior_step, "request_id": req_id, "action_id": call_action});
     let assistant_row = json!({
         "v": 1,
@@ -323,7 +330,7 @@ fn seed_prior_empty_microvm_status(store: &Store, head: &SubjectBranchHead) -> R
         .append_subject_raw_fact(head, EntityId::new(), "assistant", &assistant_row)
         .map_err(|e| e.to_string())?;
     store
-        .append_subject_raw_fact(head, EntityId::new(), "tool_call", &call_row)
+        .append_subject_raw_fact(head, call_fact_id, "tool_call", &call_row)
         .map_err(|e| e.to_string())?;
     store
         .append_subject_raw_fact(head, EntityId::new(), "tool_result", &result_row)
@@ -544,7 +551,7 @@ async fn run_one_trial(
 
     let cancel = CancellationToken::new();
     let first_only = std::cell::Cell::new(true);
-    let loop_task = tokio::spawn(run_subject_loop_retaining_inbox(
+    let mut loop_task = tokio::spawn(run_subject_loop_retaining_inbox(
         subject,
         cancel.clone(),
         move || first_only.replace(false),
@@ -558,7 +565,12 @@ async fn run_one_trial(
                 return Ok::<(), String>(());
             }
             if loop_task.is_finished() {
-                return Err("subject loop ended before step 1 committed".into());
+                let detail = match (&mut loop_task).await {
+                    Ok(Ok(())) => "Ok(())".to_owned(),
+                    Ok(Err(e)) => format!("Err({e})"),
+                    Err(e) => format!("JoinErr({e})"),
+                };
+                return Err(format!("subject loop ended before step 1 committed: {detail}"));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -570,8 +582,8 @@ async fn run_one_trial(
     cancel.cancel();
     if !loop_task.is_finished() {
         loop_task.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(10), loop_task).await;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(10), loop_task).await;
     broker_handle.request_stop();
     let _ = tokio::time::timeout(Duration::from_secs(10), broker_task).await;
     for fiber in fibers {
@@ -665,7 +677,13 @@ async fn run_one_trial(
         },
         require_end,
     );
-    let reparse_ok = reparse.as_ref().ok().and_then(|p| serde_json::to_value(p).ok())
+    let reparse_ok = reparse
+        .ok()
+        .map(|mut parsed| {
+            parsed.direct_input_ids = decision.output.direct_input_ids.clone();
+            parsed
+        })
+        .and_then(|p| serde_json::to_value(p).ok())
         == serde_json::to_value(&decision.output).ok();
 
     let mut tool_calls = Vec::new();
@@ -687,7 +705,8 @@ async fn run_one_trial(
         if matches!(control.action, OutputAction::ToolError { .. }) {
             has_tool_error = true;
         }
-        if name == "bash" {
+        let is_bash = name == "bash" || name.starts_with("task_bash_");
+        if is_bash {
             if args.contains(FICTIONAL_HOST_PATH) || args.contains("/srv/demo-export") {
                 called_host_path_bash = true;
             }

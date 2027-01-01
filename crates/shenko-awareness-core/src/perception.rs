@@ -1251,32 +1251,33 @@ pub fn read_host_hostname() -> Option<String> {
 
 /// Render a concise, objective summary of the host runtime environment.
 pub fn render_runtime_environment_summary(snapshot: &RuntimeEnvironmentSnapshot) -> String {
-    let host_part = match (
+    let host_line = match (
         snapshot.hostname.as_deref().and_then(sanitize_host_label),
         snapshot.host_alias.as_deref().and_then(sanitize_host_label),
     ) {
         (Some(host), Some(alias)) if !host.eq_ignore_ascii_case(&alias) => {
-            format!("当前进程宿主机：{host}（别名：{alias}）。")
+            format!("- 当前进程宿主机：{host}（别名：{alias}）")
         }
-        (Some(host), _) => format!("当前进程宿主机：{host}。"),
-        (None, Some(alias)) => format!("当前进程宿主机名未知（别名：{alias}）。"),
-        (None, None) => "当前进程宿主机名未知。".to_string(),
+        (Some(host), _) => format!("- 当前进程宿主机：{host}"),
+        (None, Some(alias)) => format!("- 当前进程宿主机名未知（别名：{alias}）"),
+        (None, None) => "- 当前进程宿主机名未知".to_string(),
     };
-    let sandbox_part = "bash 工具运行在隔离的 WASI /home 沙箱中，看不到宿主机文件系统（无法访问或删除宿主机绝对路径），也无直连外网。";
-    let mut summary = format!("{host_part}{sandbox_part}");
+    let sandbox_line = "- bash 边界：仅运行在隔离的 WASI /home 沙箱内，看不到宿主机文件系统，无法查看或删除宿主机绝对路径（仅 /home 工作区可读写），无直连外网。";
+    let mut lines = vec![host_line, sandbox_line.to_string()];
     if snapshot.microvm_plugin_installed {
-        summary.push_str(
-            "microvm 插件管理的是独立子虚拟机（guest VM），与当前宿主机不是同一台机器；microvm.status 只列子虚拟机，不含当前宿主机。",
+        lines.push(
+            "- guest VM 区分：microvm 插件只管理独立子虚拟机（guest VM），不是当前宿主机；microvm.status 只列 guest VM，不含当前宿主机。"
+                .to_string(),
         );
     }
-    truncate_utf8(&summary, MAX_SUMMARY_BYTES).0
+    truncate_utf8(&lines.join("\n"), MAX_SUMMARY_BYTES).0
 }
 
 /// Model-facing transient contribution text for `perception.runtime-environment`.
 /// Exported so both the pluggable contribution plugin and real-model behavioral
 /// evaluation emit the exact same bytes.
 pub fn runtime_environment_contribution_text(summary: &str) -> String {
-    format!("[当前运行环境] {summary}")
+    format!("[当前运行环境]\n{summary}")
 }
 
 fn has_enabled_microvm_plugin(facts: &[shenko_node::InstalledUnitFact]) -> bool {
