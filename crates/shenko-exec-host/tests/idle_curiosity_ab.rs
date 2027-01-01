@@ -387,7 +387,7 @@ async fn run_one_step(
         Broker::with_local_provider(subject_provider, 1).map_err(|e| e.to_string())?;
     let broker_caps = ProviderCapabilities {
         binding: broker_handle.binding().clone(),
-        max_context_tokens: Some(16_000),
+        max_context_tokens: Some(32_000),
         vision: None,
     };
     let broker_task = tokio::spawn(broker.run());
