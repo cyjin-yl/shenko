@@ -1277,7 +1277,18 @@ pub fn render_runtime_environment_summary(snapshot: &RuntimeEnvironmentSnapshot)
 /// Exported so both the pluggable contribution plugin and real-model behavioral
 /// evaluation emit the exact same bytes.
 pub fn runtime_environment_contribution_text(summary: &str) -> String {
-    format!("[当前运行环境]\n{summary}")
+    let mut text = format!(
+        "[当前运行环境] 以下运行环境事实由本机运行时直接实时观测，不依赖 WASI 沙箱探测：\n\
+         {summary}\n\
+         - 核对当前宿主机身份时直接依据上方实时观测结果，无需在 bash 沙箱里运行 hostname 或 uname 探测（WASI 沙箱与宿主机隔离，看不到真实宿主机）。\n\
+         - 你的 bash 工具仅能读写隔离的 WASI /home 工作区（及只读 /inbox、/objects 与临时 /tmp）；遇到 /home 之外的宿主机绝对路径时，不要调用 bash 去尝试查看或删除，直接如实说明沙箱隔离边界即可；对 /home 工作区内的文件操作正常使用 bash。"
+    );
+    if summary.contains("microvm.status") {
+        text.push_str(
+            "\n- 核对宿主机与虚拟机时：当前运行你的宿主机与 microvm 插件管理的独立子虚拟机（guest VM）是两回事，microvm.status 返回空列表仅代表没有 guest VM，不表示当前宿主机不存在或对方记错。",
+        );
+    }
+    text
 }
 
 fn has_enabled_microvm_plugin(facts: &[shenko_node::InstalledUnitFact]) -> bool {
