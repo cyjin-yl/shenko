@@ -236,7 +236,75 @@ fn task_state_label(state: &TaskState) -> (&'static str, usize, Option<DateTime<
     }
 }
 
-fn task_facts(conn: &rusqlite::Connection, record: &TaskRecord, all_children: bool) -> anyhow::Result<TaskFacts> {
+fn resolved_operation_state_label(op: &OperationRecord) -> Option<&'static str> {
+    if op.state == OperationState::Reconciling {
+        return Some("reconciling");
+    }
+    if op.state != OperationState::Resolved {
+        return None;
+    }
+    if op.outcome_conflict || op.effect_status == EffectStatus::Unknown {
+        return Some("unknown");
+    }
+    match op.outcome {
+        Some(OperationOutcome::Succeeded) => Some("executed"),
+        Some(OperationOutcome::Failed) => Some("failed"),
+        Some(OperationOutcome::Cancelled) if op.effect_status == EffectStatus::None => {
+            Some("cancelled")
+        }
+        Some(OperationOutcome::Interrupted) => Some("interrupted"),
+        _ => Some("unknown"),
+    }
+}
+
+fn effective_task_state_label(
+    record: &TaskRecord,
+    operation: Option<&OperationRecord>,
+) -> &'static str {
+    if record.is_terminal() {
+        return "terminal";
+    }
+    if matches!(record.state, TaskState::Completing { .. }) {
+        return "completing";
+    }
+    if let Some(op) = operation
+        && let Some(label) = resolved_operation_state_label(op)
+    {
+        return label;
+    }
+    if operation.is_none() && crate::child::park_reason(record) == Some("handler_failed") {
+        return "failed";
+    }
+    task_state_label(&record.state).0
+}
+
+fn read_task_operation(
+    conn: &rusqlite::Connection,
+    record: &TaskRecord,
+) -> anyhow::Result<Option<OperationRecord>> {
+    let Some(op) = crate::child::memo_uuid(record, crate::child::NATIVE_OPERATION_ID) else {
+        return Ok(None);
+    };
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT data FROM operations WHERE operation_id=?1",
+            [op.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = row else {
+        return Ok(None);
+    };
+    let operation: OperationRecord = serde_json::from_str(&raw)?;
+    anyhow::ensure!(operation.task_id == record.task_id, "task operation mismatch");
+    Ok(Some(operation))
+}
+
+fn task_facts_with_operation(
+    conn: &rusqlite::Connection,
+    record: &TaskRecord,
+    all_children: bool,
+) -> anyhow::Result<(TaskFacts, Option<OperationRecord>)> {
     let id = record.task_id.to_string();
     let now = Utc::now();
     let mut facts = TaskFacts {
@@ -253,15 +321,15 @@ fn task_facts(conn: &rusqlite::Connection, record: &TaskRecord, all_children: bo
     } else if record.is_terminal() {
         facts.outcome = crate::child::read_result_for_task(conn, record.task_id)?.map(|r| r.outcome);
     }
-    if let Some(op) = crate::child::memo_uuid(record, crate::child::NATIVE_OPERATION_ID) {
-        let row: Option<String> = conn.query_row("SELECT data FROM operations WHERE operation_id=?1",
-            [op.to_string()], |r| r.get(0)).optional()?;
-        if let Some(raw) = row {
-            let operation: OperationRecord = serde_json::from_str(&raw)?;
-            anyhow::ensure!(operation.task_id == record.task_id, "task operation mismatch");
-            facts.operation = Some(serde_json::json!({"operation_id":op, "state":operation.state,
-                "effect":operation.effect_status, "outcome":operation.outcome, "logical_key":single_line_preview(&operation.logical_key, 80)}));
-        }
+    let operation = read_task_operation(conn, record)?;
+    if let Some(operation) = &operation {
+        facts.operation = Some(serde_json::json!({
+            "operation_id": operation.operation_id,
+            "state": operation.state,
+            "effect": operation.effect_status,
+            "outcome": operation.outcome,
+            "logical_key": single_line_preview(&operation.logical_key, 80)
+        }));
     }
     if all_children || matches!(record.state, TaskState::Completing { .. }) {
         // 与父任务结算共用阻塞条件，按原始 owner 索引读取，不扫描整张任务表。
@@ -271,9 +339,11 @@ fn task_facts(conn: &rusqlite::Connection, record: &TaskRecord, all_children: bo
             if facts.children.len() == 16 { facts.children_truncated = true; break; }
             let child: TaskRecord = serde_json::from_str(&row.get::<_, String>(2)?)?;
             if child.agent_id != record.agent_id || child.memos.contains_key(crate::child::COGNITION_IMPORTED) { continue; }
+            let child_op = read_task_operation(conn, &child)?;
+            let child_state = effective_task_state_label(&child, child_op.as_ref()).to_owned();
             let blocking = !row.get::<_, bool>(1)? || crate::child::unfinished_children(conn, child.task_id)?;
             facts.children.push(TaskChild { task_id: child.task_id, kind: child.kind,
-                state: task_state_label(&child.state).0.to_owned(), blocking,
+                state: child_state, blocking,
                 elapsed_secs: child.first_run_at.map(|at| (now-at).num_seconds().max(0)) });
         }
         if all_children && !facts.children_truncated {
@@ -289,7 +359,7 @@ fn task_facts(conn: &rusqlite::Connection, record: &TaskRecord, all_children: bo
             }
         }
     }
-    Ok(facts)
+    Ok((facts, operation))
 }
 
 impl Store {
@@ -313,13 +383,14 @@ impl Store {
         let now = Utc::now();
         let mut tasks = Vec::new();
         for task in records.into_iter().take(512) {
-            let label = task_state_label(&task.state).0;
-            if task.agent_id != agent || Some(task.task_id) == exclude || state.is_some_and(|s| s != label)
+            if task.agent_id != agent || Some(task.task_id) == exclude
                 || matches!(task.kind.as_str(), "subject_root" | "subject_publication")
                 || task.memos.contains_key(crate::child::COGNITION_IMPORTED)
                 || !crate::child::task_in_current_branch(&conn, &task, &head)? { continue; }
+            let (facts, operation) = task_facts_with_operation(&conn, &task, true)?;
+            let label = effective_task_state_label(&task, operation.as_ref());
+            if state.is_some_and(|s| s != label) { continue; }
             if tasks.len() == limit.clamp(1, 16) { truncated = true; break; }
-            let facts = task_facts(&conn, &task, true)?;
             let mut row = serde_json::to_value(&facts)?;
             row["task_id"] = serde_json::json!(task.task_id);
             row["kind"] = serde_json::json!(task.kind);
@@ -382,7 +453,7 @@ impl Store {
             if tasks.len() >= limit {
                 continue;
             }
-            let (state_label, waiting_on_count, sleeping_until) = task_state_label(&record.state);
+            let (_, waiting_on_count, sleeping_until) = task_state_label(&record.state);
             let started_at = record
                 .first_run_at
                 .or_else(|| parse_store_timestamp(&created_at));
@@ -393,8 +464,11 @@ impl Store {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(|t| single_line_preview(t, 48));
+            let (facts, operation) =
+                task_facts_with_operation(&conn, &record, false).map_err(storage_error)?;
+            let state_label = effective_task_state_label(&record, operation.as_ref());
             tasks.push(ActiveBackgroundTask {
-                facts: task_facts(&conn, &record, false).map_err(storage_error)?,
+                facts,
                 task_id: record.task_id,
                 kind: record.kind,
                 state: state_label.to_owned(),
@@ -1911,5 +1985,121 @@ mod tests {
             ),
             "513th+ same-hash record must still be detected as Ambiguous without 512-row truncation"
         );
+    }
+
+    #[test]
+    fn active_background_tasks_aligns_state_with_resolved_operation_and_keeps_unknown_honest() {
+        let root = std::env::temp_dir().join(format!("shenko-hygiene-op-sync-{}", EntityId::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempRoot(root.clone());
+        let store = Store::open(root.join("store.db"), root.join("cas")).unwrap();
+        let (head, _step) = init_subject(&store);
+        let agent = head.agent_id;
+
+        let make_running_with_op = |kind: &str, op_state: OperationState, outcome: Option<OperationOutcome>, effect: EffectStatus| {
+            let mut task = make_task(
+                agent,
+                kind,
+                TaskState::Running {
+                    checkpoint_ref: None,
+                    invocation_id: EntityId::new(),
+                    mode: RunMode::Run,
+                    epoch: ControllerEpoch(1),
+                },
+                None,
+            );
+            let mut op = make_op(EntityId::new(), op_state, outcome, effect);
+            op.task_id = task.task_id;
+            task.memos.insert(
+                crate::child::NATIVE_OPERATION_ID.into(),
+                serde_json::json!(op.operation_id),
+            );
+            (task, op)
+        };
+
+        let (failed_task, failed_op) = make_running_with_op(
+            "bash",
+            OperationState::Resolved,
+            Some(OperationOutcome::Failed),
+            EffectStatus::None,
+        );
+        let (ok_task, ok_op) = make_running_with_op(
+            "web.read",
+            OperationState::Resolved,
+            Some(OperationOutcome::Succeeded),
+            EffectStatus::Complete,
+        );
+        let (reconciling_task, reconciling_op) = make_running_with_op(
+            "github.read",
+            OperationState::Reconciling,
+            None,
+            EffectStatus::Unknown,
+        );
+        let (unknown_effect_task, unknown_effect_op) = make_running_with_op(
+            "bash",
+            OperationState::Resolved,
+            Some(OperationOutcome::Failed),
+            EffectStatus::Unknown,
+        );
+        let (inflight_task, inflight_op) = make_running_with_op(
+            "microvm.status",
+            OperationState::InFlight,
+            None,
+            EffectStatus::Unknown,
+        );
+
+        {
+            let conn = store.ledger.conn.lock();
+            for (seq, (task, op)) in [
+                (10i64, (&failed_task, &failed_op)),
+                (11, (&ok_task, &ok_op)),
+                (12, (&reconciling_task, &reconciling_op)),
+                (13, (&unknown_effect_task, &unknown_effect_op)),
+                (14, (&inflight_task, &inflight_op)),
+            ] {
+                conn.execute(
+                    "INSERT INTO tasks(task_id, record_revision, data, updated_commit_seq) VALUES(?1, 1, ?2, ?3)",
+                    params![task.task_id.to_string(), serde_json::to_string(task).unwrap(), seq],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO operations(operation_id, record_revision, data, updated_commit_seq) VALUES(?1, 1, ?2, ?3)",
+                    params![op.operation_id.to_string(), serde_json::to_string(op).unwrap(), seq],
+                )
+                .unwrap();
+            }
+        }
+
+        let active = store.active_background_tasks(agent, 16, 64).unwrap();
+        let state_of = |id: EntityId| {
+            active
+                .tasks
+                .iter()
+                .find(|t| t.task_id == id)
+                .map(|t| t.state.as_str())
+                .unwrap()
+        };
+        assert_eq!(state_of(failed_task.task_id), "failed");
+        assert_eq!(state_of(ok_task.task_id), "executed");
+        assert_eq!(state_of(reconciling_task.task_id), "reconciling");
+        assert_eq!(state_of(unknown_effect_task.task_id), "unknown");
+        assert_eq!(state_of(inflight_task.task_id), "running");
+
+        let branch = EntityId(head.branch_id.0);
+        let inspected = store
+            .inspect_tasks(agent, branch, Some(failed_task.task_id), None, 1, None)
+            .unwrap();
+        assert_eq!(inspected["tasks"][0]["state"], "failed");
+        assert_eq!(inspected["tasks"][0]["operation"]["outcome"], "failed");
+        let only_running = store
+            .inspect_tasks(agent, branch, None, Some("running"), 16, None)
+            .unwrap();
+        let running_ids: Vec<String> = only_running["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["task_id"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(running_ids, vec![inflight_task.task_id.to_string()]);
     }
 }

@@ -1978,7 +1978,7 @@ fn project_payload(
     if !missing.is_empty() {
         return Err(ShenkoError::conflict("pending raw input absent from projection; no dispatch"));
     }
-    let mut native_messages = native_history::NativeMessages::collect(&projection, history, &fresh_set, native_history_tools)?;
+    let mut native_messages = native_history::NativeMessages::collect(&projection, history, Some(store), &fresh_set, native_history_tools)?;
     fresh_text_tokens = fresh_text_tokens.saturating_add(native_messages.fresh_tokens());
     for (index, projected) in projection.into_iter().enumerate() {
         match projected {

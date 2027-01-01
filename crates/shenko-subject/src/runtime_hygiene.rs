@@ -49,9 +49,30 @@ pub fn inflight_tasks_text(
             "\n- task_id={} kind={} state={} elapsed={}",
             task.task_id, task.kind, task.state, elapsed
         ));
-        if task.state == "completing" {
-            text.push_str(&format!(" 结果已准备好、正待交回 has_outcome={} sealed_elapsed={}",
-                task.facts.has_outcome, format_elapsed(now, task.facts.sealed_at)));
+        match task.state.as_str() {
+            "completing" => {
+                text.push_str(&format!(
+                    " 结果已准备好、正待交回 has_outcome={} sealed_elapsed={}",
+                    task.facts.has_outcome,
+                    format_elapsed(now, task.facts.sealed_at)
+                ));
+            }
+            "executed" => {
+                text.push_str(" 操作已执行完、正待结算交回");
+            }
+            "failed" => {
+                text.push_str(" 操作已失败、正待结算交回");
+            }
+            "cancelled" => {
+                text.push_str(" 操作已取消、正待结算交回");
+            }
+            "interrupted" => {
+                text.push_str(" 操作已中断、正待结算交回");
+            }
+            "reconciling" | "unknown" => {
+                text.push_str(" 外部结果尚未确认");
+            }
+            _ => {}
         }
         if let Some(op) = &task.facts.operation { text.push_str(&format!(" operation={op}")); }
         if let Some(reason) = &task.facts.parked { text.push_str(&format!(" parked={reason}")); }
@@ -251,5 +272,74 @@ mod tests {
             "unknown diagnostic must be rendered: {rendered}"
         );
         assert!(rendered.contains("…\""), "long preview should shorten to save tokens: {rendered}");
+    }
+
+    #[test]
+    fn inflight_tasks_text_renders_settled_operation_states_without_running_contradiction() {
+        let now = Utc::now();
+        let failed_id = EntityId::new();
+        let executed_id = EntityId::new();
+        let summary = ActiveBackgroundTasksSummary {
+            tasks: vec![
+                shenko_store::ActiveBackgroundTask {
+                    task_id: failed_id,
+                    kind: "bash".into(),
+                    state: "failed".into(),
+                    started_at: Some(now - chrono::Duration::seconds(5)),
+                    created_at: (now - chrono::Duration::seconds(5)).to_rfc3339(),
+                    title: None,
+                    background: false,
+                    abort_requested: false,
+                    waiting_on_count: 0,
+                    sleeping_until: None,
+                    facts: shenko_store::runtime_hygiene::TaskFacts {
+                        operation: Some(serde_json::json!({
+                            "operation_id": EntityId::new(),
+                            "state": "resolved",
+                            "effect": "none",
+                            "outcome": "failed",
+                            "logical_key": "bash/run"
+                        })),
+                        ..Default::default()
+                    },
+                },
+                shenko_store::ActiveBackgroundTask {
+                    task_id: executed_id,
+                    kind: "web.read".into(),
+                    state: "executed".into(),
+                    started_at: Some(now - chrono::Duration::seconds(2)),
+                    created_at: (now - chrono::Duration::seconds(2)).to_rfc3339(),
+                    title: None,
+                    background: false,
+                    abort_requested: false,
+                    waiting_on_count: 0,
+                    sleeping_until: None,
+                    facts: shenko_store::runtime_hygiene::TaskFacts {
+                        operation: Some(serde_json::json!({
+                            "operation_id": EntityId::new(),
+                            "state": "resolved",
+                            "effect": "complete",
+                            "outcome": "succeeded",
+                            "logical_key": "web.read/run"
+                        })),
+                        ..Default::default()
+                    },
+                },
+            ],
+            total_active_observed: 2,
+            scan_truncated: false,
+        };
+        let rendered = inflight_tasks_text(now, &summary, false).expect("rendered tasks");
+        assert!(
+            rendered.contains(&format!("task_id={failed_id} kind=bash state=failed")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("操作已失败、正待结算交回"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("task_id={executed_id} kind=web.read state=executed")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("操作已执行完、正待结算交回"), "{rendered}");
+        assert!(!rendered.contains("state=running"), "{rendered}");
     }
 }

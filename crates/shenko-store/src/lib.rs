@@ -175,4 +175,8 @@ pub use content_stream::{
     ContentStreamBatcher, ContentStreamRecord, ContentStreamUnit, provider_stream_id,
 };
 
+pub use native_transition::{
+    LEGACY_NATIVE_FAILED_REASON, MAX_NATIVE_FAILED_REASON_CHARS, extract_native_failure_summary,
+};
+
 mod native_tools;
