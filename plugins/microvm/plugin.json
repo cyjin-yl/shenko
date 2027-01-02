@@ -1,7 +1,7 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "microvm",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Virtual machines of your own, run by a Hybridbox service (https://github.com/SingularityX-Evolution/hybridbox) that the owner set up. The plugin downloads the pinned `hbx` client once, checks its SHA-256, and calls it; it contains no hypervisor code. Machines run on the service's nodes, which can be other computers. They do not see your home or its logins.",
   "run": {
     "program": "/usr/bin/python3",

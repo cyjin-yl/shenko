@@ -164,6 +164,38 @@ impl Store {
         Ok(None)
     }
 
+    pub(crate) fn model_child_system_prompt_from_task(
+        &self,
+        task: &TaskRecord,
+    ) -> Result<String> {
+        let contract = self.model_child_contract(task)?;
+        let prompt = contract
+            .pointer("/spec/system_prompt")
+            .and_then(serde_json::Value::as_str)
+            .context("model child lacks frozen system_prompt")?;
+        ensure!(
+            !prompt.trim().is_empty() && prompt.len() <= 64 * 1024,
+            "model child frozen system_prompt is invalid"
+        );
+        Ok(prompt.to_owned())
+    }
+
+    /// The frozen `system_prompt` of an existing terminal model child task
+    /// owned by `agent_id`, or `None` when not found or not eligible.
+    pub fn model_child_system_prompt(
+        &self,
+        agent_id: EntityId,
+        task_id: EntityId,
+    ) -> Result<Option<String>> {
+        let Some(task) = self.get_task(task_id)? else {
+            return Ok(None);
+        };
+        if task.kind != MODEL_CHILD_KIND || task.agent_id != agent_id || !task.is_terminal() {
+            return Ok(None);
+        }
+        Ok(Some(self.model_child_system_prompt_from_task(&task)?))
+    }
+
     pub(crate) fn model_child_tools_from_task(
         &self,
         task: &TaskRecord,
