@@ -2446,6 +2446,33 @@ pub fn recovery_branch_notice(reason: &str, parent_step_no: u64, inherited_input
     )
 }
 
+/// Whether the step's actual offered tools include `context.notebook`.
+pub(super) fn has_notebook_tool(offered_tools: &[shenko_types::tool::OfferedTool]) -> bool {
+    offered_tools.iter().any(|tool| {
+        matches!(
+            &tool.executor,
+            shenko_types::tool::ToolExecutor::Native { kind, .. }
+                if kind == "context.notebook"
+        )
+    })
+}
+
+/// Step-offered capability flags that gate per-step tool status prompts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OfferedStepTools {
+    pub(super) semantic_wait: bool,
+    pub(super) notebook: bool,
+}
+
+impl OfferedStepTools {
+    pub(super) fn from_offered(offered_tools: &[shenko_types::tool::OfferedTool]) -> Self {
+        Self {
+            semantic_wait: offered_tools.iter().any(|tool| tool.name == "semantic_wait"),
+            notebook: has_notebook_tool(offered_tools),
+        }
+    }
+}
+
 /// Per-step material: retrieved awareness, rolling goals, identity receipt and
 /// the semantic-wait notice. It follows the stable prefix and does not by
 /// itself invalidate the context window.
@@ -2453,7 +2480,7 @@ pub(super) fn append_step_context(
     state: &SubjectLoopState,
     awareness: &[String],
     obligations: &[PendingObligation],
-    semantic_wait_offered: bool,
+    offered: OfferedStepTools,
     prompt: &mut SystemPrompt,
 ) {
 
@@ -2636,7 +2663,7 @@ pub(super) fn append_step_context(
     }
     prompt.finish_section("身份变动反馈", "Store · identity_receipt");
 
-    if semantic_wait_offered {
+    if offered.semantic_wait {
         let is_quiet = state
             .semantic_wait
             .as_ref()
@@ -2649,7 +2676,7 @@ pub(super) fn append_step_context(
     }
     prompt.finish_section("语义等待", "Store · semantic_wait");
 
-    if semantic_wait_offered
+    if offered.semantic_wait
         && let Some(receipt) = &state.semantic_wait_receipt
         && let SemanticWaitOutcome::Rejected { reason } = &receipt.outcome
     {
@@ -2680,14 +2707,47 @@ pub(super) fn append_step_context(
     }
     prompt.finish_section("工具拒收反馈", "SubjectLoopState · last_step_tool_errors");
 
+    let notebook_status = if offered.notebook {
+        shenko_context_policy::NotesJournal::head(
+            &shenko_context_policy::StoreNotesJournal::new(
+                Arc::clone(&state.store),
+                EntityId(state.head.branch_id.0),
+            ),
+        )
+        .ok()
+        .map(|head| shenko_context_policy::NotebookStatusSnapshot::from_head(head.as_ref()))
+    } else {
+        None
+    };
+
+    // Keep the live branch notebook revision and byte usage in the per-step
+    // dynamic tail (never mutating the sealed window prefix) only when this
+    // step actually offers `context.notebook`, a note already exists on this
+    // branch, and no rollover reminder is already carrying the same status line.
+    if offered.notebook
+        && state.pending_reminder.is_none()
+        && let Some(status) = notebook_status.as_ref().filter(|status| status.revision > 0)
+    {
+        prompt.text.push_str("\n\n[工作笔记状态] ");
+        prompt
+            .text
+            .push_str(&shenko_context_policy::format_notebook_status_line(status));
+        prompt.text.push('\n');
+    }
+    prompt.finish_section("工作笔记状态", "shenko-context-policy · StoreNotesJournal");
+
     // Once per committed window, when the observed pressure crosses the
     // installed notes strategy's own threshold. This is a capability
     // reminder, not a required procedure: it never cuts a window by itself.
     // It is the reminder the S0 projection read for THIS request, so the
     // prompt and the answer recorded at commit name the same fact.
-    if state.pending_reminder.is_some() {
+    if offered.notebook && state.pending_reminder.is_some() {
         prompt.text.push_str("\n\n");
-        prompt.text.push_str(shenko_context_policy::ROLLOVER_REMINDER);
+        prompt
+            .text
+            .push_str(&shenko_context_policy::format_rollover_reminder(
+                notebook_status.as_ref(),
+            ));
         prompt.text.push('\n');
     }
     prompt.finish_section("上下文提醒", "shenko-context-policy · ROLLOVER_REMINDER");
@@ -2742,7 +2802,19 @@ pub(super) fn build_system_prompt_with_tools(
     semantic_wait_offered: bool,
 ) -> String {
     let mut prompt = stable_system_prompt(state);
-    append_step_context(state, awareness, obligations, semantic_wait_offered, &mut prompt);
+    let notebook = crate::native_output::catalog(state)
+        .map(|tools| has_notebook_tool(&tools))
+        .unwrap_or(false);
+    append_step_context(
+        state,
+        awareness,
+        obligations,
+        OfferedStepTools {
+            semantic_wait: semantic_wait_offered,
+            notebook,
+        },
+        &mut prompt,
+    );
     prompt.text
 }
 
