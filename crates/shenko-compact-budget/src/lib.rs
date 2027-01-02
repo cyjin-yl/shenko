@@ -378,14 +378,52 @@ impl ContextPolicy for BudgetCompact {
             let optional: Vec<usize> = (system_units..units.len())
                 .filter(|&index| keep[index] && !mandatory[index])
                 .collect();
-            for index in optional {
-                if base_window_tokens <= input.caps.max_context {
-                    break;
+            if optional.is_empty() || mandatory_cost > input.caps.max_context {
+                // Mandatory-only keeps already exceed room (or no optional
+                // keeps remain): drop all optional in a single replan.
+                for &index in &optional {
+                    keep[index] = false;
                 }
                 input.check_cancelled()?;
-                keep[index] = false;
                 (segments, base_window_tokens) = plan_segments(&keep);
+            } else {
+                // Mandatory-only keeps fit (mandatory_cost <= max_context), so
+                // prefix length hi = optional.len() (all optional dropped) is a
+                // known fitting bound and lo = 0 is over budget. Binary search
+                // the smallest fitting prefix of `optional` to keep replanning
+                // sublinear in the number of optional units.
+                let base_keep = keep.clone();
+                let mut lo = 0usize;
+                let mut hi = optional.len();
+                let mut fitting: Option<(Vec<Segment>, u32)> = None;
+                while lo + 1 < hi {
+                    input.check_cancelled()?;
+                    let mid = lo + (hi - lo) / 2;
+                    let mut candidate_keep = base_keep.clone();
+                    for &index in &optional[..mid] {
+                        candidate_keep[index] = false;
+                    }
+                    let (candidate_segments, candidate_tokens) = plan_segments(&candidate_keep);
+                    if candidate_tokens <= input.caps.max_context {
+                        hi = mid;
+                        fitting = Some((candidate_segments, candidate_tokens));
+                    } else {
+                        lo = mid;
+                    }
+                }
+                keep = base_keep;
+                for &index in &optional[..hi] {
+                    keep[index] = false;
+                }
+                if let Some((candidate_segments, candidate_tokens)) = fitting {
+                    segments = candidate_segments;
+                    base_window_tokens = candidate_tokens;
+                } else {
+                    input.check_cancelled()?;
+                    (segments, base_window_tokens) = plan_segments(&keep);
+                }
             }
+            debug_assert!(mandatory_cost > input.caps.max_context || base_window_tokens <= input.caps.max_context);
         }
         let reduction_ceiling = source_tokens.saturating_sub(source_tokens / 10);
         let digest_headroom = input
