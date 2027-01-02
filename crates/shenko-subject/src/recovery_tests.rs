@@ -15888,3 +15888,137 @@ async fn native_visible_text_strips_residual_end_and_keeps_require_end_strict() 
     );
     Ok(())
 }
+#[tokio::test]
+async fn context_preparation_fits_real_room_despite_pointer_hygiene_splits() -> anyhow::Result<()> {
+    use crate::context_projection::{prepare_context, wait_for_context_preparer};
+    use shenko_types::operation::{EffectStatus, OperationOutcome, OperationState};
+
+    // 220_000 advertised tokens reserve 8_192 output tokens and admit 148_265
+    // input tokens (7/10 margin). The contribution below leaves 2_109 tokens of
+    // real history room, far above this history's mandatory floor (a system
+    // prefix, one pending ssh call, and dropped-range pointers all fit under 1_200).
+    let (_dir, store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let caps = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(220_000),
+        vision: None,
+    };
+    let mut subject = state(store.clone(), agent)?
+        .with_broker(handle)
+        .with_model_capabilities(Some(caps))
+        .with_max_tokens(None);
+    store.append_subject_raw_fact(
+        &subject.head,
+        EntityId::new(),
+        "system",
+        &serde_json::json!({"v": 1, "text": "system prompt"}),
+    )?;
+
+    let mut batch = shenko_types::store::WriteBatch::new();
+    let pending_id = EntityId::new();
+    batch.operation_upserts.push(fixture_operation_record(
+        &store,
+        pending_id,
+        subject.head.committed_at,
+    )?);
+    store.append_subject_raw_fact(
+        &subject.head,
+        EntityId::new(),
+        "tool_call",
+        &serde_json::json!({
+            "v": 1, "call_id": pending_id.to_string(), "operation_id": pending_id.to_string(),
+            "tool": "ssh", "args_ref": "ledger://call/pending", "text": "ssh host deploy pending-must-keep",
+        }),
+    )?;
+
+    // Confirmed outbound sends and unknown calls across several conversations
+    // make each pointer's hygiene suffix large, so splitting one dropped span
+    // into several spans by optional tail/anchor units multiplies suffix tokens.
+    for conversation in 0..8u32 {
+        for unit in 0..6u32 {
+            let send_op = EntityId::new();
+            let mut record =
+                fixture_operation_record(&store, send_op, subject.head.committed_at)?;
+            record.state = OperationState::Resolved;
+            record.outcome = Some(OperationOutcome::Succeeded);
+            record.effect_status = EffectStatus::Complete;
+            record.logical_key = format!("send-{conversation}-{unit}");
+            batch.operation_upserts.push(record);
+            let args = serde_json::json!({
+                "audience": "group",
+                "id": format!("12345{conversation}"),
+                "text": format!("c{conversation}u{unit} {}", "预览消息内容".repeat(10)),
+            })
+            .to_string();
+            store.append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "tool_call",
+                &serde_json::json!({
+                    "v": 1, "call_id": send_op.to_string(), "operation_id": send_op.to_string(),
+                    "tool": format!("send_notice_{conversation}"), "args_ref": "ref", "text": args,
+                }),
+            )?;
+            store.append_subject_raw_fact(
+                &subject.head,
+                EntityId::new(),
+                "tool_call",
+                &serde_json::json!({
+                    "v": 1, "call_id": EntityId::new().to_string(),
+                    "operation_id": EntityId::new().to_string(),
+                    "tool": "exec_shell", "args_ref": "ref", "text": "run",
+                }),
+            )?;
+        }
+    }
+    for index in 0..40 {
+        store.append_subject_raw_fact(
+            &subject.head,
+            EntityId::new(),
+            "user",
+            &serde_json::json!({"v": 1, "text": format!("recent {index} {}", "近".repeat(30))}),
+        )?;
+    }
+    store.commit(batch)?;
+    subject.context_registry.install(Arc::new(
+        shenko_compact_budget::BudgetCompact::new(Default::default()),
+    ))?;
+    let _ = prepared_contribution_text(&mut subject, &"材".repeat(142_000));
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut prepared = None;
+    for _ in 0..8 {
+        match prepare_context(&mut subject, &[]) {
+            Ok(Some(projected)) => {
+                prepared = Some(projected);
+                break;
+            }
+            Ok(None) => wait_for_context_preparer(&mut subject, &cancel).await,
+            Err(error) => panic!("a mandatory window well inside real room must seal: {error}"),
+        }
+    }
+    let prepared = prepared.context("context preparation should seal within real room")?;
+    assert!(prepared.context.budget_input_tokens.unwrap() <= 148_265);
+    assert!(
+        prepared
+            .context
+            .unfinished_call_ids
+            .contains(&pending_id.to_string()),
+        "the pending ssh call must remain carried as unfinished"
+    );
+    let window = subject.context_registry.ledger().current()?;
+    assert!(
+        window.cost.window_tokens <= 2_109,
+        "committed window {} exceeds real history room 2109",
+        window.cost.window_tokens
+    );
+
+    // Raw session events are never deleted by compaction.
+    let raw = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?;
+    assert_eq!(
+        raw.iter().filter(|event| event.event_type == "tool_call").count(),
+        1 + 8 * 6 * 2
+    );
+    Ok(())
+}

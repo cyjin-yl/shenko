@@ -329,35 +329,57 @@ impl ContextPolicy for BudgetCompact {
             Verbatim(std::ops::Range<usize>),
             Dropped(usize, usize),
         }
-        let mut segments = Vec::new();
-        let mut dropped: Option<(usize, usize)> = None;
-        for (index, unit) in units.iter().enumerate() {
-            if keep[index] {
-                if let Some((start, end)) = dropped.take() {
-                    segments.push(Segment::Dropped(start, end));
+        let plan_segments = |keep: &[bool]| -> (Vec<Segment>, u32) {
+            let mut segments = Vec::new();
+            let mut dropped: Option<(usize, usize)> = None;
+            for (index, unit) in units.iter().enumerate() {
+                if keep[index] {
+                    if let Some((start, end)) = dropped.take() {
+                        segments.push(Segment::Dropped(start, end));
+                    }
+                    segments.push(Segment::Verbatim(unit.clone()));
+                } else {
+                    dropped =
+                        Some(dropped.map_or((unit.start, unit.end), |(start, _)| (start, unit.end)));
                 }
-                segments.push(Segment::Verbatim(unit.clone()));
-            } else {
-                dropped = Some(dropped.map_or((unit.start, unit.end), |(start, _)| (start, unit.end)));
             }
-        }
-        if let Some((start, end)) = dropped {
-            segments.push(Segment::Dropped(start, end));
-        }
-        let dropped_count = segments
-            .iter()
-            .filter(|seg| matches!(seg, Segment::Dropped(..)))
-            .count();
-        if dropped_count == 0 {
+            if let Some((start, end)) = dropped {
+                segments.push(Segment::Dropped(start, end));
+            }
+            let base_window_tokens = segments.iter().fold(0_u32, |acc, seg| match seg {
+                Segment::Verbatim(range) => items[range.clone()]
+                    .iter()
+                    .fold(acc, |sum, item| sum.saturating_add(item.tokens)),
+                Segment::Dropped(start, end) => {
+                    acc.saturating_add(pointer(&items[*start..*end]).tokens())
+                }
+            });
+            (segments, base_window_tokens)
+        };
+        let (mut segments, mut base_window_tokens) = plan_segments(&keep);
+        if !segments.iter().any(|seg| matches!(seg, Segment::Dropped(..))) {
             return Err(PolicyError::NoReduction);
         }
 
-        let base_window_tokens: u32 = segments.iter().fold(0_u32, |acc, seg| match seg {
-            Segment::Verbatim(range) => items[range.clone()]
-                .iter()
-                .fold(acc, |sum, item| sum.saturating_add(item.tokens)),
-            Segment::Dropped(start, end) => acc.saturating_add(pointer(&items[*start..*end]).tokens()),
-        });
+        // Each pointer repeats the full hygiene suffix, so splitting dropped
+        // spans with optional tail/anchor units can cost far more than
+        // POINTER_SPLIT_OVERHEAD and overshoot the offered capacity. Shed only
+        // optional units (oldest anchors, then oldest tail units) until the
+        // window fits or only mandatory keeps remain; never drop must-keep
+        // units and never relax the capacity limit.
+        if base_window_tokens > input.caps.max_context {
+            let optional: Vec<usize> = (system_units..units.len())
+                .filter(|&index| keep[index] && !mandatory[index])
+                .collect();
+            for index in optional {
+                if base_window_tokens <= input.caps.max_context {
+                    break;
+                }
+                input.check_cancelled()?;
+                keep[index] = false;
+                (segments, base_window_tokens) = plan_segments(&keep);
+            }
+        }
         let reduction_ceiling = source_tokens.saturating_sub(source_tokens / 10);
         let digest_headroom = input
             .caps
