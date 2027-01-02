@@ -2405,20 +2405,21 @@ impl Store {
         );
         let receipt_id = attempt.final_receipt_id.context("missing final receipt")?;
         let evidence = self.external_evidence(receipt_id)?;
-        validate_evidence(self, operation.operation_id, attempt.attempt_id, &evidence)?;
+        let raw_bytes = validate_evidence(self, operation.operation_id, attempt.attempt_id, &evidence)?;
         let result = evidence
             .normalized_ref
             .as_ref()
             .map(|object| read_normalized_result(self, object))
             .transpose()?;
-        let outcome = match operation.outcome.unwrap() {
-            OperationOutcome::Succeeded => TaskOutcome::Succeeded,
-            OperationOutcome::Failed => TaskOutcome::Failed {
-                reason: "native operation failed; inspect sealed evidence".into(),
-            },
-            OperationOutcome::Cancelled => TaskOutcome::Cancelled,
-            OperationOutcome::Interrupted => TaskOutcome::Interrupted,
-        };
+        let raw_json = result
+            .is_none()
+            .then(|| crate::native_transition::parse_bounded_raw_json(&evidence.raw_ref, &raw_bytes))
+            .flatten();
+        let outcome = crate::native_transition::native_task_outcome(
+            operation.outcome.unwrap(),
+            result.as_ref(),
+            raw_json.as_ref(),
+        );
         Ok(CompletionMemo {
             operation_id: operation.operation_id,
             receipt_id,
@@ -2540,7 +2541,7 @@ fn validate_evidence(
     operation_id: EntityId,
     attempt_id: EntityId,
     evidence: &EvidenceReceipt,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     ensure!(
         evidence.operation_id == Some(operation_id) && evidence.attempt_id == Some(attempt_id),
         "receipt_identity_mismatch"
@@ -2551,7 +2552,7 @@ fn validate_evidence(
             && Digest::blake3(&bytes) == evidence.raw_ref.digest,
         "result_evidence_closure_incomplete"
     );
-    Ok(())
+    Ok(bytes)
 }
 
 fn read_normalized_result(store: &Store, object: &ObjectRef) -> Result<serde_json::Value> {
