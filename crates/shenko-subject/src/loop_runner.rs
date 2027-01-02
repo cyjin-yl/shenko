@@ -2404,6 +2404,7 @@ pub(super) fn append_step_context(
     state: &SubjectLoopState,
     awareness: &[String],
     obligations: &[PendingObligation],
+    semantic_wait_offered: bool,
     prompt: &mut SystemPrompt,
 ) {
 
@@ -2586,21 +2587,26 @@ pub(super) fn append_step_context(
     }
     prompt.finish_section("身份变动反馈", "Store · identity_receipt");
 
-    if let Some(wait) = &state.semantic_wait {
-        prompt.text.push_str(&crate::own_time::wait_text(wait, chrono::Utc::now()));
+    if semantic_wait_offered {
+        let is_quiet = state
+            .semantic_wait
+            .as_ref()
+            .is_some_and(|wait| wait.is_active() && state.quiet_wait == Some(wait.wait_id));
+        prompt.text.push_str(&crate::own_time::wait_status_line(
+            state.semantic_wait.as_ref(),
+            is_quiet,
+            chrono::Utc::now(),
+        ));
     }
     prompt.finish_section("语义等待", "Store · semantic_wait");
 
-    if let Some(receipt) = &state.semantic_wait_receipt {
-        // A step that never touched a wait must not manufacture wait chatter.
-        if receipt.intent_id.is_some()
-            || !matches!(receipt.outcome, SemanticWaitOutcome::Unchanged)
-        {
-            prompt.text.push_str("\n上一轮调整留意的结果：");
-            prompt.text.push_str(&serde_json::to_string(&receipt.outcome)
-                .expect("semantic wait receipt serializes"));
-            prompt.text.push('\n');
-        }
+    if semantic_wait_offered
+        && let Some(receipt) = &state.semantic_wait_receipt
+        && let SemanticWaitOutcome::Rejected { reason } = &receipt.outcome
+    {
+        prompt.text.push_str("\n上一轮 semantic_wait 未生效：");
+        prompt.text.push_str(&crate::own_time::summarize_wait_condition(reason, 200));
+        prompt.text.push('\n');
     }
 
     prompt.finish_section("留意变动反馈", "Store · semantic_wait_receipt");
@@ -2656,8 +2662,18 @@ pub(super) fn build_system_prompt(
     awareness: &[String],
     obligations: &[PendingObligation],
 ) -> String {
+    build_system_prompt_with_tools(state, awareness, obligations, true)
+}
+
+#[cfg(test)]
+pub(super) fn build_system_prompt_with_tools(
+    state: &SubjectLoopState,
+    awareness: &[String],
+    obligations: &[PendingObligation],
+    semantic_wait_offered: bool,
+) -> String {
     let mut prompt = stable_system_prompt(state);
-    append_step_context(state, awareness, obligations, &mut prompt);
+    append_step_context(state, awareness, obligations, semantic_wait_offered, &mut prompt);
     prompt.text
 }
 

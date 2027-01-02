@@ -10655,7 +10655,7 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
 
     // And the subject sees it: the next step's material names the gap.
     let mut prompt = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    crate::loop_runner::append_step_context(&subject, &[], &[], true, &mut prompt);
     let suffix = prompt.text;
     assert!(
         suffix.contains("你之前提过、但这台机器还没装对应工具的请求")
@@ -10738,7 +10738,7 @@ async fn typed_resource_share_updates_broker_and_returns_a_visible_revision() ->
         "the durable receipt names the applied revision"
     );
     let mut prompt = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    crate::loop_runner::append_step_context(&subject, &[], &[], true, &mut prompt);
     let suffix = prompt.text;
     assert!(
         suffix.contains("revision=1"),
@@ -10822,7 +10822,7 @@ async fn dispatched_but_refused_policy_is_not_projected_as_unbound() -> anyhow::
     );
 
     let mut prompt = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    crate::loop_runner::append_step_context(&subject, &[], &[], true, &mut prompt);
     let suffix = prompt.text;
     assert!(
         prompt
@@ -10906,7 +10906,7 @@ async fn stale_revision_and_missing_broker_project_distinct_blocked_reasons() ->
     assert!(attempted.is_empty());
 
     let mut prompt = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    crate::loop_runner::append_step_context(&subject, &[], &[], true, &mut prompt);
     assert!(prompt.sections.iter().any(|s| s.label == "未绑定意图"));
     assert!(prompt.sections.iter().any(|s| s.label == "派发前未通过"));
     let text = &prompt.text;
@@ -11008,7 +11008,7 @@ async fn blocked_policy_projection_is_branch_scoped_and_newest_first() -> anyhow
     assert!(!projected.iter().any(|i| other_ids.contains(&i.intent_id)));
 
     let mut prompt = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    crate::loop_runner::append_step_context(&subject, &[], &[], true, &mut prompt);
     assert!(prompt.text.contains(&format!("[intent {}]", cur_ids[9])));
     assert!(prompt.text.contains(&format!("[intent {}]", cur_ids[8])));
     assert!(!prompt.text.contains(&format!("[intent {}]", cur_ids[0])));
@@ -14800,6 +14800,300 @@ async fn grouped_short_prefix_batch_dispose_resolves_and_records_ignored_coverag
                 .unwrap_or_default()
                 .contains("1 条平台明确 @你的群聊消息"),
         "{coverage}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn semantic_wait_prompt_gated_on_offered_tool_and_omits_duplicate_receipt()
+-> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+
+    let stable_before = super::stable_system_prompt(&subject).text;
+
+    // 1. No active wait + semantic_wait offered -> single-line no-active-wait hint in tail.
+    let offered_none = super::build_system_prompt_with_tools(&subject, &[], &[], true);
+    assert!(offered_none.contains("当前语义等待：当前无活动等待；"), "{offered_none}");
+    assert!(!stable_before.contains("当前语义等待："), "static prefix must remain KV-cache stable");
+
+    // 2. Active wait + quiet_wait set -> single-line active status; non-rejected receipt omitted.
+    commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "开始等待。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({
+                "action": "start",
+                "condition": "等待打包回执",
+                "max_wait_secs": 300,
+                "quiet": true
+            }),
+        )],
+    )
+    .await;
+    let offered_active = super::build_system_prompt_with_tools(&subject, &[], &[], true);
+    assert!(offered_active.contains("当前语义等待：进行中（"), "{offered_active}");
+    assert!(offered_active.contains("已静默"), "{offered_active}");
+    assert!(
+        !offered_active.contains("上一轮调整留意的结果"),
+        "must not duplicate settled wait receipt alongside single-line status: {offered_active}"
+    );
+    assert_eq!(
+        super::stable_system_prompt(&subject).text,
+        stable_before,
+        "active semantic wait must not mutate static prefix"
+    );
+
+    // 3. When semantic_wait tool is NOT offered, inject neither status line nor receipt feedback.
+    subject.semantic_wait_receipt = Some(SemanticWaitReceipt {
+        step_id: subject.step.step_id,
+        intent_id: Some(EntityId::new()),
+        outcome: SemanticWaitOutcome::Rejected {
+            reason: "test rejection".into(),
+        },
+        wait: subject.semantic_wait.clone(),
+        committed_at: subject.head.committed_at,
+    });
+    let unoffered = super::build_system_prompt_with_tools(&subject, &[], &[], false);
+    assert!(!unoffered.contains("当前语义等待："), "{unoffered}");
+    assert!(!unoffered.contains("上一轮 semantic_wait 未生效"), "{unoffered}");
+
+    // 4. When offered AND last receipt was Rejected, surface bounded single-line rejection note.
+    let offered_rejected = super::build_system_prompt_with_tools(&subject, &[], &[], true);
+    assert!(
+        offered_rejected.contains("上一轮 semantic_wait 未生效：test rejection"),
+        "{offered_rejected}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn semantic_wait_schema_and_parse_enforce_per_action_matrix_and_600s_no_renewal()
+-> anyhow::Result<()> {
+    use shenko_types::output::OutputAction;
+    let (_dir, store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+
+    // 1. JSON Schema compatibility (flat object, no top-level oneOf/anyOf, 1..=600 cap, per-action docs).
+    let tools = crate::native_output::catalog(&subject)?;
+    let wait_tool = tools
+        .iter()
+        .find(|t| t.name == "semantic_wait")
+        .expect("semantic_wait tool in catalog");
+    assert_eq!(wait_tool.parameters["type"], serde_json::json!("object"));
+    assert_eq!(
+        wait_tool.parameters["additionalProperties"],
+        serde_json::json!(false)
+    );
+    assert!(
+        wait_tool.parameters.get("oneOf").is_none()
+            && wait_tool.parameters.get("anyOf").is_none(),
+        "top-level oneOf/anyOf breaks OpenAI/vLLM tool backends: {}",
+        wait_tool.parameters
+    );
+    assert_eq!(wait_tool.parameters["required"], serde_json::json!(["action"]));
+    assert_eq!(
+        wait_tool.parameters["properties"]["max_wait_secs"]["minimum"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        wait_tool.parameters["properties"]["max_wait_secs"]["maximum"],
+        serde_json::json!(600)
+    );
+    assert!(
+        wait_tool.description.contains("start")
+            && wait_tool.description.contains("continue")
+            && wait_tool.description.contains("replace")
+            && wait_tool.description.contains("end")
+            && wait_tool.description.contains("禁止传 condition、max_wait_secs"),
+        "{}",
+        wait_tool.description
+    );
+    // Pre-validator accepts legal payloads and rejects >600 or 0 at schema boundary.
+    assert!(wait_tool
+        .arguments(r#"{"action":"start","condition":"ok","max_wait_secs":600}"#)
+        .is_ok());
+    assert!(wait_tool
+        .arguments(r#"{"action":"start","condition":"too long","max_wait_secs":601}"#)
+        .is_err());
+    assert!(wait_tool
+        .arguments(r#"{"action":"start","condition":"zero","max_wait_secs":0}"#)
+        .is_err());
+
+    // Seal step 1 to get valid S0 source ref for native_output::parse checks.
+    execute_step(1, &[], &mut subject, &cancelled).await?;
+    let sealed = super::frozen_input(&store, &subject.step)?;
+    let parse_step_id = subject.step.step_id;
+    let parse_channels = subject.channels.clone();
+    let parse_wait = |wait: Option<&SemanticWait>, args: serde_json::Value| -> OutputAction {
+        let raw = store
+            .cas
+            .seal_object(b"check", "text/plain", "fixture", "raw", 1)
+            .unwrap()
+            .object;
+        let outcome = shenko_types::subject::SubjectModelOutcome {
+            schema_version: 3,
+            request_id: EntityId::new(),
+            result_ref: raw.clone(),
+            stop_reason: "tool_use".into(),
+            tool_calls: vec![shenko_types::output::ProviderToolCall {
+                id: format!("call_{}", EntityId::new()),
+                name: "semantic_wait".into(),
+                arguments: args.to_string(),
+            }],
+            raw_response: "{}".into(),
+            usage: None,
+        };
+        let ctx = crate::native_output::DecisionContext {
+            child_only: &[],
+            channels: &parse_channels,
+            wait,
+            events: &sealed.events,
+            store: &store,
+            source: &sealed.context.source,
+        };
+        crate::native_output::parse(
+            parse_step_id,
+            raw,
+            "check",
+            &outcome,
+            &tools,
+            &ctx,
+            false,
+        )
+        .unwrap()
+        .controls
+        .pop()
+        .unwrap()
+        .action
+    };
+
+    // 2. Class 1 (`no_active_wait`): continue/replace/end when no wait is active -> ToolError guiding to start.
+    for args in [
+        serde_json::json!({"action": "continue"}),
+        serde_json::json!({"action": "replace", "condition": "new", "reason": "why"}),
+        serde_json::json!({"action": "end", "reason": "done"}),
+    ] {
+        match parse_wait(None, args) {
+            OutputAction::ToolError { reason } => {
+                assert!(reason.contains("没有活动") && reason.contains("\"start\""), "{reason}");
+            }
+            other => panic!("expected no_active_wait ToolError, got {other:?}"),
+        }
+    }
+
+    // Commit a real active wait via S1 (200s, < 600s cap).
+    let open = tokio_util::sync::CancellationToken::new();
+    let start_body = chat_body(
+        "开启等待。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({"action": "start", "condition": "等待回归结果", "max_wait_secs": 200}),
+        )],
+    );
+    record_result_with_response(&store, &mut subject, "开启等待。", &start_body);
+    execute_step(1, &[], &mut subject, &open).await?;
+    let active = store.semantic_wait(agent)?.expect("active wait");
+
+    // 3. Class 2 (`start_while_active`): start while active -> ToolError disclosing active wait.
+    match parse_wait(
+        Some(&active),
+        serde_json::json!({"action": "start", "condition": "again", "max_wait_secs": 120}),
+    ) {
+        OutputAction::ToolError { reason } => {
+            assert!(
+                reason.contains("不能重复 start")
+                    && reason.contains("continue")
+                    && reason.contains("replace"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected start_while_active ToolError, got {other:?}"),
+    }
+
+    // 4. Class 3 (`continue_forbidden_args`): continue with condition or max_wait_secs -> ToolError.
+    for args in [
+        serde_json::json!({"action": "continue", "condition": "still waiting"}),
+        serde_json::json!({"action": "continue", "max_wait_secs": 600}),
+    ] {
+        match parse_wait(Some(&active), args) {
+            OutputAction::ToolError { reason } => {
+                assert!(
+                    reason.contains("禁止传入") && reason.contains("replace"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected continue_forbidden_args ToolError, got {other:?}"),
+        }
+    }
+
+    // 5. Class 4 (`replace_missing_reason`) + end forbidden args -> ToolError.
+    match parse_wait(
+        Some(&active),
+        serde_json::json!({"action": "replace", "condition": "新条件"}),
+    ) {
+        OutputAction::ToolError { reason } => {
+            assert!(reason.contains("缺少必填参数 reason"), "{reason}");
+        }
+        other => panic!("expected replace_missing_reason ToolError, got {other:?}"),
+    }
+    match parse_wait(
+        Some(&active),
+        serde_json::json!({"action": "end", "reason": "done", "quiet": true}),
+    ) {
+        OutputAction::ToolError { reason } => {
+            assert!(reason.contains("禁止传入 quiet"), "{reason}");
+        }
+        other => panic!("expected end forbidden arg ToolError, got {other:?}"),
+    }
+
+    // 6. 600s cap & no-renewal invariant on real Store S1:
+    //    `continue` keeps exact deadline; `replace(max_wait_secs=600)` caps at original deadline.
+    commit_tools(
+        &store,
+        &mut subject,
+        2,
+        &[],
+        "继续等。",
+        &[("semantic_wait", serde_json::json!({"action": "continue"}))],
+    )
+    .await;
+    let after_continue = store.semantic_wait(agent)?.expect("continued wait");
+    assert_eq!(after_continue.wait_id, active.wait_id);
+    assert_eq!(after_continue.deadline_at, active.deadline_at);
+
+    commit_tools(
+        &store,
+        &mut subject,
+        3,
+        &[],
+        "更换条件。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({
+                "action": "replace",
+                "condition": "只等最终发布确认",
+                "max_wait_secs": 600,
+                "reason": "目标收窄"
+            }),
+        )],
+    )
+    .await;
+    let after_replace = store.semantic_wait(agent)?.expect("replaced wait");
+    assert_ne!(after_replace.wait_id, active.wait_id);
+    assert!(
+        after_replace.deadline_at <= active.deadline_at,
+        "replace must never extend original deadline: {:?} > {:?}",
+        after_replace.deadline_at,
+        active.deadline_at
     );
     Ok(())
 }

@@ -156,28 +156,82 @@ pub(super) fn settles(output: &ParsedOutput, events: &[InboxEvent]) -> bool {
     chose_quiet(output) || Round::of(output, events) != Round::Acted && output.text.chars().count() <= SHORT_CHARS
 }
 
-pub(super) fn wait_text(wait: &SemanticWait, now: DateTime<Utc>) -> String {
-    let condition = &wait.condition;
-    match &wait.status {
-        SemanticWaitStatus::Active => {
-            let remaining_secs = (wait.deadline_at - now).num_seconds().max(0);
-            let mut text = format!(
-                "\n\n你在留意一件事，从 {} 到 {}（UTC，剩余约 {} 秒）：{condition}\n\
-                 留意不占用你，不用每一轮回报，这期间想做别的都可以做。它发生了，或者你不想再留意了，用 semantic_wait 的 end 结束；想换成别的用 replace；保持同一件事用 continue（不需要再次 start）。截止时间不会变。\n",
-                wait.started_at.format("%H:%M"),
-                wait.deadline_at.format("%H:%M"),
-                remaining_secs,
-            );
-            if wait.wake_filter.is_some() {
-                text.push_str(&shenko_types::subject::wakeup_rule_note(true, wait.wake_filter.as_ref()));
-                text.push('\n');
+/// Maximum Unicode scalar values preserved for the wait condition summary in
+/// the single-line S0 status notice so long conditions never bloat every turn.
+pub const MAX_WAIT_CONDITION_SUMMARY_CHARS: usize = 60;
+
+/// Truncate and collapse whitespace in a wait condition to a bounded single line.
+pub fn summarize_wait_condition(condition: &str, max_chars: usize) -> String {
+    let mut normalized = String::new();
+    let mut prev_space = false;
+    for ch in condition.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
             }
-            text
+        } else {
+            normalized.push(ch);
+            prev_space = false;
         }
-        // An ended wait is news once, not a standing fact about the present.
-        _ if now - wait.last_observed_at > TimeDelta::minutes(ENDED_MENTION_MINUTES) => String::new(),
-        SemanticWaitStatus::Expired { .. } => format!("\n\n你之前留意的事已经到了时限，这次留意结束了：{condition}\n"),
-        SemanticWaitStatus::Ended { reason } => format!("\n\n你结束了之前的留意（{reason}）：{condition}\n"),
+    }
+    let mut chars = normalized.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Single-line S0 semantic-wait status injected into the per-step dynamic tail
+/// only when `semantic_wait` is offered in this step's tool catalog.
+///
+/// Clearly distinguishes three states:
+/// 1. Active (`SemanticWaitStatus::Active`)
+/// 2. Just naturally expired (`SemanticWaitStatus::Expired` within
+///    `ENDED_MENTION_MINUTES`)
+/// 3. No active wait (`None`, `Ended`, or stale `Expired`)
+pub fn wait_status_line(
+    wait: Option<&SemanticWait>,
+    is_quiet: bool,
+    now: DateTime<Utc>,
+) -> String {
+    match wait {
+        Some(wait) if matches!(wait.status, SemanticWaitStatus::Active) => {
+            let remaining_secs = (wait.deadline_at - now).num_seconds().max(0);
+            let summary =
+                summarize_wait_condition(&wait.condition, MAX_WAIT_CONDITION_SUMMARY_CHARS);
+            let quiet_label = match (is_quiet, wait.wake_filter.is_some()) {
+                (true, true) => "已静默（含 wake_filter）",
+                (true, false) => "已静默",
+                (false, _) => "未静默",
+            };
+            format!(
+                "\n当前语义等待：进行中（剩余约 {remaining_secs} 秒，{quiet_label}，条件：{summary}）；无需重复 start；维持等待可不调用或仅传 action=\"continue\"（不传 condition/max_wait_secs）；变更条件用 action=\"replace\"（需带 reason）；结束用 action=\"end\"（需带 reason）。\n"
+            )
+        }
+        Some(wait)
+            if matches!(wait.status, SemanticWaitStatus::Expired { .. })
+                && now - wait.last_observed_at <= TimeDelta::minutes(ENDED_MENTION_MINUTES) =>
+        {
+            let summary =
+                summarize_wait_condition(&wait.condition, MAX_WAIT_CONDITION_SUMMARY_CHARS);
+            format!(
+                "\n当前语义等待：当前无活动等待（上一轮等待已到时限结束，原条件：{summary}）；若需再等请用 action=\"start\"（必填 condition、max_wait_secs），不要调 continue/replace。\n"
+            )
+        }
+        Some(wait)
+            if matches!(wait.status, SemanticWaitStatus::Ended { .. })
+                && now - wait.last_observed_at <= TimeDelta::minutes(ENDED_MENTION_MINUTES) =>
+        {
+            "\n当前语义等待：当前无活动等待（上一轮等待已结束）；如需等待请用 action=\"start\"（必填 condition、max_wait_secs），勿调 continue/replace/end。\n"
+                .to_owned()
+        }
+        _ => {
+            "\n当前语义等待：当前无活动等待；如需等待请用 action=\"start\"（必填 condition、max_wait_secs），勿调 continue/replace/end。\n"
+                .to_owned()
+        }
     }
 }
 
@@ -234,5 +288,127 @@ mod tests {
         assert!(rounds.text(at(12)).unwrap().contains("你想了 12 轮，其中 8 轮除了继续等待没有做别的，另外 3 轮读了新消息就接着等。"));
         // Everything old enough falls out, also without a new round.
         assert_eq!(rounds.text(at(200)), None);
+    }
+
+    #[test]
+    fn wait_status_line_renders_three_states_single_line_and_truncates_long_condition() {
+        use shenko_types::{
+            commit::CommitRef,
+            ids::LedgerSeq,
+            object::{Digest, ObjectRef, SchemaRef},
+            subject::WakeFilter,
+        };
+
+        let now = Utc::now();
+        let make_wait = |condition: &str,
+                         status: SemanticWaitStatus,
+                         deadline_offset_secs: i64,
+                         last_observed_offset_secs: i64,
+                         wake_filter: Option<WakeFilter>| {
+            let commit = CommitRef::new(EntityId::new(), LedgerSeq(1));
+            SemanticWait {
+                wait_id: EntityId::new(),
+                condition: condition.to_owned(),
+                started_at: now - TimeDelta::seconds(100),
+                deadline_at: now + TimeDelta::seconds(deadline_offset_secs),
+                context_ref: ObjectRef {
+                    digest: Digest::blake3(b"ctx"),
+                    bytes: 3,
+                    media_type: "application/json".into(),
+                    store_namespace: "test".into(),
+                    locator: "cas/ctx".into(),
+                    codec: SchemaRef {
+                        name: "raw".into(),
+                        major: 1,
+                        digest: Digest::blake3(b"raw"),
+                    },
+                },
+                model_binding_digest: Digest::blake3(b"binding"),
+                status,
+                last_observed_at: now + TimeDelta::seconds(last_observed_offset_secs),
+                created_step_id: EntityId::new(),
+                updated_commit: commit,
+                wake_filter,
+            }
+        };
+
+        // 1. Active wait with long multi-line condition and quiet=true + wake_filter.
+        let long_condition = format!("等待夜间打包完成\n{}", "子任务状态检查".repeat(20));
+        let active = make_wait(
+            &long_condition,
+            SemanticWaitStatus::Active,
+            480,
+            0,
+            Some(WakeFilter {
+                mentions_only: true,
+                include_chat_ids: Vec::new(),
+                exclude_chat_ids: Vec::new(),
+                sources: Vec::new(),
+            }),
+        );
+        let active_quiet = wait_status_line(Some(&active), true, now);
+        assert_eq!(active_quiet.trim().lines().count(), 1, "{active_quiet}");
+        assert!(active_quiet.contains("进行中"), "{active_quiet}");
+        assert!(active_quiet.contains("剩余约 480 秒"), "{active_quiet}");
+        assert!(active_quiet.contains("已静默（含 wake_filter）"), "{active_quiet}");
+        assert!(active_quiet.contains('…'), "long condition must truncate: {active_quiet}");
+        assert!(active_quiet.len() < 520, "bounded byte budget: {}", active_quiet.len());
+        assert!(active_quiet.contains("无需重复 start"), "{active_quiet}");
+        assert!(active_quiet.contains("action=\"continue\""), "{active_quiet}");
+        assert!(active_quiet.contains("不传 condition/max_wait_secs"), "{active_quiet}");
+        assert!(active_quiet.contains("action=\"replace\""), "{active_quiet}");
+        assert!(active_quiet.contains("reason"), "{active_quiet}");
+
+        let active_awake = wait_status_line(Some(&active), false, now);
+        assert_eq!(active_awake.trim().lines().count(), 1, "{active_awake}");
+        assert!(active_awake.contains("未静默"), "{active_awake}");
+
+        // 2. Just naturally expired wait (within ENDED_MENTION_MINUTES).
+        let just_expired = make_wait(
+            "等待发布验收",
+            SemanticWaitStatus::Expired {
+                reason: "semantic wait deadline reached".into(),
+            },
+            -10,
+            -5,
+            None,
+        );
+        let expired_line = wait_status_line(Some(&just_expired), false, now);
+        assert_eq!(expired_line.trim().lines().count(), 1, "{expired_line}");
+        assert!(expired_line.contains("当前无活动等待（上一轮等待已到时限结束"), "{expired_line}");
+        assert!(expired_line.contains("action=\"start\""), "{expired_line}");
+        assert!(expired_line.contains("不要调 continue/replace"), "{expired_line}");
+
+        // 3. No active wait (None, recent Ended, and stale Expired > ENDED_MENTION_MINUTES).
+        let none_line = wait_status_line(None, false, now);
+        assert_eq!(none_line.trim().lines().count(), 1, "{none_line}");
+        assert!(none_line.contains("当前无活动等待；"), "{none_line}");
+        assert!(none_line.contains("action=\"start\""), "{none_line}");
+        assert!(none_line.contains("勿调 continue/replace/end"), "{none_line}");
+
+        let stale_expired = make_wait(
+            "很久以前的等待",
+            SemanticWaitStatus::Expired {
+                reason: "semantic wait deadline reached".into(),
+            },
+            -1200,
+            -900,
+            None,
+        );
+        assert_eq!(wait_status_line(Some(&stale_expired), false, now), none_line);
+
+        let ended = make_wait(
+            "已手动结束",
+            SemanticWaitStatus::Ended {
+                reason: "任务完成".into(),
+            },
+            300,
+            -5,
+            None,
+        );
+        let ended_line = wait_status_line(Some(&ended), false, now);
+        assert_eq!(ended_line.trim().lines().count(), 1, "{ended_line}");
+        assert!(ended_line.contains("当前无活动等待（上一轮等待已结束）"), "{ended_line}");
+        assert!(ended_line.contains("勿调 continue/replace/end"), "{ended_line}");
     }
 }

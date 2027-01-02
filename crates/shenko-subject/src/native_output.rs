@@ -163,24 +163,25 @@ enum WaitAction {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WaitToolInput {
+    /// 操作类型（先看「当前语义等待」状态行再选）：start（仅无活动等待时开启；必填 condition、max_wait_secs；可选 quiet、wake_filter）、continue（已有活动等待时维持，不延长截止时间；无必填；可选 quiet、wake_filter、reason；禁止 condition、max_wait_secs）、replace（已有活动等待时更换条件，不延长原截止时间；必填 condition、reason；可选 max_wait_secs、quiet、wake_filter）、end（已有活动等待时提前结束；必填 reason；禁止 condition、max_wait_secs、quiet、wake_filter）。
     action: WaitAction,
-    /// start/replace 必填：自然语言备忘，不参与自动唤醒匹配。
+    /// 【仅 start/replace 必填；continue/end 禁止传入】自然语言备忘，说明你在留意什么；不参与自动唤醒匹配（要过滤唤醒请用 wake_filter）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     condition: Option<String>,
-    /// start 必填（1–600）；replace 可选，省略时沿用当前等待的时长上限（不延长原截止时间）。
+    /// 【start 必填（1–600 整数秒）；replace 可选（省略则沿用原时长且不延长原截止时间）；continue/end 禁止传入】单次等待最长 600 秒。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "u64")]
+    #[schemars(with = "u64", range(min = 1, max = 600))]
     max_wait_secs: Option<u64>,
-    /// start/continue/replace 可选。
+    /// 【start/continue/replace 可选；end 禁止传入】true 表示本次等待期间保持安静（不逐轮推理，仅在满足唤醒条件、出错或到时限时醒来）；false 或省略则照常逐轮思考。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     quiet: Option<bool>,
-    /// end/replace 必填；continue 可选。
+    /// 【end/replace 必填（非空）；continue 可选；start 无需传入】说明为何更换条件、结束或继续当前等待。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     reason: Option<String>,
-    /// 安静时过滤谁能叫醒你（mentions_only / include_chat_ids / exclude_chat_ids / sources，同时满足才叫醒，exclude 优先）。continue 时传入会更新过滤但不延长时间；信息不全的消息保险起见照常叫醒；到了 max_wait_secs 到点必醒。
+    /// 【start/continue/replace 可选；end 禁止传入】安静时过滤谁能叫醒你（mentions_only / include_chat_ids / exclude_chat_ids / sources，同时满足才叫醒，exclude 优先）。continue 时传入会更新过滤但不延长时间；信息不全的消息保险起见照常叫醒；到了 max_wait_secs 到点必醒。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wake_filter: Option<shenko_types::subject::WakeFilter>,
 }
@@ -243,7 +244,7 @@ pub fn catalog_for(
         subject_tool::<SteerSpec>("steer", "采用这一轮收到的实时插话。", &artifact),
         subject_tool::<PolicySpec>("policy", "提出对系统运行设置的调整请求。", &artifact),
         subject_tool::<ReconcileSpec>("reconcile", "有件事发出去后结果还不确定，如果决定先带着这份不确定往下做，用这个工具记下你的判断（不会把它改成成功，也不会重发）。", &artifact),
-        subject_tool::<WaitToolInput>("semantic_wait", "留意一件事，最长 600 秒；可以继续（continue）、结束（end）或换一件（replace），都不会拉长原来的截止时间。condition 只是写给自己的备忘，不会自动拿来做唤醒匹配；想挑着被叫醒，请填可选的 wake_filter。打开 quiet=true 安静下来时：没设 wake_filter 就只要有新的未处理消息都会叫醒你，设了就按里面的条件过滤；遇到运行出错或到了时间，不管怎么设都会叫醒你。调用后会告诉你实际生效的唤醒规则。", &artifact),
+        subject_tool::<WaitToolInput>("semantic_wait", "留意一件事（单次最长 600 秒；continue/replace/end 均不会延长原截止时间）。调用前先看「当前语义等待」状态行，再按 action 传参：\n- start（仅无活动等待或上一轮已到期后）：必填 condition、max_wait_secs（1–600）；可选 quiet、wake_filter；已有活动等待时禁止重复 start。\n- continue（仅已有活动等待时维持，其实也可不调用直接保持）：无必填；可选 quiet、wake_filter、reason；禁止传 condition、max_wait_secs。\n- replace（仅已有活动等待时更换条件）：必填 condition、reason；可选 max_wait_secs（1–600，省略沿用原时长且不延长原截止时间）、quiet、wake_filter。\n- end（仅已有活动等待时提前结束）：必填 reason；禁止传 condition、max_wait_secs、quiet、wake_filter。\ncondition 只是写给自己的备忘，不会自动做唤醒匹配；quiet=true 时想挑着被叫醒请填可选 wake_filter（没填则有新未处理消息即叫醒；出错或到时限必定叫醒）。调用后会返回实际生效的唤醒规则。", &artifact),
         subject_tool::<TaskCancelSpec>("task_cancel", "取消一个正在跑的子任务。取消只会停掉后续新动作，撤不回已经发出去的效果，也不会删掉原来的记录。", &artifact),
     ];
     if identity.is_some() {
@@ -492,8 +493,16 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                     Ok(OutputAction::TaskCancel { spec })
                 }
                 "semantic_wait" => {
-                    let no_active_wait = || {
-                        "本轮没有活动的语义等待。如需开始等待，可用 action=\"start\" 并提供 condition、max_wait_secs（1 至 600 秒）。".to_owned()
+                    let no_active_wait = || match wait.map(|w| &w.status) {
+                        Some(shenko_types::subject::SemanticWaitStatus::Expired { .. }) => {
+                            "当前没有活动的语义等待（上一轮等待已到时限自然结束），不能调用 replace 或 end。如需重新等待，请用 {\"action\":\"start\",\"condition\":\"等待条件\",\"max_wait_secs\":300}（1–600 秒，可选 quiet、wake_filter）。".to_owned()
+                        }
+                        Some(shenko_types::subject::SemanticWaitStatus::Ended { .. }) => {
+                            "当前没有活动的语义等待（上一轮等待已结束），不能调用 continue、replace 或 end。如需重新等待，请用 {\"action\":\"start\",\"condition\":\"等待条件\",\"max_wait_secs\":300}（1–600 秒，可选 quiet、wake_filter）。".to_owned()
+                        }
+                        _ => {
+                            "当前没有活动的语义等待，不能调用 continue、replace 或 end。如需开始等待，请用 {\"action\":\"start\",\"condition\":\"等待条件\",\"max_wait_secs\":300}（1–600 秒，可选 quiet、wake_filter）。".to_owned()
+                        }
                     };
                     let active_wait = || wait.filter(|w| w.is_active()).ok_or_else(no_active_wait);
                     let continuable_wait = || {
@@ -506,47 +515,97 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                         })
                         .ok_or_else(no_active_wait)
                     };
-                    let secs = |n: u64| if (1..=SemanticWait::MAX_WAIT_SECS).contains(&n) { Ok(n) } else { Err("等待时长须为 1 至 600 秒".to_owned()) };
+                    let secs = |n: u64| {
+                        if (1..=SemanticWait::MAX_WAIT_SECS).contains(&n) {
+                            Ok(n)
+                        } else {
+                            Err(format!(
+                                "semantic_wait 的 max_wait_secs 须为 1 至 {} 的整数秒（单次等待上限 {} 秒）。",
+                                SemanticWait::MAX_WAIT_SECS,
+                                SemanticWait::MAX_WAIT_SECS,
+                            ))
+                        }
+                    };
                     let input: WaitToolInput = argument(value)?;
                     let (change, quiet) = match input.action {
                         WaitAction::Start => {
-                            let condition = text(input.condition.ok_or_else(|| "semantic_wait start 需要 condition".to_owned())?)?;
-                            let max_wait_secs = secs(input.max_wait_secs.ok_or_else(|| "semantic_wait start 需要 max_wait_secs（1 至 600）".to_owned())?)?;
                             if let Some(active) = wait.filter(|w| w.is_active()) {
                                 let remaining = (active.deadline_at - active.last_observed_at).num_seconds().max(1);
-                                let summary: String = active.condition.chars().take(80).collect();
+                                let summary = crate::own_time::summarize_wait_condition(
+                                    &active.condition,
+                                    crate::own_time::MAX_WAIT_CONDITION_SUMMARY_CHARS,
+                                );
                                 return Err(format!(
-                                    "本轮开始时已有活动的语义等待（wait_id={}，截止 {} UTC，当时剩余约 {} 秒，条件：{}）。等待活动期间不能重复 start；请用 action=\"continue\" 继续当前等待，action=\"replace\"（需 condition、reason，max_wait_secs 可选）更换条件，或 action=\"end\"（需 reason）结束它；若已到期，请在下一轮看到过期后再 start。",
+                                    "本轮已有活动的语义等待（wait_id={}，截止 {} UTC，剩余约 {} 秒，条件：{}），活动期间不能重复 start。正确用法：维持等待可不调用或仅传 {{\"action\":\"continue\"}}（禁止传 condition/max_wait_secs）；更换条件用 {{\"action\":\"replace\",\"condition\":\"新条件\",\"reason\":\"变更原因\"}}（max_wait_secs 可选）；提前结束用 {{\"action\":\"end\",\"reason\":\"结束原因\"}}；若需重新 start，请等当前等待结束或到期后的下一轮再调用。",
                                     active.wait_id,
                                     active.deadline_at.format("%H:%M:%S"),
                                     remaining,
                                     summary,
                                 ));
                             }
+                            let condition = text(input.condition.ok_or_else(|| {
+                                "semantic_wait(action=\"start\") 缺少必填参数 condition。正确用法：{\"action\":\"start\",\"condition\":\"等待条件\",\"max_wait_secs\":300}（1–600 秒，可选 quiet、wake_filter）。".to_owned()
+                            })?)?;
+                            let max_wait_secs = secs(input.max_wait_secs.ok_or_else(|| {
+                                "semantic_wait(action=\"start\") 缺少必填参数 max_wait_secs（1–600 整数秒）。正确用法：{\"action\":\"start\",\"condition\":\"等待条件\",\"max_wait_secs\":300}（可选 quiet、wake_filter）。".to_owned()
+                            })?)?;
                             (SemanticWaitChange::Start { condition, max_wait_secs, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
                         }
                         WaitAction::Continue => {
-                            if input.condition.is_some() || input.max_wait_secs.is_some() {
-                                return Err("semantic_wait continue 只接受可选参数 quiet、wake_filter 和 reason".into());
-                            }
                             let target = continuable_wait()?;
+                            if input.condition.is_some() || input.max_wait_secs.is_some() {
+                                let mut forbidden = Vec::new();
+                                if input.condition.is_some() {
+                                    forbidden.push("condition");
+                                }
+                                if input.max_wait_secs.is_some() {
+                                    forbidden.push("max_wait_secs");
+                                }
+                                return Err(format!(
+                                    "semantic_wait(action=\"continue\") 禁止传入 {}（continue 不会修改条件或延长原截止时间）。维持当前等待可不调用或仅传 {{\"action\":\"continue\"}}（仅接受可选 quiet、wake_filter、reason）；若要更换条件请改用 {{\"action\":\"replace\",\"condition\":\"新条件\",\"reason\":\"变更原因\"}}。",
+                                    forbidden.join("、")
+                                ));
+                            }
                             (SemanticWaitChange::Continue { wait_id: target.wait_id, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
                         }
                         WaitAction::End => {
+                            let active = active_wait()?;
                             if input.condition.is_some() || input.max_wait_secs.is_some() || input.quiet.is_some() || input.wake_filter.is_some() {
-                                return Err("semantic_wait end 只接受 reason".into());
+                                let mut forbidden = Vec::new();
+                                if input.condition.is_some() {
+                                    forbidden.push("condition");
+                                }
+                                if input.max_wait_secs.is_some() {
+                                    forbidden.push("max_wait_secs");
+                                }
+                                if input.quiet.is_some() {
+                                    forbidden.push("quiet");
+                                }
+                                if input.wake_filter.is_some() {
+                                    forbidden.push("wake_filter");
+                                }
+                                return Err(format!(
+                                    "semantic_wait(action=\"end\") 禁止传入 {}，只接受必填参数 reason。正确用法：{{\"action\":\"end\",\"reason\":\"结束原因\"}}。",
+                                    forbidden.join("、")
+                                ));
                             }
-                            let reason = text(input.reason.ok_or_else(|| "semantic_wait end 需要 reason".to_owned())?)?;
-                            (SemanticWaitChange::End { wait_id: active_wait()?.wait_id, reason }, false)
+                            let reason = text(input.reason.ok_or_else(|| {
+                                "semantic_wait(action=\"end\") 缺少必填参数 reason。正确用法：{\"action\":\"end\",\"reason\":\"结束原因\"}。".to_owned()
+                            })?)?;
+                            (SemanticWaitChange::End { wait_id: active.wait_id, reason }, false)
                         }
                         WaitAction::Replace => {
                             let active = active_wait()?;
-                            let condition = text(input.condition.ok_or_else(|| "semantic_wait replace 需要 condition".to_owned())?)?;
+                            let condition = text(input.condition.ok_or_else(|| {
+                                "semantic_wait(action=\"replace\") 缺少必填参数 condition。正确用法：{\"action\":\"replace\",\"condition\":\"新条件\",\"reason\":\"变更原因\"}（max_wait_secs 可选，省略沿用原时长且不延长原截止时间）。".to_owned()
+                            })?)?;
                             let max_wait_secs = match input.max_wait_secs {
                                 Some(n) => secs(n)?,
                                 None => shenko_store::semantic_wait::inherited_replace_wait_secs(active),
                             };
-                            let reason = text(input.reason.ok_or_else(|| "semantic_wait replace 需要 reason".to_owned())?)?;
+                            let reason = text(input.reason.ok_or_else(|| {
+                                "semantic_wait(action=\"replace\") 缺少必填参数 reason（须说明更换条件的原因）。正确用法：{\"action\":\"replace\",\"condition\":\"新条件\",\"reason\":\"变更原因\"}（max_wait_secs 可选，省略沿用原时长且不延长原截止时间）。".to_owned()
+                            })?)?;
                             (SemanticWaitChange::Replace { wait_id: active.wait_id, condition, max_wait_secs, reason, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
                         }
                     };
