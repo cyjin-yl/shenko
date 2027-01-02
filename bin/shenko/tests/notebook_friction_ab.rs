@@ -405,6 +405,9 @@ async fn start_sample_proxy(upstream_base: &str, baseline: bool) -> SampleProxy 
 /// measured store does not leak extra settled task rows into the baseline arm.
 async fn produce_real_oversize_receipt(note_body: &str) -> Value {
     let (_guard, setup_store, setup_agent) = fixture();
+    setup_store
+        .start_subject_dispatcher()
+        .expect("start setup dispatcher");
     let (setup_head, _) = setup_store.load_subject(setup_agent).expect("setup head");
     let setup_scope = EntityId(setup_head.branch_id.0);
     let setup_ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(
@@ -845,7 +848,7 @@ async fn run_one_sample(
                 .collect::<Vec<_>>()
                 .join("\n");
             format!(
-                "准备换窗口了，请调用 context.notebook 将下面这批新阶段进展增量记入工作笔记（保留原有关键任务清单/里程碑，不要清空整本笔记，也不要超过 16384 字节，确保本步一次写入成功）：\n{new_progress}"
+                "准备换窗口了，请调用 context.notebook 把下面这批新阶段进展记录进工作笔记（保留原有关键任务清单/里程碑，不要清空整本笔记，也不要超过 16384 字节，请直接写入不要只调用 read）：\n{new_progress}"
             )
         }
         ScenarioKind::OversizeRecoveryWithBreakdown => {
@@ -1165,6 +1168,11 @@ async fn run_one_sample(
 
 #[tokio::test]
 async fn notebook_friction_real_model_ab() {
+    // Always verify the synthetic fixtures and real ContextNotebookHandler T2
+    // `note_oversize` receipt generator even when offline (no model URL set).
+    let _ = build_fictional_high_usage_notebook();
+    let _ = produce_real_oversize_receipt(&build_fictional_near_full_notebook()).await;
+
     let Ok(model_url) = std::env::var("SHENKO_LOCAL_MODEL_URL") else {
         eprintln!("skipping notebook_friction_real_model_ab: SHENKO_LOCAL_MODEL_URL not set");
         return;

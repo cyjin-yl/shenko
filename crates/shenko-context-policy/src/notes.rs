@@ -539,7 +539,7 @@ pub fn format_notebook_status_line(status: &NotebookStatusSnapshot) -> String {
     }
     if status.is_high_usage() {
         let mut line = format!(
-            "当前工作笔记 revision={}，已用 {}/{} 字节（{}%，已超过 {}% 上限，继续 append 容易触发 note_oversize，建议优先用 remove_section / upsert_section 整理精简；增量操作可直接传 expected_revision={}，注意这是笔记 revision，不是事件 seq；若要整篇 replace 且尚未读过 revision={} 的完整正文，请先 read 确认最新内容再重写，以免覆盖未读修改）。",
+            "当前工作笔记 revision={}，已用 {}/{} 字节（{}%，已超过 {}% 上限，继续 append 容易触发 note_oversize，建议优先用 remove_section / upsert_section 整理精简；增量操作（upsert_section / remove_section / append）无需先 read，可直接传 expected_revision={}，注意这是笔记 revision，不是事件 seq；仅在需要整篇 replace 且尚未读过 revision={} 完整正文时才需先 read 确认最新内容再重写，以免覆盖未读修改）。",
             status.revision,
             status.bytes,
             status.limit_bytes,
@@ -556,7 +556,7 @@ pub fn format_notebook_status_line(status: &NotebookStatusSnapshot) -> String {
         return line;
     }
     format!(
-        "当前工作笔记 revision={}，已用 {}/{} 字节（{}%）；增量操作（upsert_section / remove_section / append）可直接传 expected_revision={}（注意这是笔记 revision，不是事件 seq；若窗头快照版本号更旧，以这里的最新 revision 为准）；若要整篇 replace 且尚未读过 revision={} 的完整正文，请先 read 确认最新内容再重写，以免覆盖未读修改。",
+        "当前工作笔记 revision={}，已用 {}/{} 字节（{}%）；增量操作（upsert_section / remove_section / append）无需先 read，可直接传 expected_revision={}（注意这是笔记 revision，不是事件 seq；若窗头快照版本号更旧，以这里的最新 revision 为准）；仅在需要整篇 replace 且尚未读过 revision={} 完整正文时才需先 read 确认最新内容再重写，以免覆盖未读修改。",
         status.revision,
         status.bytes,
         status.limit_bytes,
