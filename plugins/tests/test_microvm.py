@@ -76,7 +76,31 @@ elif verb == "terminal":
 elif args[:3] == ["ssh", "key", "add"]:
     print("{}")
 elif args[:2] == ["ssh", "config"]:
-    print("Host hbx-" + box + "\\n    ProxyCommand \\"" + sys.argv[0] + "\\" --config \\"" + sys.argv[2] + "\\" ssh-proxy " + box)
+    if told.get("ssh_mode") == "known_hosts":
+        kh = os.path.join(home, ".ssh", "hbx", "known_hosts")
+        os.makedirs(os.path.dirname(kh), exist_ok=True)
+        port = told.get("ssh_port", 2222)
+        host_key = told.get("host_key", "AAAAC3NzaC1lZDI1NTE5AAAAITESTKEYONE")
+        entry = f"[127.0.0.1]:{port} ssh-ed25519 {host_key}\\n"
+        existing = open(kh, encoding="utf-8").read() if os.path.exists(kh) else ""
+        if told.get("kh_behavior") == "skip_if_present" and f"[127.0.0.1]:{port} " in existing:
+            pass
+        else:
+            with open(kh, "a", encoding="utf-8") as f:
+                f.write(entry)
+        strict_val = told.get("strict_val", "yes")
+        kh_directive = told.get("kh_directive", kh)
+        print(
+            f"Host hbx-{box}\\n"
+            f"    HostName 127.0.0.1\\n"
+            f"    Port {port}\\n"
+            f"    HostKeyAlias hbx-{box}\\n"
+            f"    StrictHostKeyChecking {strict_val}\\n"
+            f"    UserKnownHostsFile \\"{kh_directive}\\"\\n"
+            f"    ProxyCommand \\"{sys.argv[0]}\\" --config \\"{sys.argv[2]}\\" ssh-proxy {box}"
+        )
+    else:
+        print("Host hbx-" + box + "\\n    ProxyCommand \\"" + sys.argv[0] + "\\" --config \\"" + sys.argv[2] + "\\" ssh-proxy " + box)
 elif verb == "ssh-proxy":
     pass
 else:
@@ -273,6 +297,81 @@ class MicroVmPluginTests(unittest.TestCase):
                 self.call("microvm_manage", action="copy_in", name="dev", path="/home/vm-shared/big")
             self.assertEqual(over_ssh.call_count, sent)
         self.assertEqual(self.machines.shared("/home/vm-shared/a/b"), shared.resolve() / "a" / "b")
+
+    def test_rebuild_refreshes_vm_known_hosts_without_touching_others_or_host(self) -> None:
+        # Prepare a separate host ~/.ssh/known_hosts with the same [127.0.0.1]:2222 entry;
+        # the plugin must NEVER read or modify the host user's ~/.ssh/known_hosts.
+        fake_host_home = self.root / "host-home"
+        host_kh = fake_host_home / ".ssh" / "known_hosts"
+        host_kh.parent.mkdir(parents=True)
+        host_kh_original = "[127.0.0.1]:2222 ssh-ed25519 AAAAHOSTUSERENTRY\n"
+        host_kh.write_text(host_kh_original, encoding="utf-8")
+
+        kh = self.machines.hbx.home / ".ssh" / "hbx" / "known_hosts"
+        kh.parent.mkdir(parents=True, exist_ok=True)
+        unrelated_entry = "[127.0.0.1]:2223 ssh-ed25519 AAAAOTHERVMKEY\n"
+        other_alias_entry = "other-vm ssh-ed25519 AAAAOTHERALIASKEY\n"
+        kh.write_text(unrelated_entry + other_alias_entry, encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"HOME": str(fake_host_home)}):
+            # 1. Initial VM creation pins key 1 and enforces StrictHostKeyChecking=yes + private known_hosts.
+            self.tell(id="sbx-1", ssh_mode="known_hosts", ssh_port=2222, host_key="AAAAFIRSTVMKEY", strict_val="no")
+            failed, answer = self.call("microvm_manage", action="create", name="dev")
+            self.assertFalse(failed, answer)
+            cfg1 = Path(self.mounts()["dev"]["network"]["ssh_config_path"])
+            cfg1_text = cfg1.read_text(encoding="utf-8")
+            self.assertIn("StrictHostKeyChecking yes", cfg1_text)
+            self.assertNotIn("StrictHostKeyChecking no", cfg1_text)
+            self.assertIn(f'UserKnownHostsFile "{kh.resolve()}"', cfg1_text)
+            self.assertNotIn("/dev/null", cfg1_text)
+            kh_after_create = kh.read_text(encoding="utf-8")
+            self.assertIn("AAAAFIRSTVMKEY", kh_after_create)
+            self.assertIn(unrelated_entry, kh_after_create)
+            self.assertIn(other_alias_entry, kh_after_create)
+
+            # 2. Deleting VM removes only this VM's known_hosts entry and keeps unrelated VMs intact.
+            failed, answer = self.call("microvm_manage", action="delete", name="dev")
+            self.assertFalse(failed, answer)
+            kh_after_delete = kh.read_text(encoding="utf-8")
+            self.assertNotIn("AAAAFIRSTVMKEY", kh_after_delete)
+            self.assertIn(unrelated_entry, kh_after_delete)
+            self.assertIn(other_alias_entry, kh_after_delete)
+
+            # 3. Simulate an untracked stale entry (including comma-shared line & skip_if_present hbx behavior)
+            #    before rebuilding the VM with a brand new ED25519 host key on the same [127.0.0.1]:2222.
+            kh.write_text(
+                unrelated_entry
+                + "[127.0.0.1]:2222,keep-me-vm ssh-ed25519 AAAASTALESHARED\n"
+                + "[127.0.0.1]:2222 ssh-ed25519 AAAASTALEOLDKEY\n",
+                encoding="utf-8",
+            )
+            self.tell(
+                id="sbx-2",
+                ssh_mode="known_hosts",
+                ssh_port=2222,
+                host_key="AAAAREBUILTNEWKEY",
+                kh_behavior="skip_if_present",
+            )
+            failed, answer = self.call("microvm_manage", action="create", name="dev")
+            self.assertFalse(failed, answer)
+            kh_after_rebuild = kh.read_text(encoding="utf-8")
+            self.assertNotIn("AAAASTALEOLDKEY", kh_after_rebuild)
+            self.assertIn("keep-me-vm ssh-ed25519 AAAASTALESHARED", kh_after_rebuild)
+            self.assertNotIn("[127.0.0.1]:2222,keep-me-vm", kh_after_rebuild)
+            self.assertIn("[127.0.0.1]:2222 ssh-ed25519 AAAAREBUILTNEWKEY", kh_after_rebuild)
+            self.assertIn(unrelated_entry, kh_after_rebuild)
+
+            # 4. Unsafe UserKnownHostsFile (/dev/null) from hbx is rejected and confined to plugin-private known_hosts.
+            self.tell(id="sbx-2", ssh_mode="known_hosts", ssh_port=2222, host_key="AAAAREBUILTNEWKEY", kh_directive="/dev/null")
+            failed, answer = self.call("microvm_manage", action="ssh", name="dev")
+            self.assertFalse(failed, answer)
+            cfg2_text = Path(self.mounts()["dev"]["network"]["ssh_config_path"]).read_text(encoding="utf-8")
+            self.assertIn("StrictHostKeyChecking yes", cfg2_text)
+            self.assertNotIn("/dev/null", cfg2_text)
+            self.assertIn(str(self.data.resolve()), cfg2_text)
+
+        # Host user's ~/.ssh/known_hosts stayed byte-for-byte untouched.
+        self.assertEqual(host_kh.read_text(encoding="utf-8"), host_kh_original)
 
 
 if __name__ == "__main__":

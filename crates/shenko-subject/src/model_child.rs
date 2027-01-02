@@ -200,8 +200,12 @@ impl FrozenModelChild {
             !spec.goal.trim().is_empty() && spec.goal.len() <= 64 * 1024,
             "invalid model child goal"
         );
+        let system_prompt = spec
+            .system_prompt
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("invalid child semantic prompt"))?;
         ensure!(
-            !spec.system_prompt.trim().is_empty() && spec.system_prompt.len() <= 64 * 1024,
+            !system_prompt.trim().is_empty() && system_prompt.len() <= 64 * 1024,
             "invalid child semantic prompt"
         );
         ensure!(
@@ -307,7 +311,7 @@ impl FrozenModelChild {
         });
         let reply_target = spec.reply_grant.as_ref().map(|grant| grant.target.clone());
         let max_tokens = spec.max_tokens;
-        let prompt_fingerprint = Digest::blake3(spec.system_prompt.as_bytes());
+        let prompt_fingerprint = Digest::blake3(system_prompt.as_bytes());
         let toolset_fingerprint = Digest::blake3(&serde_json::to_vec(spec.tools_slice())?);
         Ok(Self {
             schema_version: schema,
@@ -457,6 +461,9 @@ struct ModelChildStepRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     dialogue: Vec<DialogueDelivery>,
     usage: Option<TokenUsage>,
+    /// Effective per-step output token cap sealed on this step, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u64>,
     output_ref: Option<ObjectRef>,
     complete: bool,
     /// Messages this step addressed to team peers.
@@ -561,6 +568,7 @@ enum ModelChildTermination {
 /// The binding is its sealed S0 transport, never mutable runtime environment.
 pub(crate) fn prepare_model_delegation(
     store: &Store,
+    agent_id: EntityId,
     task_id: EntityId,
     step: &SubjectStep,
     spec: &ModelChildSpec,
@@ -570,6 +578,21 @@ pub(crate) fn prepare_model_delegation(
 ) -> Result<DelegationIntent> {
     spec.validate_continuation_with(allow_missing_answer)?;
     let mut resolved_spec = spec.clone();
+    if resolved_spec.system_prompt.is_none() {
+        let Some(previous_id) = resolved_spec.continue_task_id else {
+            anyhow::bail!(
+                "system_prompt is required for a new model.child; only continuations with continue_task_id may omit it"
+            );
+        };
+        let inherited = store
+            .model_child_system_prompt(agent_id, previous_id)?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "continue_target_not_terminal_model_child: cannot inherit system_prompt from {previous_id}"
+                )
+            })?;
+        resolved_spec.system_prompt = Some(inherited);
+    }
     if resolved_spec.tools.is_none()
         && let Some(previous_id) = resolved_spec.continue_task_id
         && let Some(inherited) = store.model_child_tools(previous_id)?
@@ -577,6 +600,10 @@ pub(crate) fn prepare_model_delegation(
     {
         resolved_spec.tools = Some(inherited);
     }
+    let resolved_prompt = resolved_spec
+        .system_prompt
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("invalid child semantic prompt"))?;
     let frozen = FrozenModelChild::new(
         task_id,
         step.step_id,
@@ -589,7 +616,7 @@ pub(crate) fn prepare_model_delegation(
     Ok(DelegationIntent {
         intent_id: task_id,
         goal: spec.goal.clone(),
-        system_prompt: spec.system_prompt.clone(),
+        system_prompt: resolved_prompt,
         model: Some(spec.model.clone()),
         capabilities: vec![],
         budget_hint: Some(BudgetHint {
@@ -721,7 +748,7 @@ fn delegation_grammar(profile_id: &str, bindings: &[ProviderBinding]) -> String 
  \"reply_grant\":{{\"target\":{{\"schema_version\":2,\"channel\":\"…\",\"kind\":\"…\",\"id\":\"…\",\"account\":\"…\"}},\"allowed_message_types\":[\"text\"],\"expires_at\":\"…\"}},\
  \"continue_task_id\":\"<之前结束的子代理任务 id>\",\"owner_answer\":\"<你对它提问的回答>\",\
  \"name\":\"<给它起的名字>\",\"team\":\"<团队名>\"}}。\
-只有 goal、system_prompt、model、max_tokens 必填；新派子代理不传 tools 就是纯文本子代理，续跑时不传 tools 会沿用上次的工具授权，真想只让它纯文字回答要显式传 \"tools\":[] 清空授权。续跑上一次讨论时，通常要把 continue_task_id 和 owner_answer 成对传入；只有当上次终态回执明确写着 continuation.owner_answer_required=false（原任务因让出推理结束且没有遗留提问或未结对话）时，才可以只传 continue_task_id，请按原回执为准。\
+只有新建子代理时 goal、system_prompt、model、max_tokens 必填；传入 continue_task_id 续跑时可省略 system_prompt，会自动沿用上次封存的 system_prompt（传入新的非空 system_prompt 则覆盖为新指令）。新派子代理不传 tools 就是纯文本子代理，续跑时不传 tools 会沿用上次的工具授权，真想只让它纯文字回答要显式传 \"tools\":[] 清空授权。续跑上一次讨论时，通常要把 continue_task_id 和 owner_answer 成对传入；只有当上次终态回执明确写着 continuation.owner_answer_required=false（原任务因让出推理结束且没有遗留提问或未结对话）时，才可以只传 continue_task_id，请按原回执为准。\
 续跑只能用上次剩下的 token 和工具次数预算：上次结果里的 continuation.remaining_total_tokens / remaining_tool_calls 给出了上限，新 budget 超了会被拒掉。\
 reply_grant 是可选的发消息授权：target 必须填已注册渠道的目标对象——schema_version 固定填 2，id 填平台原始字符串标识（别填数字），account 填渠道账号（不确定就留空字符串）；kind 是聊天类型（如群聊、私聊），不是账号。\
 子代理每步做一次真实生成，可以调用你给它的已注册工具，结果带进下一步；它自己的单步输出上限不受你这轮限制，只受实际算力和它自己的 budget 约束。\
@@ -1149,7 +1176,7 @@ impl ModelChildHandler {
     ) -> String {
         let mut prompt = String::from(role_frame);
         prompt.push_str("\n\n");
-        prompt.push_str(&contract.spec.system_prompt);
+        prompt.push_str(contract.spec.system_prompt.as_deref().unwrap_or(""));
         prompt.push_str("\n\n");
         let absent: Vec<String> = contract.allowed_tools().iter()
             .filter(|grant| !offered.iter().any(|tool| matches!(&tool.executor, ToolExecutor::Native { kind, definition_version, .. }
@@ -3109,7 +3136,10 @@ impl ModelChildHandler {
         } else {
             Vec::new()
         };
-        let result = serde_json::json!({
+        let failure_diagnostic = (termination == ModelChildTermination::GenerationFailed)
+            .then(|| generation_failure_diagnostic(contract, history))
+            .flatten();
+        let mut result = serde_json::json!({
             "schema_version": 1,
             "task_id": contract.task_id,
             "termination": termination,
@@ -3141,6 +3171,9 @@ impl ModelChildHandler {
                 "step_index": record.step_index,
                 "request_id": record.request_id,
                 "stop_reason": record.stop_reason,
+                "max_tokens": record.max_tokens.unwrap_or(contract.max_tokens),
+                "output_tokens": record.usage.as_ref().and_then(|usage| usage.output_tokens),
+                "reasoning_bytes": record.reasoning.as_deref().map(str::len).unwrap_or(0),
                 "text_bytes": record.text.len(),
                 "tool_calls": record.tool_calls.len(),
                 "question": record.question,
@@ -3156,6 +3189,12 @@ impl ModelChildHandler {
             "transcript": history.records.iter().map(|record| ModelChildStepRecord { reasoning: None, ..record.clone() }).collect::<Vec<_>>(),
             "publications": publications,
         });
+        if let Some((summary, diagnostic)) = failure_diagnostic
+            && let Some(object) = result.as_object_mut()
+        {
+            object.insert("reason".into(), serde_json::Value::String(summary));
+            object.insert("failure_diagnostic".into(), diagnostic);
+        }
         let result_ref = seal_value(&self.store, &result, "model-child-result", 1)?;
         let digest = contract_digest();
         let version = VersionRef {
@@ -3359,6 +3398,85 @@ struct StepOutcome {
     operation: OperationRecord,
 }
 
+/// True when a provider stop reason reports output truncation at `max_tokens`.
+fn is_length_stop_reason(stop_reason: &str) -> bool {
+    matches!(
+        stop_reason.trim().to_ascii_lowercase().as_str(),
+        "length" | "max_tokens" | "max_output_tokens" | "incomplete" | "truncated"
+    )
+}
+
+/// Structured diagnostic for a failed generation step that hit `max_tokens`.
+/// Reports only observed facts from the sealed step record without turning the
+/// failed generation into a success.
+fn generation_failure_diagnostic(
+    contract: &FrozenModelChild,
+    history: &ChildHistory,
+) -> Option<(String, serde_json::Value)> {
+    let failed = history.records[history.inherited_count..]
+        .iter()
+        .find(|record| !record.complete)?;
+    if !is_length_stop_reason(&failed.stop_reason) {
+        return None;
+    }
+    let effective_max_tokens = failed.max_tokens.unwrap_or(contract.max_tokens);
+    let output_tokens = failed.usage.as_ref().and_then(|usage| usage.output_tokens);
+    let reasoning_bytes = failed.reasoning.as_deref().map(str::len).unwrap_or(0);
+    let reasoning_chars = failed
+        .reasoning
+        .as_deref()
+        .map(|text| text.chars().count())
+        .unwrap_or(0);
+    let text_bytes = failed.text.len();
+    let tool_calls = failed.calls.len().max(failed.tool_calls.len());
+    let visible_empty = failed.text.trim().is_empty() && tool_calls == 0;
+    let observed_reasoning_or_output =
+        reasoning_bytes > 0 || output_tokens.is_some_and(|tokens| tokens > 0);
+    let reason = if visible_empty && observed_reasoning_or_output {
+        "reasoning_truncated_at_max_tokens"
+    } else {
+        "output_truncated_at_max_tokens"
+    };
+    let output_tokens_display = output_tokens
+        .map(|tokens| tokens.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let (hint, summary) = if reason == "reasoning_truncated_at_max_tokens" {
+        (
+            format!(
+                "该步推理在思考阶段耗尽了单步 max_tokens（{effective_max_tokens}）上限，未产出完整正文或工具调用；这表示单步输出预算不足而非任务方案本身失败。可调大单步 max_tokens（同时确保 budget.max_total_tokens 足够），或将任务拆分为更小的步骤后重试。"
+            ),
+            format!(
+                "reasoning_truncated_at_max_tokens (step {}, cap {effective_max_tokens}, output {output_tokens_display}, stop_reason={}, reasoning_bytes={reasoning_bytes}, text_bytes={text_bytes}); raise max_tokens or split the task into smaller steps",
+                failed.step_index, failed.stop_reason
+            ),
+        )
+    } else {
+        (
+            format!(
+                "该步输出达到单步 max_tokens（{effective_max_tokens}）上限被截断，未执行本步任何工具或外发；可调大单步 max_tokens（同时确保 budget.max_total_tokens 足够），或将任务拆分为更小的步骤后重试。"
+            ),
+            format!(
+                "output_truncated_at_max_tokens (step {}, cap {effective_max_tokens}, output {output_tokens_display}, stop_reason={}, reasoning_bytes={reasoning_bytes}, text_bytes={text_bytes}); raise max_tokens or split the task into smaller steps",
+                failed.step_index, failed.stop_reason
+            ),
+        )
+    };
+    let diagnostic = serde_json::json!({
+        "reason": reason,
+        "step_index": failed.step_index,
+        "request_id": failed.request_id,
+        "stop_reason": failed.stop_reason,
+        "max_tokens": effective_max_tokens,
+        "output_tokens": output_tokens,
+        "reasoning_bytes": reasoning_bytes,
+        "reasoning_chars": reasoning_chars,
+        "text_bytes": text_bytes,
+        "tool_calls": tool_calls,
+        "hint": hint,
+    });
+    Some((summary, diagnostic))
+}
+
 fn task_outcome_name(outcome: &TaskOutcome) -> &'static str {
     match outcome {
         TaskOutcome::Succeeded => "succeeded",
@@ -3518,6 +3636,7 @@ impl InferenceReceiptSink for ChildStepSink {
             protocol_errors: vec![],
             dialogue: self.step.dialogue.clone(),
             usage: result.response.as_ref().and_then(|response| response.usage.clone()),
+            max_tokens: Some(self.step.max_tokens),
             output_ref,
             complete,
             tells: decoded.tells,
@@ -3854,7 +3973,7 @@ mod grant_account_tests {
     fn spec(target_account: &str, grant_account: Option<&str>) -> ModelChildSpec {
         ModelChildSpec {
             goal: "keep the external id".into(),
-            system_prompt: "you are the worker".into(),
+            system_prompt: Some("you are the worker".into()),
             model: "scripted".into(),
             profile_id: None,
             max_tokens: 256,
@@ -4147,6 +4266,7 @@ mod grant_account_tests {
             reasoning: None,
             output_ref: None,
             usage: None,
+            max_tokens: None,
             complete: true,
             calls: vec![call],
             tool_calls: vec![],
@@ -4291,6 +4411,7 @@ mod grant_account_tests {
                 reasoning: None,
                 output_ref: None,
                 usage: None,
+                max_tokens: None,
                 complete: true,
                 calls: vec![],
                 tool_calls: vec![],

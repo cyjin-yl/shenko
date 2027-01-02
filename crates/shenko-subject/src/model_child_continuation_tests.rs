@@ -249,6 +249,7 @@ async fn store_s1_missing_answer_rolls_back_continuation() -> anyhow::Result<()>
     paired.owner_answer = Some("继续核对".into());
     let mut intent = crate::model_child::prepare_model_delegation(
         store,
+        subject.agent_id,
         control.action_id,
         &step,
         &paired,
@@ -336,6 +337,184 @@ async fn recorded_continuation_reopens_replaces_and_commits_correction() -> anyh
         let replacement = record_result(&store, &mut subject, "已停止本次续传。");
         assert!(execute_step(seq, &[], &mut subject, &cancel).await?.is_some());
         assert_eq!(subject.head.committed_step_id, Some(replacement));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn continuation_omitting_system_prompt_inherits_frozen_prompt_and_runs() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let mut turn = 0usize;
+        loop {
+            let (mut socket, wire) = read_wire(&listener).await;
+            wires_tx.send(wire).unwrap();
+            turn += 1;
+            match turn {
+                1 => {
+                    reply_calls(
+                        &mut socket,
+                        "",
+                        &[("ask".into(), serde_json::json!({"question": "need owner confirmation"}))],
+                    )
+                    .await;
+                }
+                _ => {
+                    reply_text(&mut socket, "continued with inherited prompt").await;
+                }
+            }
+        }
+    });
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "subject-model".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+
+    let original_prompt = "INHERITED_FROZEN_CHILD_SYSTEM_PROMPT_678";
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation("child-model", original_prompt, "Initial question step.", 128),
+    )
+    .await;
+    let first_id = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .unwrap()
+        .1
+        .task_id;
+    let run = tokio::spawn(broker.run());
+    drive_until(
+        &native,
+        || store.external_task(first_id).unwrap().is_terminal(),
+        || first_id.to_string(),
+    )
+    .await;
+    let first_wire = wires_rx.recv().await.unwrap();
+    assert!(
+        first_wire["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|s| s.contains(original_prompt)),
+        "initial child must receive explicit system_prompt: {first_wire}"
+    );
+
+    // Continue the finished child via native tool call while omitting `system_prompt`.
+    let stop = CancellationToken::new();
+    stop.cancel();
+    execute_step(subject.step.step_no, &[], &mut subject, &stop).await?;
+    let continue_args = serde_json::json!({
+        "goal": "Finish after owner answer.",
+        "model": "child-model",
+        "max_tokens": 64,
+        "budget": {"max_steps": 2, "max_tool_calls": 1, "max_total_tokens": 128},
+        "continue_task_id": first_id,
+        "owner_answer": "proceed now",
+    });
+    let body = super::super::chat_body("", &[(&tool_name("model.child"), continue_args)]);
+    super::super::record_result_with_response(&store, &mut subject, "", &body);
+    let committed = execute_step(subject.step.step_no, &[], &mut subject, &CancellationToken::new()).await?;
+    assert!(committed.is_some(), "continuation omitting system_prompt must commit");
+
+    let second_id = store
+        .native_task_candidates_after(None, 8)?
+        .into_iter()
+        .map(|(_, task)| task.task_id)
+        .find(|id| *id != first_id)
+        .expect("continued model child task");
+    drive_until(
+        &native,
+        || store.native_task_result(second_id).unwrap().is_some(),
+        || second_id.to_string(),
+    )
+    .await;
+    let second_wire = wires_rx.recv().await.unwrap();
+    assert!(
+        second_wire["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|s| s.contains(original_prompt)),
+        "continued child must inherit original frozen system_prompt: {second_wire}"
+    );
+    let second_result = store.native_task_result(second_id)?.unwrap();
+    assert!(matches!(second_result.outcome, TaskOutcome::Succeeded));
+    assert_eq!(
+        second_result.result.as_ref().unwrap()["answer"],
+        "continued with inherited prompt"
+    );
+
+    // Reopen Store and verify both the explicit-prompt original and inherited-prompt continuation stay readable.
+    native.close_and_join(0).await;
+    drop(native);
+    drop(subject);
+    run.abort();
+    let _ = run.await;
+    drop(handle);
+    server.abort();
+    let _ = server.await;
+    drop(store);
+
+    let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    assert_eq!(
+        reopened.model_child_system_prompt(agent, first_id)?.as_deref(),
+        Some(original_prompt)
+    );
+    assert_eq!(
+        reopened.model_child_system_prompt(agent, second_id)?.as_deref(),
+        Some(original_prompt)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_child_without_system_prompt_is_rejected() -> anyhow::Result<()> {
+    for prompt_variant in [None, Some(""), Some("   ")] {
+        let (_dir, store, agent) = fixture();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (broker, handle) = Broker::with_local_provider(
+            LocalModelProvider::new(
+                format!("http://{}", listener.local_addr()?),
+                "subject-model".into(),
+            ),
+            1,
+        )?;
+        let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+        let native = service(&store, handle, subject.head.software_generation.clone());
+        let _publication = publish_service(&mut subject, &native);
+        let mut args = serde_json::json!({
+            "goal": "Fresh child missing prompt",
+            "model": "child-model",
+            "max_tokens": 64,
+        });
+        if let Some(prompt) = prompt_variant {
+            args["system_prompt"] = serde_json::json!(prompt);
+        }
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = read_wire(&listener).await;
+            reply_calls(&mut socket, "", &[(tool_name("model.child"), args)]).await;
+        });
+        let run = tokio::spawn(broker.run());
+        let original = subject.step.step_id;
+        let result = execute_step(1, &[], &mut subject, &CancellationToken::new()).await;
+        run.abort();
+        assert!(result?.is_none());
+        server.await?;
+        assert_replaced(
+            &subject,
+            original,
+            if prompt_variant.is_none() {
+                "system_prompt"
+            } else {
+                "invalid child semantic prompt"
+            },
+        )?;
     }
     Ok(())
 }

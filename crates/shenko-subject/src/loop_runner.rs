@@ -3926,7 +3926,7 @@ async fn execute_step_with_hooks(
                     let prepared = input.provider_binding.as_ref()
                         .ok_or_else(|| anyhow::anyhow!("model child requires a sealed provider transport"))
                         .and_then(|binding| crate::model_child::prepare_model_delegation(
-                            &store, control.action_id, &step, spec.as_ref(), binding,
+                            &store, state.agent_id, control.action_id, &step, spec.as_ref(), binding,
                             input.child_provider_bindings.as_deref(),
                             allow_missing_answer,
                         ));
