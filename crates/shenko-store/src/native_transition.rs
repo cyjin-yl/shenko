@@ -1902,5 +1902,53 @@ mod tests {
                 reason: LEGACY_NATIVE_FAILED_REASON.into(),
             }
         );
+
+        // Case C: `normalized_ref = None` with valid `application/json` `raw_ref` extracts
+        // the bounded failure summary consistently across `complete_native_task`,
+        // `NativeT2Plan::validate`, and `verify_native_evidence`.
+        let raw_json_bytes = br#"{"http_status":503,"error":"upstream gateway timeout"}"#;
+        let (raw_claim, raw_running, raw_op, raw_attempt, raw_receipt, raw_obj_ref, raw_res) =
+            run_case("web.read", None, raw_json_bytes, "application/json");
+        match &raw_res.outcome {
+            TaskOutcome::Failed { reason } => {
+                assert!(reason.contains("http=503"), "{reason}");
+                assert!(reason.contains("upstream gateway timeout"), "{reason}");
+                assert!(reason.chars().count() <= MAX_NATIVE_FAILED_REASON_CHARS);
+            }
+            other => panic!("expected Failed outcome from raw JSON, got {other:?}"),
+        }
+        let raw_plan = NativeT2Plan {
+            phase: NativeT2Phase::Complete { invocation: raw_claim.invocation.clone() },
+            task: raw_running.clone(),
+            completion: CompletionMemo {
+                operation_id: raw_op.operation_id,
+                receipt_id: raw_receipt.receipt_id,
+                invocation_id: raw_attempt.invocation_id,
+                outcome: raw_res.outcome.clone(),
+                result: None,
+                evidence_ref: raw_obj_ref.clone(),
+            },
+            operation: raw_op.clone(),
+            attempt: raw_attempt.clone(),
+            evidence: raw_receipt.clone(),
+        };
+        raw_plan.validate(&head).expect("raw JSON failure reason validates in plan");
+        store.verify_native_evidence(&raw_plan).expect("raw JSON failure reason matches E1");
+
+        let mut raw_legacy_plan = raw_plan.clone();
+        raw_legacy_plan.completion.outcome = TaskOutcome::Failed {
+            reason: LEGACY_NATIVE_FAILED_REASON.into(),
+        };
+        raw_legacy_plan.validate(&head).expect("legacy fallback remains valid for normalized=None");
+        store.verify_native_evidence(&raw_legacy_plan).expect("legacy fallback passes evidence check");
+
+        let mut raw_tampered_plan = raw_plan;
+        raw_tampered_plan.completion.outcome = TaskOutcome::Failed {
+            reason: "forged raw failure reason".into(),
+        };
+        assert!(
+            store.verify_native_evidence(&raw_tampered_plan).is_err(),
+            "tampered reason must fail raw E1 verification when normalized_ref is None"
+        );
     }
 }

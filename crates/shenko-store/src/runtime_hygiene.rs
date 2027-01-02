@@ -323,13 +323,17 @@ fn task_facts_with_operation(
     }
     let operation = read_task_operation(conn, record)?;
     if let Some(operation) = &operation {
-        facts.operation = Some(serde_json::json!({
+        let mut op_json = serde_json::json!({
             "operation_id": operation.operation_id,
             "state": operation.state,
             "effect": operation.effect_status,
             "outcome": operation.outcome,
             "logical_key": single_line_preview(&operation.logical_key, 80)
-        }));
+        });
+        if operation.outcome_conflict {
+            op_json["outcome_conflict"] = serde_json::json!(true);
+        }
+        facts.operation = Some(op_json);
     }
     if all_children || matches!(record.state, TaskState::Completing { .. }) {
         // 与父任务结算共用阻塞条件，按原始 owner 索引读取，不扫描整张任务表。
@@ -339,11 +343,9 @@ fn task_facts_with_operation(
             if facts.children.len() == 16 { facts.children_truncated = true; break; }
             let child: TaskRecord = serde_json::from_str(&row.get::<_, String>(2)?)?;
             if child.agent_id != record.agent_id || child.memos.contains_key(crate::child::COGNITION_IMPORTED) { continue; }
-            let child_op = read_task_operation(conn, &child)?;
-            let child_state = effective_task_state_label(&child, child_op.as_ref()).to_owned();
             let blocking = !row.get::<_, bool>(1)? || crate::child::unfinished_children(conn, child.task_id)?;
             facts.children.push(TaskChild { task_id: child.task_id, kind: child.kind,
-                state: child_state, blocking,
+                state: task_state_label(&child.state).0.to_owned(), blocking,
                 elapsed_secs: child.first_run_at.map(|at| (now-at).num_seconds().max(0)) });
         }
         if all_children && !facts.children_truncated {
@@ -383,14 +385,13 @@ impl Store {
         let now = Utc::now();
         let mut tasks = Vec::new();
         for task in records.into_iter().take(512) {
-            if task.agent_id != agent || Some(task.task_id) == exclude
+            let label = task_state_label(&task.state).0;
+            if task.agent_id != agent || Some(task.task_id) == exclude || state.is_some_and(|s| s != label)
                 || matches!(task.kind.as_str(), "subject_root" | "subject_publication")
                 || task.memos.contains_key(crate::child::COGNITION_IMPORTED)
                 || !crate::child::task_in_current_branch(&conn, &task, &head)? { continue; }
-            let (facts, operation) = task_facts_with_operation(&conn, &task, true)?;
-            let label = effective_task_state_label(&task, operation.as_ref());
-            if state.is_some_and(|s| s != label) { continue; }
             if tasks.len() == limit.clamp(1, 16) { truncated = true; break; }
+            let (facts, _) = task_facts_with_operation(&conn, &task, true)?;
             let mut row = serde_json::to_value(&facts)?;
             row["task_id"] = serde_json::json!(task.task_id);
             row["kind"] = serde_json::json!(task.kind);
@@ -2086,20 +2087,17 @@ mod tests {
         assert_eq!(state_of(inflight_task.task_id), "running");
 
         let branch = EntityId(head.branch_id.0);
+        // `inspect_tasks` preserves the documented 6-value `TaskState` contract
+        // (`pending/running/waiting/sleeping/completing/terminal`) while surfacing
+        // the resolved operation facts alongside it.
         let inspected = store
             .inspect_tasks(agent, branch, Some(failed_task.task_id), None, 1, None)
             .unwrap();
-        assert_eq!(inspected["tasks"][0]["state"], "failed");
+        assert_eq!(inspected["tasks"][0]["state"], "running");
         assert_eq!(inspected["tasks"][0]["operation"]["outcome"], "failed");
         let only_running = store
             .inspect_tasks(agent, branch, None, Some("running"), 16, None)
             .unwrap();
-        let running_ids: Vec<String> = only_running["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|row| row["task_id"].as_str().map(str::to_owned))
-            .collect();
-        assert_eq!(running_ids, vec![inflight_task.task_id.to_string()]);
+        assert_eq!(only_running["tasks"].as_array().unwrap().len(), 5);
     }
 }

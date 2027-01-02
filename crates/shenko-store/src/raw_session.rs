@@ -82,6 +82,49 @@ pub struct RuntimeErrorContext {
 }
 
 /// The event_type (and role) of committed runtime-error facts.
+/// Observed receipt state for an unanswered `CallStatus::Executed` native tool
+/// call on a branch, resolved via O(1) indexed lookups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeToolReceiptLookup {
+    /// A `tool_result` event already exists on this branch within
+    /// `(call_seq, leaf_seq]`, meaning it was delivered in an earlier step and
+    /// is outside or compacted out of the current context window.
+    DeliveredInHistory {
+        result_seq: u64,
+        failed_reason: Option<String>,
+    },
+    /// The `TaskResult` is persisted and genuinely queued in `inbox_events` for
+    /// delivery on this branch's lineage.
+    QueuedOnBranch { failed_reason: Option<String> },
+    /// Settled without a pending delivery on this branch (e.g. already
+    /// consumed/disposed on this branch or an ancestor, created on another
+    /// branch before/after fork, or refused/parked before arming).
+    SettledWithoutQueuedDelivery,
+}
+
+fn is_deliverable_deferred_disposition(disposition: &str) -> bool {
+    if disposition == "\"deferred\"" {
+        return true;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(disposition) else {
+        return false;
+    };
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.get("disposition").and_then(serde_json::Value::as_str) != Some("deferred") {
+        return false;
+    }
+    let reason = obj.get("reason").and_then(serde_json::Value::as_str);
+    !matches!(
+        reason,
+        Some(
+            crate::input_disposition::SYSTEM_DEFERRED_REASON
+                | crate::input_disposition::LEGACY_SYSTEM_DEFERRED_REASON
+        )
+    )
+}
+
 pub const RUNTIME_ERROR_EVENT_TYPE: &str = "runtime_error";
 
 const RUNTIME_ERROR_MESSAGE_MAX_CHARS: usize = 4096;
@@ -2112,6 +2155,211 @@ impl Store {
     pub fn subject_native_call(&self, branch: EntityId, action: EntityId) -> Result<Option<serde_json::Value>, ShenkoError> {
         let id = EntityId::derived("shenko.native-call-fact.v1", action.0.as_bytes());
         self.branch_history_event(branch, id)?.map(|row| serde_json::from_str(&row.data).map_err(ShenkoError::from)).transpose()
+    }
+
+    /// O(1) per-action receipt lookup for an unanswered `CallStatus::Executed`
+    /// native tool call on `branch`, bounded by `(call_seq, leaf_seq]`.
+    ///
+    /// Uses only primary-key / indexed lookups over `task_results`,
+    /// `session_events`, `subject_raw_inputs`, `inbox_events`, `tasks`,
+    /// `subject_branch_heads`, `subject_event_dispositions`, and
+    /// `message_filter_events` without scanning full branch history.
+    pub fn native_tool_receipt_status(
+        &self,
+        branch: EntityId,
+        action_id: EntityId,
+        call_seq: u64,
+        leaf_seq: u64,
+    ) -> Result<NativeToolReceiptLookup, ShenkoError> {
+        let call_seq_i64 = i64::try_from(call_seq).unwrap_or(i64::MAX);
+        let leaf_seq_i64 = i64::try_from(leaf_seq).unwrap_or(i64::MAX);
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn.transaction().map_err(storage_error)?;
+
+        let task_result = crate::child::read_result_for_task(&tx, action_id).map_err(storage_error)?;
+        let failed_reason = task_result.as_ref().and_then(|res| match &res.outcome {
+            shenko_types::task::TaskOutcome::Failed { reason }
+                if !reason.trim().is_empty()
+                    && reason != crate::native_transition::LEGACY_NATIVE_FAILED_REASON =>
+            {
+                Some(reason.clone())
+            }
+            _ => None,
+        });
+
+        let find_visible_tool_result = |candidate_id: EntityId| -> Result<Option<u64>, ShenkoError> {
+            let mut best: Option<u64> = None;
+            let mut consider = |row: (String, i64, String)| -> Result<(), ShenkoError> {
+                let (session_id_raw, seq, event_type) = row;
+                if event_type != "tool_result" || seq <= call_seq_i64 || seq > leaf_seq_i64 {
+                    return Ok(());
+                }
+                let Ok(session_id) = session_id_raw.parse::<EntityId>() else {
+                    return Ok(());
+                };
+                let visible = crate::subject_branches::history_segments(&tx, branch, seq, seq)?
+                    .iter()
+                    .any(|(scope, _, _)| *scope == session_id);
+                if visible && let Ok(seq_u64) = u64::try_from(seq) {
+                    best = Some(best.map_or(seq_u64, |prev| prev.max(seq_u64)));
+                }
+                Ok(())
+            };
+
+            if let Some(row) = tx
+                .query_row(
+                    "SELECT session_id, seq, event_type FROM session_events WHERE event_id=?1",
+                    [candidate_id.to_string()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+                )
+                .optional()
+                .map_err(storage_error)?
+            {
+                consider(row)?;
+            }
+
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT raw_event_id FROM subject_raw_inputs
+                     WHERE source_event_id=?1
+                     ORDER BY seq DESC LIMIT 8",
+                )
+                .map_err(storage_error)?;
+            let raw_ids = stmt
+                .query_map([candidate_id.to_string()], |row| row.get::<_, String>(0))
+                .map_err(storage_error)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(storage_error)?;
+            drop(stmt);
+            for raw_id in raw_ids {
+                if let Some(row) = tx
+                    .query_row(
+                        "SELECT session_id, seq, event_type FROM session_events WHERE event_id=?1",
+                        [&raw_id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+                    )
+                    .optional()
+                    .map_err(storage_error)?
+                {
+                    consider(row)?;
+                }
+            }
+            Ok(best)
+        };
+
+        let mut delivered_seq: Option<u64> = None;
+        if let Some(res) = &task_result
+            && let Some(seq) = find_visible_tool_result(res.result_id)?
+        {
+            delivered_seq = Some(seq);
+        }
+        let decision_id = EntityId::derived("shenko.native-decision-result.v1", action_id.0.as_bytes());
+        if let Some(seq) = find_visible_tool_result(decision_id)? {
+            delivered_seq = Some(delivered_seq.map_or(seq, |prev| prev.max(seq)));
+        }
+        if let Some(result_seq) = delivered_seq {
+            tx.commit().map_err(storage_error)?;
+            return Ok(NativeToolReceiptLookup::DeliveredInHistory {
+                result_seq,
+                failed_reason,
+            });
+        }
+
+        let Some(res) = task_result else {
+            tx.commit().map_err(storage_error)?;
+            return Ok(NativeToolReceiptLookup::SettledWithoutQueuedDelivery);
+        };
+
+        let inbox_row: Option<(String, String, String, i64)> = tx
+            .query_row(
+                "SELECT agent_id, kind, source, consumed FROM inbox_events WHERE event_id=?1",
+                [res.result_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let Some((agent_raw, kind, source, consumed)) = inbox_row else {
+            tx.commit().map_err(storage_error)?;
+            return Ok(NativeToolReceiptLookup::SettledWithoutQueuedDelivery);
+        };
+        if kind != "task_result" || source != "native-child" {
+            tx.commit().map_err(storage_error)?;
+            return Ok(NativeToolReceiptLookup::SettledWithoutQueuedDelivery);
+        }
+        let Ok(agent_id) = agent_raw.parse::<EntityId>() else {
+            tx.commit().map_err(storage_error)?;
+            return Ok(NativeToolReceiptLookup::SettledWithoutQueuedDelivery);
+        };
+        let Ok(head) = crate::child::read_head(&tx, agent_id) else {
+            tx.commit().map_err(storage_error)?;
+            return Ok(NativeToolReceiptLookup::SettledWithoutQueuedDelivery);
+        };
+        if head.branch_id.0 != branch.0 {
+            tx.commit().map_err(storage_error)?;
+            return Ok(NativeToolReceiptLookup::SettledWithoutQueuedDelivery);
+        }
+        let Some(task) = crate::child::read_task(&tx, action_id).map_err(storage_error)? else {
+            tx.commit().map_err(storage_error)?;
+            return Ok(NativeToolReceiptLookup::SettledWithoutQueuedDelivery);
+        };
+        if task.agent_id != agent_id
+            || !crate::child::task_in_current_branch(&tx, &task, &head).map_err(storage_error)?
+        {
+            tx.commit().map_err(storage_error)?;
+            return Ok(NativeToolReceiptLookup::SettledWithoutQueuedDelivery);
+        }
+        let quarantined: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM message_filter_events
+                 WHERE event_id=?1 AND agent_id=?2 AND state='quarantined' LIMIT 1",
+                params![res.result_id.to_string(), agent_raw],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        if quarantined.is_some() {
+            tx.commit().map_err(storage_error)?;
+            return Ok(NativeToolReceiptLookup::SettledWithoutQueuedDelivery);
+        }
+
+        let disposition: Option<String> = tx
+            .query_row(
+                "WITH RECURSIVE lineage(branch_id, depth) AS (
+                     SELECT ?1, 0
+                     UNION ALL
+                     SELECT f.parent_branch_id, l.depth + 1
+                     FROM subject_branch_forks f
+                     JOIN lineage l ON f.branch_id = l.branch_id
+                     WHERE l.depth < (SELECT COUNT(*) FROM subject_branch_forks)
+                 )
+                 SELECT d.disposition
+                 FROM subject_event_dispositions d
+                 JOIN lineage l ON l.branch_id = d.branch_id
+                 WHERE d.event_id = ?2
+                 ORDER BY l.depth LIMIT 1",
+                params![branch.to_string(), res.result_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+
+        let queued = match disposition.as_deref() {
+            None => consumed == 0,
+            Some(disp) => is_deliverable_deferred_disposition(disp),
+        };
+        tx.commit().map_err(storage_error)?;
+        if queued {
+            Ok(NativeToolReceiptLookup::QueuedOnBranch { failed_reason })
+        } else {
+            Ok(NativeToolReceiptLookup::SettledWithoutQueuedDelivery)
+        }
     }
 
     /// Capture a real local-memory or publication receipt in its effect's
