@@ -10655,7 +10655,7 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
 
     // And the subject sees it: the next step's material names the gap.
     let mut prompt = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    crate::loop_runner::append_step_context(&subject, &[], &[], false, &mut prompt);
     let suffix = prompt.text;
     assert!(
         suffix.contains("你之前提过、但这台机器还没装对应工具的请求")
@@ -10738,7 +10738,7 @@ async fn typed_resource_share_updates_broker_and_returns_a_visible_revision() ->
         "the durable receipt names the applied revision"
     );
     let mut prompt = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    crate::loop_runner::append_step_context(&subject, &[], &[], false, &mut prompt);
     let suffix = prompt.text;
     assert!(
         suffix.contains("revision=1"),
@@ -10822,7 +10822,7 @@ async fn dispatched_but_refused_policy_is_not_projected_as_unbound() -> anyhow::
     );
 
     let mut prompt = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    crate::loop_runner::append_step_context(&subject, &[], &[], false, &mut prompt);
     let suffix = prompt.text;
     assert!(
         prompt
@@ -10906,7 +10906,7 @@ async fn stale_revision_and_missing_broker_project_distinct_blocked_reasons() ->
     assert!(attempted.is_empty());
 
     let mut prompt = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    crate::loop_runner::append_step_context(&subject, &[], &[], false, &mut prompt);
     assert!(prompt.sections.iter().any(|s| s.label == "未绑定意图"));
     assert!(prompt.sections.iter().any(|s| s.label == "派发前未通过"));
     let text = &prompt.text;
@@ -11008,7 +11008,7 @@ async fn blocked_policy_projection_is_branch_scoped_and_newest_first() -> anyhow
     assert!(!projected.iter().any(|i| other_ids.contains(&i.intent_id)));
 
     let mut prompt = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    crate::loop_runner::append_step_context(&subject, &[], &[], false, &mut prompt);
     assert!(prompt.text.contains(&format!("[intent {}]", cur_ids[9])));
     assert!(prompt.text.contains(&format!("[intent {}]", cur_ids[8])));
     assert!(!prompt.text.contains(&format!("[intent {}]", cur_ids[0])));
@@ -14831,7 +14831,7 @@ impl shenko_kernel::NativeTaskHandler for StubNotebookTool {
         &self,
         _invocation: shenko_kernel::NativeTaskInvocation,
     ) -> anyhow::Result<shenko_types::operation::OperationRecord> {
-        anyhow::bail!("stub notebook tool should not execute")
+        Err(anyhow::anyhow!("stub notebook tool should not execute"))
     }
 
     async fn reconcile(
@@ -14839,7 +14839,7 @@ impl shenko_kernel::NativeTaskHandler for StubNotebookTool {
         _task: &shenko_types::task::TaskRecord,
         _operation_id: EntityId,
     ) -> anyhow::Result<shenko_types::operation::OperationRecord> {
-        anyhow::bail!("stub notebook tool should not reconcile")
+        Err(anyhow::anyhow!("stub notebook tool should not reconcile"))
     }
 }
 
@@ -14865,8 +14865,18 @@ async fn step_context_projects_live_notebook_status_and_rollover_reminder_withou
         max_context: 10_000,
         policy_epoch: 1,
     });
+    let notebook_offered_default = crate::native_output::catalog(&subject)
+        .map(|tools| crate::loop_runner::has_notebook_tool(&tools))
+        .unwrap_or(false);
+    assert!(!notebook_offered_default);
     let mut prompt_without_tool = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt_without_tool);
+    crate::loop_runner::append_step_context(
+        &subject,
+        &[],
+        &[],
+        notebook_offered_default,
+        &mut prompt_without_tool,
+    );
     assert!(
         !prompt_without_tool.text.contains("[工作笔记状态]")
             && !prompt_without_tool.text.contains("context.notebook"),
@@ -14876,7 +14886,7 @@ async fn step_context_projects_live_notebook_status_and_rollover_reminder_withou
 
     // 1. With `context.notebook` offered, empty notebook + rollover reminder reports revision=0.
     let mut prompt_empty = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context_with_tools(&subject, &[], &[], true, &mut prompt_empty);
+    crate::loop_runner::append_step_context(&subject, &[], &[], true, &mut prompt_empty);
     assert!(
         prompt_empty.text.contains("尚未建立工作笔记（revision=0"),
         "{}",
@@ -14905,7 +14915,7 @@ async fn step_context_projects_live_notebook_status_and_rollover_reminder_withou
     // Still suppressed on regular step when `context.notebook` is not offered.
     subject.pending_reminder = None;
     let mut prompt_unoffered_regular = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt_unoffered_regular);
+    crate::loop_runner::append_step_context(&subject, &[], &[], false, &mut prompt_unoffered_regular);
     assert!(
         !prompt_unoffered_regular.text.contains("[工作笔记状态]"),
         "{}",
@@ -14919,7 +14929,7 @@ async fn step_context_projects_live_notebook_status_and_rollover_reminder_withou
         policy_epoch: 1,
     });
     let mut prompt_reminder = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context_with_tools(&subject, &[], &[], true, &mut prompt_reminder);
+    crate::loop_runner::append_step_context(&subject, &[], &[], true, &mut prompt_reminder);
     assert!(prompt_reminder.text.contains("revision=12"), "{}", prompt_reminder.text);
     assert!(
         prompt_reminder.text.contains(&format!(
@@ -14942,7 +14952,7 @@ async fn step_context_projects_live_notebook_status_and_rollover_reminder_withou
     // 3. Regular step with `context.notebook` offered still exposes live revision in dynamic tail.
     subject.pending_reminder = None;
     let mut prompt_regular = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context_with_tools(&subject, &[], &[], true, &mut prompt_regular);
+    crate::loop_runner::append_step_context(&subject, &[], &[], true, &mut prompt_regular);
     assert!(
         prompt_regular.text.contains("[工作笔记状态]")
             && prompt_regular.text.contains("revision=12")

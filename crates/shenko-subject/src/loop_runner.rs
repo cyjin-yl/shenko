@@ -2415,18 +2415,6 @@ pub(super) fn append_step_context(
     state: &SubjectLoopState,
     awareness: &[String],
     obligations: &[PendingObligation],
-    prompt: &mut SystemPrompt,
-) {
-    let notebook_tool_offered = crate::native_output::catalog(state)
-        .map(|tools| has_notebook_tool(&tools))
-        .unwrap_or(false);
-    append_step_context_with_tools(state, awareness, obligations, notebook_tool_offered, prompt);
-}
-
-pub(super) fn append_step_context_with_tools(
-    state: &SubjectLoopState,
-    awareness: &[String],
-    obligations: &[PendingObligation],
     notebook_tool_offered: bool,
     prompt: &mut SystemPrompt,
 ) {
@@ -2714,7 +2702,10 @@ pub(super) fn build_system_prompt(
     obligations: &[PendingObligation],
 ) -> String {
     let mut prompt = stable_system_prompt(state);
-    append_step_context(state, awareness, obligations, &mut prompt);
+    let notebook_tool_offered = crate::native_output::catalog(state)
+        .map(|tools| has_notebook_tool(&tools))
+        .unwrap_or(false);
+    append_step_context(state, awareness, obligations, notebook_tool_offered, &mut prompt);
     prompt.text
 }
 
