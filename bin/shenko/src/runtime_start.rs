@@ -803,6 +803,13 @@ async fn run_deterministic_ui(
             if let Some(evidence) = model_health.restoration_evidence(runtime_instance)
                 && host_stop.claim_restoration(evidence)
             { break; }
+            if model_profile.configured
+                && let Some(facts) = model_health.refusal(runtime_instance)
+            {
+                live.set_subject_blocked_state(Some(
+                    crate::runtime_subject::model_blocked_state(&facts, None, None, None, None, None),
+                ));
+            }
             model_health.wait_for_change().await;
         }
     };

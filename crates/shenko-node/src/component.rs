@@ -87,6 +87,33 @@ pub enum ModelUsabilityOutcome {
 }
 
 const CLOCK_PUT_BACK: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+/// Initial cooldown before the first read-only recovery probe after model
+/// eligibility is withdrawn.
+pub const RECOVERY_PROBE_BASE_SECS: i64 = 30;
+/// Upper bound on backoff between repeated failed read-only recovery probes
+/// while blocked (`30s -> 60s -> 120s` capped).
+pub const RECOVERY_PROBE_MAX_SECS: i64 = 120;
+
+fn recovery_probe_backoff_secs(failed_probes: u32) -> i64 {
+    let shift = failed_probes.min(3);
+    RECOVERY_PROBE_BASE_SECS
+        .saturating_mul(1_i64 << shift)
+        .min(RECOVERY_PROBE_MAX_SECS)
+}
+
+/// Scheduling directive for the background model-health monitor derived
+/// directly from `ModelEligibility` state at a given timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryProbeSchedule {
+    /// Normal periodic monitoring cadence (eligible, or hard-rejected by
+    /// `generation_blocked` where a metadata probe cannot clear the refusal).
+    Routine,
+    /// Blocked awaiting a read-only recovery probe at or after this timestamp.
+    RecoveryAt(chrono::DateTime<chrono::Utc>),
+    /// Eligible inside a finite `half_open_until` window; re-evaluate when
+    /// `until` elapses so the next recovery probe runs at `next_recovery_probe_after`.
+    HalfOpenUntil(chrono::DateTime<chrono::Utc>),
+}
 
 /// Local, binding-specific eligibility. A heartbeat never renews evidence.
 /// Unknown preserves the original expiry. Metadata and generation failures
@@ -105,6 +132,12 @@ pub struct ModelEligibility {
     capability_failures: u32,
     generation_failures: u32,
     generation_blocked: bool,
+    /// Process-local count of consecutive due recovery probes that still could
+    /// not establish reachability while blocked. Drives bounded backoff
+    /// (`30s -> 60s -> 120s`) without altering schema-version-1 JSON on disk
+    /// so rolling back to an older binary with `deny_unknown_fields` succeeds.
+    #[serde(skip)]
+    recovery_probe_failures: u32,
     /// A metadata-backed recovery window is finite and never renewed by
     /// repeated probes. It is permission for bounded new work, not a claim
     /// that generation succeeded or an instruction to replay unknown debt.
@@ -118,6 +151,11 @@ pub struct ModelEligibility {
 impl ModelEligibility {
     /// Public diagnostics without the observation body or binding identifiers.
     pub fn evidence_facts_at(&self, now: chrono::DateTime<chrono::Utc>) -> serde_json::Value {
+        let effective_retry_after = if self.half_open_until.is_some_and(|until| now < until) {
+            self.retry_after
+        } else {
+            self.retry_after.max(self.next_recovery_probe_after)
+        };
         serde_json::json!({
             "evidence_present": self.evidence.is_some(),
             "evidence_fresh": self.evidence.as_ref().is_some_and(|e| e.is_fresh_at(now)),
@@ -125,8 +163,77 @@ impl ModelEligibility {
             "generation_blocked": self.generation_blocked,
             "half_open_until": self.half_open_until,
             "next_recovery_probe_after": self.next_recovery_probe_after,
-            "retry_after": self.retry_after,
+            "retry_after": effective_retry_after,
         })
+    }
+
+    fn clock_was_put_back_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        let max_legitimate_ahead = if self.half_open_until.is_some_and(|until| now < until) {
+            chrono::Duration::minutes(5) + chrono::Duration::seconds(RECOVERY_PROBE_BASE_SECS)
+        } else {
+            CLOCK_PUT_BACK
+        };
+        self.last_observed_at
+            .is_some_and(|last| last - now > CLOCK_PUT_BACK)
+            || self
+                .next_recovery_probe_after
+                .max(self.retry_after)
+                .is_some_and(|after| after - now > max_legitimate_ahead)
+    }
+
+    pub fn recovery_probe_schedule_at(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> RecoveryProbeSchedule {
+        if self.generation_blocked {
+            return RecoveryProbeSchedule::Routine;
+        }
+        // A clock put back by more than CLOCK_PUT_BACK leaves persisted times
+        // in the future. Do not trust those stale deadlines before `observe()`
+        // gets a chance to reset them; allow an immediate recovery probe.
+        if self.clock_was_put_back_at(now) {
+            return RecoveryProbeSchedule::RecoveryAt(now);
+        }
+        if let Some(until) = self.half_open_until
+            && now < until
+        {
+            return RecoveryProbeSchedule::HalfOpenUntil(until);
+        }
+        let needs_recovery = self.generation_failures >= 2
+            || self.capability_failures >= 2
+            || (self.generation_failures > 0
+                && self.evidence.as_ref().is_none_or(|prior| !prior.is_fresh_at(now)))
+            || self.evidence.as_ref().is_some_and(|prior| !prior.is_fresh_at(now))
+            || (self.evidence.is_none()
+                && (self.next_recovery_probe_after.is_some() || self.retry_after.is_some()));
+        if needs_recovery {
+            let due = self
+                .next_recovery_probe_after
+                .max(self.retry_after)
+                .unwrap_or(now);
+            return RecoveryProbeSchedule::RecoveryAt(due);
+        }
+        RecoveryProbeSchedule::Routine
+    }
+
+    pub fn is_recovery_probe_due_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        matches!(
+            self.recovery_probe_schedule_at(now),
+            RecoveryProbeSchedule::RecoveryAt(due) if now >= due
+        )
+    }
+
+    fn advance_recovery_probe_backoff(&mut self, observed_at: chrono::DateTime<chrono::Utc>) {
+        let backoff_secs = if self.next_recovery_probe_after.is_some() || self.retry_after.is_some() {
+            self.recovery_probe_failures = self.recovery_probe_failures.saturating_add(1);
+            recovery_probe_backoff_secs(self.recovery_probe_failures)
+        } else {
+            self.recovery_probe_failures = 0;
+            recovery_probe_backoff_secs(0)
+        };
+        let next_at = observed_at + chrono::Duration::seconds(backoff_secs);
+        self.next_recovery_probe_after = Some(next_at);
+        self.retry_after = Some(next_at);
     }
 
     pub fn observe(
@@ -153,6 +260,7 @@ impl ModelEligibility {
             self.last_observed_at = None;
             self.last_capability_at = None;
             self.last_generation_at = None;
+            self.recovery_probe_failures = 0;
             self.half_open_until = None;
             self.next_recovery_probe_after = None;
             self.retry_after = None;
@@ -161,7 +269,12 @@ impl ModelEligibility {
             else { self.last_capability_at.max(self.last_generation_at) };
         if last.is_some_and(|last| evidence.observed_at < last) { return Ok(()); }
         self.last_observed_at = self.last_observed_at.max(Some(evidence.observed_at));
-        if outcome == ModelUsabilityOutcome::Unknown { return Ok(()); }
+        if outcome == ModelUsabilityOutcome::Unknown {
+            if !generation && self.is_recovery_probe_due_at(evidence.observed_at) {
+                self.advance_recovery_probe_backoff(evidence.observed_at);
+            }
+            return Ok(());
+        }
         if generation { self.last_generation_at = Some(evidence.observed_at); }
         else { self.last_capability_at = Some(evidence.observed_at); }
         match outcome {
@@ -169,13 +282,20 @@ impl ModelEligibility {
                 self.capability_failures = 0;
                 self.generation_failures = 0;
                 self.generation_blocked = false;
+                self.recovery_probe_failures = 0;
                 self.half_open_until = None;
                 self.next_recovery_probe_after = None;
+                self.retry_after = None;
                 self.evidence = Some(evidence);
             }
             ModelUsabilityOutcome::Available => {
                 self.capability_failures = 0;
                 if self.generation_failures == 0 && !self.generation_blocked {
+                    self.recovery_probe_failures = 0;
+                    if self.retry_after.is_none_or(|after| evidence.observed_at >= after) {
+                        self.retry_after = None;
+                    }
+                    self.next_recovery_probe_after = None;
                     self.evidence = Some(evidence);
                 } else if !self.generation_blocked {
                     let now = evidence.observed_at;
@@ -192,8 +312,9 @@ impl ModelEligibility {
                         let mut probe = evidence;
                         let until = probe.valid_until.min(now + chrono::Duration::minutes(5));
                         probe.valid_until = until;
+                        self.recovery_probe_failures = 0;
                         self.half_open_until = Some(until);
-                        self.next_recovery_probe_after = Some(until + chrono::Duration::seconds(30));
+                        self.next_recovery_probe_after = Some(until + chrono::Duration::seconds(RECOVERY_PROBE_BASE_SECS));
                         self.evidence = Some(probe);
                     }
                 }
@@ -201,23 +322,46 @@ impl ModelEligibility {
             ModelUsabilityOutcome::BindingRejected => {
                 self.generation_blocked = true;
                 self.generation_failures = self.generation_failures.saturating_add(1);
+                self.recovery_probe_failures = 0;
                 self.half_open_until = None;
                 self.next_recovery_probe_after = None;
-                self.retry_after = Some(evidence.observed_at + chrono::Duration::seconds(30));
+                self.retry_after = Some(evidence.observed_at + chrono::Duration::seconds(RECOVERY_PROBE_BASE_SECS));
                 self.evidence = None;
             }
             ModelUsabilityOutcome::Unavailable => {
-                let failures = if generation { &mut self.generation_failures }
-                    else { &mut self.capability_failures };
-                *failures = failures.saturating_add(1);
-                let withdraw = *failures >= 2;
-                if generation || withdraw {
-                    self.next_recovery_probe_after = Some(evidence.observed_at + chrono::Duration::seconds(30));
-                }
-                if withdraw {
-                    self.retry_after = Some(evidence.observed_at + chrono::Duration::seconds(30));
+                if !generation && self.is_recovery_probe_due_at(evidence.observed_at) {
+                    self.capability_failures = self.capability_failures.saturating_add(1);
+                    self.advance_recovery_probe_backoff(evidence.observed_at);
                     self.half_open_until = None;
                     self.evidence = None;
+                } else {
+                    let already_withdrawn = self.evidence.is_none()
+                        && self.half_open_until.is_none_or(|until| evidence.observed_at >= until);
+                    let existing_due = self.next_recovery_probe_after.max(self.retry_after);
+                    let failures = if generation { &mut self.generation_failures }
+                        else { &mut self.capability_failures };
+                    *failures = failures.saturating_add(1);
+                    let withdraw = *failures >= 2;
+                    if generation || withdraw {
+                        let base_next = evidence.observed_at + chrono::Duration::seconds(RECOVERY_PROBE_BASE_SECS);
+                        let next_at = if already_withdrawn {
+                            // A late in-flight generation failure while already
+                            // withdrawn must never shorten an established
+                            // recovery backoff or reset its backoff step.
+                            existing_due.map_or(base_next, |due| due.max(base_next))
+                        } else {
+                            self.recovery_probe_failures = 0;
+                            base_next
+                        };
+                        self.next_recovery_probe_after = Some(next_at);
+                        if withdraw {
+                            self.retry_after = Some(next_at);
+                        }
+                    }
+                    if withdraw {
+                        self.half_open_until = None;
+                        self.evidence = None;
+                    }
                 }
             }
             ModelUsabilityOutcome::Unknown => {}
