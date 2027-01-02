@@ -647,4 +647,3 @@ mod tests {
         assert!(registry.prepare(&history, &starved, used).is_err(), "room below mandatory floor still refuses");
     }
 }
-
