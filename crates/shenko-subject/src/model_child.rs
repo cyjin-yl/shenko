@@ -564,18 +564,31 @@ enum ModelChildTermination {
     Cancelled,
 }
 
+pub(crate) struct ModelDelegationRequest<'a> {
+    pub agent_id: EntityId,
+    pub task_id: EntityId,
+    pub step: &'a SubjectStep,
+    pub spec: &'a ModelChildSpec,
+    pub transport: &'a ProviderBinding,
+    pub child_provider_bindings: Option<&'a [ProviderBinding]>,
+    pub allow_missing_answer: bool,
+}
+
 /// Only the subject's admitted structured control reaches this constructor.
 /// The binding is its sealed S0 transport, never mutable runtime environment.
 pub(crate) fn prepare_model_delegation(
     store: &Store,
-    agent_id: EntityId,
-    task_id: EntityId,
-    step: &SubjectStep,
-    spec: &ModelChildSpec,
-    transport: &ProviderBinding,
-    child_provider_bindings: Option<&[ProviderBinding]>,
-    allow_missing_answer: bool,
+    request: ModelDelegationRequest<'_>,
 ) -> Result<DelegationIntent> {
+    let ModelDelegationRequest {
+        agent_id,
+        task_id,
+        step,
+        spec,
+        transport,
+        child_provider_bindings,
+        allow_missing_answer,
+    } = request;
     spec.validate_continuation_with(allow_missing_answer)?;
     let mut resolved_spec = spec.clone();
     if resolved_spec.system_prompt.is_none() {

@@ -249,13 +249,15 @@ async fn store_s1_missing_answer_rolls_back_continuation() -> anyhow::Result<()>
     paired.owner_answer = Some("继续核对".into());
     let mut intent = crate::model_child::prepare_model_delegation(
         store,
-        subject.agent_id,
-        control.action_id,
-        &step,
-        &paired,
-        input.provider_binding.as_ref().unwrap(),
-        input.child_provider_bindings.as_deref(),
-        false,
+        crate::model_child::ModelDelegationRequest {
+            agent_id: subject.agent_id,
+            task_id: control.action_id,
+            step: &step,
+            spec: &paired,
+            transport: input.provider_binding.as_ref().unwrap(),
+            child_provider_bindings: input.child_provider_bindings.as_deref(),
+            allow_missing_answer: false,
+        },
     )?;
     intent.definition.as_mut().unwrap().input["spec"] = serde_json::to_value(spec)?;
     let mut decision = store
