@@ -1366,7 +1366,7 @@ mod tests {
             definition_version: DEFINITION_VERSION,
             implementation_ref: descriptor.implementation_ref.clone(),
             input_ref,
-            state: TaskState::Pending { reason: "ready".into() },
+            state: TaskState::Pending { checkpoint_ref: None },
             abort_request: None,
             memos,
             residual_case_ids: Vec::new(),

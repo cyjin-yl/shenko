@@ -659,7 +659,7 @@ async fn run_one_sample(
             definition_version: 1,
             implementation_ref: prev_descriptor.implementation_ref.clone(),
             input_ref: prev_input_ref,
-            state: TaskState::Pending { reason: "ready".into() },
+            state: TaskState::Pending { checkpoint_ref: None },
             abort_request: None,
             memos: prev_memos,
             residual_case_ids: Vec::new(),
