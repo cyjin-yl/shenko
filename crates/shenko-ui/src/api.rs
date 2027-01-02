@@ -1161,8 +1161,18 @@ fn steps_view(state: &ApiState, query: StepsQuery) -> Json<Value> {
 
 /// Bounded page-level reasoning summary computed purely over the already-fetched
 /// `StepInspect` slice (zero extra SQLite queries, zero full-table scans).
+///
+/// Only committed steps with a readable outcome (`Present`, `ProviderEmpty`,
+/// `ProviderAbsent`) enter the observable empty-reasoning denominators; steps
+/// with `OutcomeMissing` or `OutcomeOversized` are reported separately under
+/// `committed_outcome_unreadable` so undecodable outcomes never inflate the
+/// empty-reasoning rate.
 fn summarize_step_reasoning_page(items: &[shenko_store::trajectory::StepInspect]) -> Value {
+    use shenko_types::subject::ReasoningStatus;
+
     let mut committed_steps = 0usize;
+    let mut committed_observable_steps = 0usize;
+    let mut committed_outcome_unreadable = 0usize;
     let mut committed_with_reasoning = 0usize;
     let mut committed_empty_reasoning = 0usize;
     let mut tool_calls_steps = 0usize;
@@ -1177,27 +1187,37 @@ fn summarize_step_reasoning_page(items: &[shenko_store::trajectory::StepInspect]
         *source_counts.entry(step.reasoning_source.as_str()).or_insert(0) += 1;
         if step.state == "committed" {
             committed_steps += 1;
-            if step.has_reasoning {
-                committed_with_reasoning += 1;
-            } else {
-                committed_empty_reasoning += 1;
-            }
-            if matches!(
+            let is_tool_calls = matches!(
                 step.stop_reason.as_deref(),
                 Some("tool_calls" | "tool_use" | "function_call")
-            ) {
-                tool_calls_steps += 1;
-                if !step.has_reasoning {
-                    tool_calls_empty_reasoning += 1;
+            );
+            match step.reasoning_status {
+                ReasoningStatus::Present => {
+                    committed_observable_steps += 1;
+                    committed_with_reasoning += 1;
+                    if is_tool_calls {
+                        tool_calls_steps += 1;
+                    }
+                }
+                ReasoningStatus::ProviderEmpty | ReasoningStatus::ProviderAbsent => {
+                    committed_observable_steps += 1;
+                    committed_empty_reasoning += 1;
+                    if is_tool_calls {
+                        tool_calls_steps += 1;
+                        tool_calls_empty_reasoning += 1;
+                    }
+                }
+                ReasoningStatus::OutcomeMissing | ReasoningStatus::OutcomeOversized => {
+                    committed_outcome_unreadable += 1;
                 }
             }
         }
     }
 
-    let committed_empty_rate = if committed_steps == 0 {
+    let committed_empty_rate = if committed_observable_steps == 0 {
         0.0
     } else {
-        committed_empty_reasoning as f64 / committed_steps as f64
+        committed_empty_reasoning as f64 / committed_observable_steps as f64
     };
     let tool_calls_empty_rate = if tool_calls_steps == 0 {
         0.0
@@ -1209,6 +1229,8 @@ fn summarize_step_reasoning_page(items: &[shenko_store::trajectory::StepInspect]
         "window_only": true,
         "steps_in_page": items.len(),
         "committed_steps": committed_steps,
+        "committed_observable_steps": committed_observable_steps,
+        "committed_outcome_unreadable": committed_outcome_unreadable,
         "committed_with_reasoning": committed_with_reasoning,
         "committed_empty_reasoning": committed_empty_reasoning,
         "committed_empty_reasoning_rate": committed_empty_rate,
@@ -2646,17 +2668,23 @@ mod file_boundary_tests {
                 ),
                 "tool_calls",
             )?;
+            let out_provider_empty = seal_outcome(
+                r#"{"choices":[{"message":{"content":"","reasoning_content":null}}]}"#,
+                "tool_calls",
+            )?;
+            let mut out_oversized = out_present.clone();
+            out_oversized.bytes = 5 * 1024 * 1024;
 
             let mut s1 = first;
             s1.state = SubjectStepState::Committed;
             s1.model_outcome_ref = Some(out_present);
             s1.commit_ref = Some(CommitRef::new(ledger_id, LedgerSeq(1)));
 
-            let s2 = SubjectStep {
+            let make_committed = |step_no: u64, prev: EntityId, outcome_ref: Option<shenko_types::object::ObjectRef>| SubjectStep {
                 step_id: EntityId::new(),
                 branch_id: head.branch_id.clone(),
-                step_no: 2,
-                expected_parent_commit: CommitRef::new(ledger_id, LedgerSeq(1)),
+                step_no,
+                expected_parent_commit: CommitRef::new(ledger_id, LedgerSeq(step_no - 1)),
                 controller_epoch: head.controller_epoch,
                 software_generation: head.software_generation.clone(),
                 state: SubjectStepState::Committed,
@@ -2665,24 +2693,35 @@ mod file_boundary_tests {
                 active_request_id: None,
                 active_attempt_id: None,
                 model_result_ref: None,
-                model_outcome_ref: Some(out_absent),
+                model_outcome_ref: outcome_ref,
                 decision_ref: None,
-                commit_ref: Some(CommitRef::new(ledger_id, LedgerSeq(2))),
+                commit_ref: Some(CommitRef::new(ledger_id, LedgerSeq(step_no))),
                 retry_reason_ref: None,
                 record_revision: RecordRevision(1),
-                created_by_step_id: Some(s1.step_id),
+                created_by_step_id: Some(prev),
             };
+            let s2 = make_committed(2, s1.step_id, Some(out_absent));
+            let s3 = make_committed(3, s2.step_id, Some(out_provider_empty));
+            let s4 = make_committed(4, s3.step_id, Some(out_oversized));
+            let s5 = make_committed(5, s4.step_id, None);
             {
                 let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
                 conn.execute(
                     "UPDATE subject_steps SET state='committed', data=?1, updated_commit_seq=1 WHERE step_id=?2",
                     rusqlite::params![serde_json::to_string(&s1)?, s1.step_id.to_string()],
                 )?;
-                conn.execute(
-                    "INSERT INTO subject_steps (step_id, branch_id, step_no, state, data, created_at, updated_commit_seq) \
-                     VALUES (?1, ?2, 2, 'committed', ?3, '2027-01-02T00:00:00Z', 2)",
-                    rusqlite::params![s2.step_id.to_string(), head.branch_id.0.to_string(), serde_json::to_string(&s2)?],
-                )?;
+                for step in [&s2, &s3, &s4, &s5] {
+                    conn.execute(
+                        "INSERT INTO subject_steps (step_id, branch_id, step_no, state, data, created_at, updated_commit_seq) \
+                         VALUES (?1, ?2, ?3, 'committed', ?4, '2027-01-02T00:00:00Z', ?3)",
+                        rusqlite::params![
+                            step.step_id.to_string(),
+                            head.branch_id.0.to_string(),
+                            step.step_no as i64,
+                            serde_json::to_string(step)?,
+                        ],
+                    )?;
+                }
             }
 
             let state = ApiState::new().with_store(Arc::clone(&store));
@@ -2690,28 +2729,50 @@ mod file_boundary_tests {
             ensure!(steps["available"] == true);
             let summary = &steps["reasoning_summary"];
             ensure!(summary["window_only"] == true);
-            ensure!(summary["committed_steps"] == 2);
+            ensure!(summary["committed_steps"] == 5);
+            ensure!(summary["committed_observable_steps"] == 3);
+            ensure!(summary["committed_outcome_unreadable"] == 2);
             ensure!(summary["committed_with_reasoning"] == 1);
-            ensure!(summary["committed_empty_reasoning"] == 1);
-            ensure!(summary["tool_calls_steps"] == 2);
-            ensure!(summary["tool_calls_empty_reasoning"] == 1);
+            ensure!(summary["committed_empty_reasoning"] == 2);
+            let empty_rate = summary["committed_empty_reasoning_rate"]
+                .as_f64()
+                .context("committed_empty_reasoning_rate")?;
+            ensure!((empty_rate - (2.0 / 3.0)).abs() < 1e-9, "got {empty_rate}");
+            ensure!(summary["tool_calls_steps"] == 3);
+            ensure!(summary["tool_calls_empty_reasoning"] == 2);
+            let tc_rate = summary["tool_calls_empty_reasoning_rate"]
+                .as_f64()
+                .context("tool_calls_empty_reasoning_rate")?;
+            ensure!((tc_rate - (2.0 / 3.0)).abs() < 1e-9, "got {tc_rate}");
             ensure!(summary["status_counts"]["present"] == 1);
             ensure!(summary["status_counts"]["provider_absent"] == 1);
+            ensure!(summary["status_counts"]["provider_empty"] == 1);
+            ensure!(summary["status_counts"]["outcome_oversized"] == 1);
+            ensure!(summary["status_counts"]["outcome_missing"] == 1);
             ensure!(summary["source_counts"]["reasoning_content"] == 1);
-            ensure!(summary["source_counts"]["none"] == 1);
+            ensure!(summary["source_counts"]["none"] == 4);
 
             let items = steps["items"].as_array().context("items array")?;
+            let step1 = items.iter().find(|item| item["step_no"] == 1).context("step 1")?;
+            ensure!(step1["has_reasoning"] == true);
+            ensure!(step1["reasoning_bytes"] == "先查台账再决定".len());
+            ensure!(step1["reasoning_source"] == "reasoning_content");
+            ensure!(step1["reasoning_status"] == "present");
+
             let step2 = items.iter().find(|item| item["step_no"] == 2).context("step 2")?;
             ensure!(step2["has_reasoning"] == false);
             ensure!(step2["reasoning_bytes"] == 0);
             ensure!(step2["reasoning_source"] == "none");
             ensure!(step2["reasoning_status"] == "provider_absent");
 
-            let step1 = items.iter().find(|item| item["step_no"] == 1).context("step 1")?;
-            ensure!(step1["has_reasoning"] == true);
-            ensure!(step1["reasoning_bytes"] == "先查台账再决定".len());
-            ensure!(step1["reasoning_source"] == "reasoning_content");
-            ensure!(step1["reasoning_status"] == "present");
+            let step3 = items.iter().find(|item| item["step_no"] == 3).context("step 3")?;
+            ensure!(step3["reasoning_status"] == "provider_empty");
+
+            let step4 = items.iter().find(|item| item["step_no"] == 4).context("step 4")?;
+            ensure!(step4["reasoning_status"] == "outcome_oversized");
+
+            let step5 = items.iter().find(|item| item["step_no"] == 5).context("step 5")?;
+            ensure!(step5["reasoning_status"] == "outcome_missing");
 
             // `?summary=true` remains chronology-only (zero CAS reads, omits reasoning_summary).
             let Json(chrono_view) = steps_handler(

@@ -665,42 +665,67 @@ pub fn extract_reasoning_from_raw_response(raw: &str) -> Option<String> {
     inspect_reasoning_from_raw_response(raw).text
 }
 
-/// Inspect a provider's raw HTTP response body (JSON or SSE frames) and return
-/// both the extracted reasoning text and structured observability metadata.
-pub fn inspect_reasoning_from_raw_response(raw: &str) -> ReasoningObservation {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return ReasoningObservation::absent(false);
+/// Returns true when a single parsed JSON object is an incremental SSE stream
+/// frame rather than a complete non-streaming response payload.
+fn is_sse_frame_json(value: &serde_json::Value) -> bool {
+    if value.get("object").and_then(serde_json::Value::as_str) == Some("chat.completion.chunk") {
+        return true;
     }
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        return inspect_reasoning_from_json(&value);
+    if value
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|choices| choices.iter().any(|choice| choice.get("delta").is_some()))
+    {
+        return true;
     }
-    // 兼容 HTTP SSE 和 broker 在 CAS 中保存的逐行 frame.data。
-    let mut out = String::new();
-    let mut source = ReasoningSource::None;
-    let mut saw_reasoning_field = false;
-    let mut content_buf = String::new();
-    for payload in raw_response_frames(trimmed) {
-        let Ok(frame) = serde_json::from_str::<serde_json::Value>(payload) else {
-            continue;
-        };
+    matches!(
+        value.get("type").and_then(serde_json::Value::as_str),
+        Some(
+            "content_block_delta"
+                | "content_block_start"
+                | "content_block_stop"
+                | "message_start"
+                | "message_delta"
+                | "message_stop"
+                | "response.reasoning_text.delta"
+                | "response.reasoning_summary_text.delta"
+                | "response.output_text.delta"
+                | "response.output_item.added"
+                | "response.output_item.done"
+                | "response.function_call_arguments.delta"
+                | "response.completed"
+                | "response.incomplete"
+        )
+    )
+}
+
+#[derive(Default)]
+struct SseReasoningAccumulator {
+    out: String,
+    source: Option<ReasoningSource>,
+    saw_reasoning_field: bool,
+    content_buf: String,
+}
+
+impl SseReasoningAccumulator {
+    fn feed(&mut self, frame: &serde_json::Value) {
         // OpenAI Chat Completions SSE: choices[].delta.{reasoning_content, reasoning, reasoning_text, thinking, reasoning_details}
         if let Some(choices) = frame.get("choices").and_then(serde_json::Value::as_array) {
             for choice in choices {
                 if let Some(delta) = choice.get("delta") {
                     if let Some(text) = delta.get("content").and_then(serde_json::Value::as_str) {
-                        content_buf.push_str(text);
+                        self.content_buf.push_str(text);
                     }
                     let mut extracted_scalar = false;
                     for (key, key_source) in OPENAI_REASONING_SCALAR_KEYS {
                         if let Some(val) = delta.get(key) {
-                            saw_reasoning_field = true;
+                            self.saw_reasoning_field = true;
                             if let Some(text) = val.as_str()
                                 && !text.is_empty()
                             {
-                                out.push_str(text);
-                                if source == ReasoningSource::None {
-                                    source = key_source;
+                                self.out.push_str(text);
+                                if self.source.is_none() {
+                                    self.source = Some(key_source);
                                 }
                                 extracted_scalar = true;
                                 break;
@@ -710,7 +735,7 @@ pub fn inspect_reasoning_from_raw_response(raw: &str) -> ReasoningObservation {
                     if !extracted_scalar
                         && let Some(details_val) = delta.get("reasoning_details")
                     {
-                        saw_reasoning_field = true;
+                        self.saw_reasoning_field = true;
                         if let Some(details) = details_val.as_array() {
                             for item in details {
                                 if let Some(text) = item
@@ -719,9 +744,9 @@ pub fn inspect_reasoning_from_raw_response(raw: &str) -> ReasoningObservation {
                                     .and_then(serde_json::Value::as_str)
                                     && !text.is_empty()
                                 {
-                                    out.push_str(text);
-                                    if source == ReasoningSource::None {
-                                        source = ReasoningSource::ReasoningDetails;
+                                    self.out.push_str(text);
+                                    if self.source.is_none() {
+                                        self.source = Some(ReasoningSource::ReasoningDetails);
                                     }
                                 }
                             }
@@ -735,13 +760,13 @@ pub fn inspect_reasoning_from_raw_response(raw: &str) -> ReasoningObservation {
             && let Some(delta) = frame.get("delta")
             && delta.get("type").and_then(serde_json::Value::as_str) == Some("thinking_delta")
         {
-            saw_reasoning_field = true;
+            self.saw_reasoning_field = true;
             if let Some(text) = delta.get("thinking").and_then(serde_json::Value::as_str)
                 && !text.is_empty()
             {
-                out.push_str(text);
-                if source == ReasoningSource::None {
-                    source = ReasoningSource::AnthropicThinking;
+                self.out.push_str(text);
+                if self.source.is_none() {
+                    self.source = Some(ReasoningSource::AnthropicThinking);
                 }
             }
         }
@@ -750,13 +775,13 @@ pub fn inspect_reasoning_from_raw_response(raw: &str) -> ReasoningObservation {
             frame.get("type").and_then(serde_json::Value::as_str),
             Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta")
         ) {
-            saw_reasoning_field = true;
+            self.saw_reasoning_field = true;
             if let Some(text) = frame.get("delta").and_then(serde_json::Value::as_str)
                 && !text.is_empty()
             {
-                out.push_str(text);
-                if source == ReasoningSource::None {
-                    source = ReasoningSource::OpenAiResponses;
+                self.out.push_str(text);
+                if self.source.is_none() {
+                    self.source = Some(ReasoningSource::OpenAiResponses);
                 }
             }
         }
@@ -767,26 +792,58 @@ pub fn inspect_reasoning_from_raw_response(raw: &str) -> ReasoningObservation {
         {
             for part in parts {
                 if part.get("thought").and_then(serde_json::Value::as_bool) == Some(true) {
-                    saw_reasoning_field = true;
+                    self.saw_reasoning_field = true;
                     if let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
                         && !text.is_empty()
                     {
-                        out.push_str(text);
-                        if source == ReasoningSource::None {
-                            source = ReasoningSource::GeminiThought;
+                        self.out.push_str(text);
+                        if self.source.is_none() {
+                            self.source = Some(ReasoningSource::GeminiThought);
                         }
                     }
                 }
             }
         }
     }
-    if !out.trim().is_empty() {
-        return ReasoningObservation::present(out, source);
+
+    fn finish(self) -> ReasoningObservation {
+        if !self.out.trim().is_empty() {
+            return ReasoningObservation::present(
+                self.out,
+                self.source.unwrap_or(ReasoningSource::None),
+            );
+        }
+        if let Some((thought, _)) = split_leading_think_tag(&self.content_buf) {
+            return ReasoningObservation::present(thought, ReasoningSource::ContentThinkTag);
+        }
+        ReasoningObservation::absent(self.saw_reasoning_field)
     }
-    if let Some((thought, _)) = split_leading_think_tag(&content_buf) {
-        return ReasoningObservation::present(thought, ReasoningSource::ContentThinkTag);
+}
+
+/// Inspect a provider's raw HTTP response body (JSON or SSE frames) and return
+/// both the extracted reasoning text and structured observability metadata.
+pub fn inspect_reasoning_from_raw_response(raw: &str) -> ReasoningObservation {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ReasoningObservation::absent(false);
     }
-    ReasoningObservation::absent(saw_reasoning_field)
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if !is_sse_frame_json(&value) {
+            return inspect_reasoning_from_json(&value);
+        }
+        let mut acc = SseReasoningAccumulator::default();
+        acc.feed(&value);
+        return acc.finish();
+    }
+    // 兼容 HTTP SSE 和 broker 在 CAS 中保存的逐行 frame.data。
+    let mut acc = SseReasoningAccumulator::default();
+    for payload in raw_response_frames(trimmed) {
+        let Ok(frame) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        acc.feed(&frame);
+    }
+    acc.finish()
 }
 
 /// 返回逐行封存的 JSON 帧，同时接受带 HTTP SSE `data:` 前缀的历史记录。
@@ -1431,6 +1488,38 @@ mod reasoning_tests {
         let absent_obs = inspect_reasoning_from_raw_response(absent_sse);
         assert_eq!(absent_obs.text, None);
         assert_eq!(absent_obs.status(), ReasoningStatus::ProviderAbsent);
+
+        // Single-frame SSE JSON (no `data:` prefix, single line) must route through SSE delta extraction,
+        // while non-streaming `choices[].message` with empty reasoning_content remains ProviderEmpty.
+        let single_openai_rc = r#"{"choices":[{"delta":{"reasoning_content":"单帧推理"}}]}"#;
+        let obs_s1 = inspect_reasoning_from_raw_response(single_openai_rc);
+        assert_eq!(obs_s1.text.as_deref(), Some("单帧推理"));
+        assert_eq!(obs_s1.source, ReasoningSource::ReasoningContent);
+
+        let single_openai_details = r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"单帧细节"}]}}]}"#;
+        let obs_s2 = inspect_reasoning_from_raw_response(single_openai_details);
+        assert_eq!(obs_s2.text.as_deref(), Some("单帧细节"));
+        assert_eq!(obs_s2.source, ReasoningSource::ReasoningDetails);
+
+        let single_openai_think = r#"{"choices":[{"delta":{"content":"<think>单帧标签</think>\n正文"}}]}"#;
+        let obs_s3 = inspect_reasoning_from_raw_response(single_openai_think);
+        assert_eq!(obs_s3.text.as_deref(), Some("单帧标签"));
+        assert_eq!(obs_s3.source, ReasoningSource::ContentThinkTag);
+
+        let single_anthropic = r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"单帧A思考"}}"#;
+        let obs_s4 = inspect_reasoning_from_raw_response(single_anthropic);
+        assert_eq!(obs_s4.text.as_deref(), Some("单帧A思考"));
+        assert_eq!(obs_s4.source, ReasoningSource::AnthropicThinking);
+
+        let single_responses = r#"{"type":"response.reasoning_summary_text.delta","delta":"单帧R摘要"}"#;
+        let obs_s5 = inspect_reasoning_from_raw_response(single_responses);
+        assert_eq!(obs_s5.text.as_deref(), Some("单帧R摘要"));
+        assert_eq!(obs_s5.source, ReasoningSource::OpenAiResponses);
+
+        let non_stream_empty = r#"{"choices":[{"message":{"content":"ok","reasoning_content":""}}]}"#;
+        let obs_empty_msg = inspect_reasoning_from_raw_response(non_stream_empty);
+        assert_eq!(obs_empty_msg.text, None);
+        assert_eq!(obs_empty_msg.status(), ReasoningStatus::ProviderEmpty);
     }
 
     #[test]

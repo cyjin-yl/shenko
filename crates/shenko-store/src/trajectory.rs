@@ -1230,15 +1230,30 @@ impl Store {
         };
 
         // 1. Model outcome -> stop_reason, usage, verbatim reasoning (separate from prose).
-        let outcome_oversized = step
+        const MAX_STEP_OUTCOME_INSPECT_BYTES: u64 = 4 * 1024 * 1024;
+        let mut outcome_oversized = step
             .model_outcome_ref
             .as_ref()
-            .is_some_and(|reference| reference.bytes > 4 * 1024 * 1024);
-        let decoded_outcome = step
-            .model_outcome_ref
-            .as_ref()
-            .and_then(|reference| self.read_cas_verified(reference, 4 * 1024 * 1024))
-            .and_then(|bytes| serde_json::from_slice::<shenko_types::subject::SubjectModelOutcome>(&bytes).ok());
+            .is_some_and(|reference| reference.bytes > MAX_STEP_OUTCOME_INSPECT_BYTES);
+        let decoded_outcome = match step.model_outcome_ref.as_ref() {
+            Some(reference) if !outcome_oversized => {
+                match self.cas.read_object(&reference.digest) {
+                    Ok(bytes) if bytes.len() as u64 > MAX_STEP_OUTCOME_INSPECT_BYTES => {
+                        outcome_oversized = true;
+                        None
+                    }
+                    Ok(bytes)
+                        if bytes.len() as u64 == reference.bytes
+                            && Digest::blake3(&bytes) == reference.digest =>
+                    {
+                        serde_json::from_slice::<shenko_types::subject::SubjectModelOutcome>(&bytes)
+                            .ok()
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let (
             stop_reason,
             usage,

@@ -12,1056 +12,2146 @@
   "harness": "crates/shenko-broker/tests/empty_reasoning_diagnostic.rs",
   "environment_modified": false,
   "conclusion": {
-    "root_cause": "stochastic_model_server_zero_reasoning_on_tool_calls",
-    "summary": "Across N=16 synthetic zero-PII streaming SSE tool_calls turns on qwen4-35b-a3b-cyber (1cat-vllm, concurrency=1), 2/16 (12.5%) returned empty reasoning — closely matching the online 7-day trace observation (19/159 = 11.9%, all stop_reason=tool_calls). On both empty-reasoning turns (nuanced_decision_01 and nuanced_decision_03), the server emitted only delta.role and delta.tool_calls frames (delta_keys_seen=['role','tool_calls'], first_non_role_delta_kind='tool_calls', completion_tokens=41/37, elapsed_ms=355/404) with zero reasoning_content/reasoning/thinking/reasoning_details frames and zero <think> tags in content. Re-running nuanced_decision_01 under blocking_json and explicit chat_template_kwargs produced 170 bytes and 253 bytes of reasoning_content respectively, confirming stochastic immediate closing of the thinking block on single-tool lookup calls rather than a client SSE loss bug.",
+    "root_cause": "intermittent_server_side_omission_of_reasoning_fields_on_tool_calls",
+    "summary": "Across two sequential zero-PII diagnostic runs (48 total tool_calls turns: 32 default streaming SSE turns, 8 blocking JSON control turns, and 8 streaming SSE turns with explicit chat_template_kwargs={\"enable_thinking\": true, \"preserve_thinking\": true}) against qwen4-35b-a3b-cyber on 1cat-vllm (concurrency=1), the server intermittently omitted all reasoning fields on 3/48 turns: 2/16 (12.5%) default streaming SSE turns in run 1 (nuanced_decision_01 and nuanced_decision_03) and 1/4 explicit chat_template_kwargs streaming turns in run 2 (multiturn_without_prior_reasoning_01). On all 3 empty-reasoning turns, stop_reason was tool_calls, the server emitted only delta.role and delta.tool_calls (delta_keys_seen=['role','tool_calls'], first_non_role_delta_kind='tool_calls', reasoning_fields={}), content was 0 bytes with zero <think> tags, and re-running the exact same prompts produced non-empty reasoning_content (e.g. nuanced_decision_01 returned 170, 253, and 261 bytes across subsequent runs; multiturn_without_prior_reasoning_01 returned 58, 75, 62, 182, and 89 bytes across other runs). These wire observations directly establish that empty reasoning originates from intermittent server/model-side omission of reasoning fields rather than client SSE frame loss or <think> leakage into content. Raw token-level generation inside the inference engine was not directly inspected.",
     "client_parsing_audit": {
-      "live_broker_vs_subject_types_mismatches": 0,
-      "live_think_tags_in_content": 0,
+      "run1_broker_vs_types_length_mismatches": 0,
+      "run2_broker_vs_types_text_equal": "24/24",
+      "live_think_tags_in_content": "0/48",
       "static_gaps_remediated": [
         "Fixed empty-string shadowing in shenko_types::subject::inspect_reasoning_from_raw_response where delta.reasoning_content=\"\" previously short-circuited before checking reasoning/reasoning_text/thinking.",
+        "Fixed single-frame SSE JSON routing in inspect_reasoning_from_raw_response so single-line SSE delta frames (OpenAI choices[].delta, Anthropic thinking_delta, OpenAI Responses reasoning deltas) route through SSE delta extraction instead of non-streaming JSON inspection.",
         "Added SSE delta.reasoning_details and OpenAI-compatible thinking string extraction parity across shenko-types and shenko-broker.",
-        "Added strict leading-only <think>...</think> fallback (split_leading_think_tag) when native reasoning fields are absent/empty, rejecting Markdown fenced/indented code blocks, mid-prose mentions, unclosed tags, and empty <think></think> while keeping raw_response verbatim.",
-        "Added structured ReasoningSource/ReasoningStatus observability, bounded O(1) sliding-window telemetry in shenko-subject, and bounded page-level reasoning_summary on /api/steps with zero DB schema changes and zero full-table scans."
+        "Implemented an incremental leading <think>...</think> state machine in StreamAccumulator with flush_pending() before finish(), ensuring live published TextDelta/ReasoningDelta streams match final response.{content,reasoning} byte-for-byte while rejecting Markdown code blocks, mid-prose mentions, unclosed tags, and empty <think></think>.",
+        "Added structured ReasoningSource/ReasoningStatus observability, bounded O(1) sliding-window telemetry in shenko-subject, and bounded page-level reasoning_summary on /api/steps separating unreadable outcomes (OutcomeMissing/OutcomeOversized) from observable empty-reasoning rates (zero DB schema changes, zero full-table scans)."
       ]
     },
     "server_tuning_recommendations": [
       "Do not add hardcoded retries or blocking kernel gates when reasoning is empty.",
-      "Confirmed read-only that 1cat-vllm accepts chat_template_kwargs={\"enable_thinking\": true, \"preserve_thinking\": true} with HTTP 200 (4/4 non-empty in the small control probe; evaluate with larger N before adopting as a default).",
-      "If lower empty-reasoning rates on single-tool turns are desired, audit 1cat-vllm's Qwen4 thinking-mode sampling settings (temperature/top_p/presence_penalty) and chat template defaults while tracking regressions via the new committed-step reasoning telemetry and /api/steps reasoning_summary."
+      "1cat-vllm accepted chat_template_kwargs={\"enable_thinking\": true, \"preserve_thinking\": true} with HTTP 200 across 8/8 turns, but run 2 still observed 1/4 empty reasoning with those kwargs set; explicit chat_template_kwargs alone is not sufficient to guarantee non-empty reasoning.",
+      "If lower empty-reasoning rates on tool_calls turns are desired, audit 1cat-vllm's Qwen4 chat template, reasoning parser, and thinking-mode sampling configuration on doescompute while monitoring regressions through the committed-step reasoning telemetry log and /api/steps reasoning_summary."
     ]
   },
-  "primary_stream_sse_summary": {
-    "broker_vs_types_mismatch_count": 0,
-    "empty_reasoning_count": 2,
-    "empty_reasoning_rate": 0.125,
-    "ok": 16,
-    "think_tag_in_content_count": 0,
-    "total": 16
+  "combined_summary": {
+    "total_turns": 48,
+    "default_stream_sse_empty": "2/32 (6.25%)",
+    "blocking_control_empty": "0/8 (0.0%)",
+    "explicit_chat_template_kwargs_empty": "1/8 (12.5%)",
+    "think_tag_in_content_total": "0/48",
+    "run2_verbatim_text_equality": "24/24 (100.0%)"
   },
-  "primary_stream_sse_by_archetype": {
-    "short_direct_tool_call": {
+  "run1_initial_audit": {
+    "comparison_mode": "byte_length",
+    "primary_stream_sse_summary": {
+      "total": 16,
+      "ok": 16,
+      "empty_reasoning_count": 2,
+      "empty_reasoning_rate": 0.125,
+      "think_tag_in_content_count": 0,
+      "broker_vs_types_mismatch_count": 0
+    },
+    "primary_stream_sse_by_archetype": {
+      "short_direct_tool_call": {
+        "total": 4,
+        "ok": 4,
+        "empty_reasoning": 0,
+        "think_tag_in_content": 0,
+        "broker_vs_types_mismatch": 0
+      },
+      "multi_turn_tool_with_prior_reasoning": {
+        "total": 2,
+        "ok": 2,
+        "empty_reasoning": 0,
+        "think_tag_in_content": 0,
+        "broker_vs_types_mismatch": 0
+      },
+      "multi_turn_tool_without_prior_reasoning": {
+        "total": 2,
+        "ok": 2,
+        "empty_reasoning": 0,
+        "think_tag_in_content": 0,
+        "broker_vs_types_mismatch": 0
+      },
+      "casual_chatter_ignore": {
+        "total": 4,
+        "ok": 4,
+        "empty_reasoning": 0,
+        "think_tag_in_content": 0,
+        "broker_vs_types_mismatch": 0
+      },
+      "ambiguous_decision_tool_call": {
+        "total": 4,
+        "ok": 4,
+        "empty_reasoning": 2,
+        "think_tag_in_content": 0,
+        "broker_vs_types_mismatch": 0
+      }
+    },
+    "blocking_control_summary": {
       "total": 4,
       "ok": 4,
-      "empty_reasoning": 0,
-      "think_tag_in_content": 0,
-      "broker_vs_types_mismatch": 0
+      "empty_reasoning_count": 0,
+      "empty_reasoning_rate": 0.0,
+      "think_tag_in_content_count": 0,
+      "broker_vs_types_mismatch_count": 0
     },
-    "multi_turn_tool_with_prior_reasoning": {
-      "total": 2,
-      "ok": 2,
-      "empty_reasoning": 0,
-      "think_tag_in_content": 0,
-      "broker_vs_types_mismatch": 0
-    },
-    "multi_turn_tool_without_prior_reasoning": {
-      "total": 2,
-      "ok": 2,
-      "empty_reasoning": 0,
-      "think_tag_in_content": 0,
-      "broker_vs_types_mismatch": 0
-    },
-    "casual_chatter_ignore": {
+    "explicit_chat_template_kwargs_summary": {
       "total": 4,
       "ok": 4,
-      "empty_reasoning": 0,
-      "think_tag_in_content": 0,
-      "broker_vs_types_mismatch": 0
+      "empty_reasoning_count": 0,
+      "empty_reasoning_rate": 0.0,
+      "think_tag_in_content_count": 0,
+      "broker_vs_types_mismatch_count": 0
     },
-    "ambiguous_decision_tool_call": {
+    "primary_stream_sse_turns": [
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 287,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 48,
+        "case_id": "short_direct_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 177,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 2891,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 592,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 58,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 287,
+        "tool_call_names": [
+          "record_note",
+          "dispose_event"
+        ],
+        "tool_calls_count": 2,
+        "total_sse_frames": 104,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 181,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "short_direct_02",
+        "chat_template_kwargs": null,
+        "completion_tokens": 207,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 2003,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 603,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 49,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 181,
+        "tool_call_names": [
+          "record_note",
+          "dispose_event"
+        ],
+        "tool_calls_count": 2,
+        "total_sse_frames": 134,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 191,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "short_direct_03",
+        "chat_template_kwargs": null,
+        "completion_tokens": 77,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 806,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 594,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 43,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 191,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 57,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 439,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "short_direct_04",
+        "chat_template_kwargs": null,
+        "completion_tokens": 144,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1575,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 603,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 93,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 439,
+        "tool_call_names": [
+          "record_note"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 113,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "multi_turn_tool_with_prior_reasoning",
+        "broker_reasoning_bytes": 212,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "multiturn_with_prior_reasoning_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 197,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 2474,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": true,
+        "prompt_tokens": 704,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 50,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 212,
+        "tool_call_names": [
+          "send_reply",
+          "dispose_event"
+        ],
+        "tool_calls_count": 2,
+        "total_sse_frames": 124,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "multi_turn_tool_with_prior_reasoning",
+        "broker_reasoning_bytes": 91,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "multiturn_with_prior_reasoning_02",
+        "chat_template_kwargs": null,
+        "completion_tokens": 256,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 2284,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": true,
+        "prompt_tokens": 701,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 21,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 91,
+        "tool_call_names": [
+          "record_note",
+          "send_reply",
+          "dispose_event"
+        ],
+        "tool_calls_count": 3,
+        "total_sse_frames": 152,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "multi_turn_tool_without_prior_reasoning",
+        "broker_reasoning_bytes": 58,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "multiturn_without_prior_reasoning_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 142,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1274,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": false,
+        "prompt_tokens": 681,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 15,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 58,
+        "tool_call_names": [
+          "send_reply",
+          "dispose_event"
+        ],
+        "tool_calls_count": 2,
+        "total_sse_frames": 69,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "multi_turn_tool_without_prior_reasoning",
+        "broker_reasoning_bytes": 123,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "multiturn_without_prior_reasoning_02",
+        "chat_template_kwargs": null,
+        "completion_tokens": 240,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 2180,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": false,
+        "prompt_tokens": 683,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 28,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 123,
+        "tool_call_names": [
+          "record_note",
+          "send_reply",
+          "dispose_event"
+        ],
+        "tool_calls_count": 3,
+        "total_sse_frames": 136,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 73,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "casual_ignore_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 92,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1611,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 599,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 17,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 73,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 50,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 44,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "casual_ignore_02",
+        "chat_template_kwargs": null,
+        "completion_tokens": 79,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 817,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 603,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 11,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 44,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 37,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 320,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "casual_ignore_03",
+        "chat_template_kwargs": null,
+        "completion_tokens": 144,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 2010,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 605,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 72,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 320,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 102,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 364,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "casual_ignore_04",
+        "chat_template_kwargs": null,
+        "completion_tokens": 154,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1988,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 600,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 82,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 364,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 112,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": null,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "nuanced_decision_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 41,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 355,
+        "error": null,
+        "first_non_role_delta_kind": "tool_calls",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 619,
+        "reasoning_empty": true,
+        "reasoning_fields": {},
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": null,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 21,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": 180,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "nuanced_decision_02",
+        "chat_template_kwargs": null,
+        "completion_tokens": 76,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 815,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 617,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 39,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 180,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 56,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": null,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "nuanced_decision_03",
+        "chat_template_kwargs": null,
+        "completion_tokens": 37,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 404,
+        "error": null,
+        "first_non_role_delta_kind": "tool_calls",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 617,
+        "reasoning_empty": true,
+        "reasoning_fields": {},
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": null,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 17,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": 105,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 560,
+        "case_id": "nuanced_decision_04",
+        "chat_template_kwargs": null,
+        "completion_tokens": 49,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 606,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 606,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 21,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 105,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 29,
+        "transport_mode": "stream_sse"
+      }
+    ],
+    "blocking_control_turns": [
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 210,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 576,
+        "case_id": "short_direct_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 112,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "content",
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1203,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 592,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 1,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 210,
+        "tool_call_names": [
+          "record_note"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 1,
+        "transport_mode": "blocking_json"
+      },
+      {
+        "archetype": "multi_turn_tool_without_prior_reasoning",
+        "broker_reasoning_bytes": 75,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 672,
+        "case_id": "multiturn_without_prior_reasoning_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 79,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "content",
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 724,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": false,
+        "prompt_tokens": 681,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 1,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 75,
+        "tool_call_names": [
+          "send_reply"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 1,
+        "transport_mode": "blocking_json"
+      },
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 43,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 592,
+        "case_id": "casual_ignore_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 84,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "content",
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 801,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 599,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 1,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 43,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 1,
+        "transport_mode": "blocking_json"
+      },
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": 170,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 608,
+        "case_id": "nuanced_decision_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 83,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "content",
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 820,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 619,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 1,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 170,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 1,
+        "transport_mode": "blocking_json"
+      }
+    ],
+    "explicit_chat_template_kwargs_turns": [
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 333,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 576,
+        "case_id": "short_direct_01",
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "completion_tokens": 119,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1145,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 592,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 69,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 333,
+        "tool_call_names": [
+          "record_note"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 88,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "multi_turn_tool_without_prior_reasoning",
+        "broker_reasoning_bytes": 62,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 672,
+        "case_id": "multiturn_without_prior_reasoning_01",
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "completion_tokens": 164,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1362,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": false,
+        "prompt_tokens": 681,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 20,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 62,
+        "tool_call_names": [
+          "send_reply",
+          "dispose_event"
+        ],
+        "tool_calls_count": 2,
+        "total_sse_frames": 91,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 70,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 592,
+        "case_id": "casual_ignore_01",
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "completion_tokens": 96,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1215,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 599,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 19,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 70,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 54,
+        "transport_mode": "stream_sse"
+      },
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": 253,
+        "broker_vs_types_mismatch": false,
+        "cached_tokens": 608,
+        "case_id": "nuanced_decision_01",
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "completion_tokens": 97,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1344,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 619,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 56,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 253,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 77,
+        "transport_mode": "stream_sse"
+      }
+    ]
+  },
+  "run2_verbatim_text_equality_audit": {
+    "comparison_mode": "verbatim_text_equality",
+    "primary_stream_sse_summary": {
+      "total": 16,
+      "ok": 16,
+      "empty_reasoning_count": 0,
+      "empty_reasoning_rate": 0.0,
+      "think_tag_in_content_count": 0,
+      "broker_vs_types_mismatch_count": 0,
+      "broker_vs_types_text_equal_count": 16
+    },
+    "primary_stream_sse_by_archetype": {
+      "short_direct_tool_call": {
+        "total": 4,
+        "ok": 4,
+        "empty_reasoning": 0,
+        "think_tag_in_content": 0,
+        "broker_vs_types_mismatch": 0
+      },
+      "multi_turn_tool_with_prior_reasoning": {
+        "total": 2,
+        "ok": 2,
+        "empty_reasoning": 0,
+        "think_tag_in_content": 0,
+        "broker_vs_types_mismatch": 0
+      },
+      "multi_turn_tool_without_prior_reasoning": {
+        "total": 2,
+        "ok": 2,
+        "empty_reasoning": 0,
+        "think_tag_in_content": 0,
+        "broker_vs_types_mismatch": 0
+      },
+      "casual_chatter_ignore": {
+        "total": 4,
+        "ok": 4,
+        "empty_reasoning": 0,
+        "think_tag_in_content": 0,
+        "broker_vs_types_mismatch": 0
+      },
+      "ambiguous_decision_tool_call": {
+        "total": 4,
+        "ok": 4,
+        "empty_reasoning": 0,
+        "think_tag_in_content": 0,
+        "broker_vs_types_mismatch": 0
+      }
+    },
+    "blocking_control_summary": {
       "total": 4,
       "ok": 4,
-      "empty_reasoning": 2,
-      "think_tag_in_content": 0,
-      "broker_vs_types_mismatch": 0
-    }
-  },
-  "blocking_control_summary": {
-    "total": 4,
-    "ok": 4,
-    "empty_reasoning_count": 0,
-    "think_tag_in_content_count": 0,
-    "broker_vs_types_mismatch_count": 0
-  },
-  "explicit_chat_template_kwargs_summary": {
-    "total": 4,
-    "ok": 4,
-    "empty_reasoning_count": 0,
-    "think_tag_in_content_count": 0,
-    "broker_vs_types_mismatch_count": 0
-  },
-  "primary_stream_sse_turns": [
-    {
-      "archetype": "short_direct_tool_call",
-      "broker_reasoning_bytes": 287,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 48,
-      "case_id": "short_direct_01",
-      "chat_template_kwargs": null,
-      "completion_tokens": 177,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 2891,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 592,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 58,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
-      },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 287,
-      "tool_call_names": [
-        "record_note",
-        "dispose_event"
-      ],
-      "tool_calls_count": 2,
-      "total_sse_frames": 104,
-      "transport_mode": "stream_sse"
+      "empty_reasoning_count": 0,
+      "empty_reasoning_rate": 0.0,
+      "think_tag_in_content_count": 0,
+      "broker_vs_types_mismatch_count": 0,
+      "broker_vs_types_text_equal_count": 4
     },
-    {
-      "archetype": "short_direct_tool_call",
-      "broker_reasoning_bytes": 181,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "short_direct_02",
-      "chat_template_kwargs": null,
-      "completion_tokens": 207,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 2003,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 603,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 49,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
-      },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 181,
-      "tool_call_names": [
-        "record_note",
-        "dispose_event"
-      ],
-      "tool_calls_count": 2,
-      "total_sse_frames": 134,
-      "transport_mode": "stream_sse"
+    "explicit_chat_template_kwargs_summary": {
+      "total": 4,
+      "ok": 4,
+      "empty_reasoning_count": 1,
+      "empty_reasoning_rate": 0.25,
+      "think_tag_in_content_count": 0,
+      "broker_vs_types_mismatch_count": 0,
+      "broker_vs_types_text_equal_count": 4
     },
-    {
-      "archetype": "short_direct_tool_call",
-      "broker_reasoning_bytes": 191,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "short_direct_03",
-      "chat_template_kwargs": null,
-      "completion_tokens": 77,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 806,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 594,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 43,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+    "primary_stream_sse_turns": [
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 685,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 0,
+        "case_id": "short_direct_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 256,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 2227,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 592,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 137,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 685,
+        "tool_call_names": [
+          "record_note",
+          "dispose_event"
+        ],
+        "tool_calls_count": 2,
+        "total_sse_frames": 183,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 191,
-      "tool_call_names": [
-        "lookup_record"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 57,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "short_direct_tool_call",
-      "broker_reasoning_bytes": 439,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "short_direct_04",
-      "chat_template_kwargs": null,
-      "completion_tokens": 144,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 1575,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 603,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 93,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 399,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 48,
+        "case_id": "short_direct_02",
+        "chat_template_kwargs": null,
+        "completion_tokens": 244,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1473,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 603,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 85,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 399,
+        "tool_call_names": [
+          "record_note",
+          "dispose_event"
+        ],
+        "tool_calls_count": 2,
+        "total_sse_frames": 171,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 439,
-      "tool_call_names": [
-        "record_note"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 113,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "multi_turn_tool_with_prior_reasoning",
-      "broker_reasoning_bytes": 212,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "multiturn_with_prior_reasoning_01",
-      "chat_template_kwargs": null,
-      "completion_tokens": 197,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 2474,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": true,
-      "prompt_tokens": 704,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 50,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 169,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "short_direct_03",
+        "chat_template_kwargs": null,
+        "completion_tokens": 69,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 452,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 594,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 35,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 169,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 49,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 212,
-      "tool_call_names": [
-        "send_reply",
-        "dispose_event"
-      ],
-      "tool_calls_count": 2,
-      "total_sse_frames": 124,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "multi_turn_tool_with_prior_reasoning",
-      "broker_reasoning_bytes": 91,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "multiturn_with_prior_reasoning_02",
-      "chat_template_kwargs": null,
-      "completion_tokens": 256,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 2284,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": true,
-      "prompt_tokens": 701,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 21,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 579,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "short_direct_04",
+        "chat_template_kwargs": null,
+        "completion_tokens": 183,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1171,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 603,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 119,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 579,
+        "tool_call_names": [
+          "record_note"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 152,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 91,
-      "tool_call_names": [
-        "record_note",
-        "send_reply",
-        "dispose_event"
-      ],
-      "tool_calls_count": 3,
-      "total_sse_frames": 152,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "multi_turn_tool_without_prior_reasoning",
-      "broker_reasoning_bytes": 58,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "multiturn_without_prior_reasoning_01",
-      "chat_template_kwargs": null,
-      "completion_tokens": 142,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 1274,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": false,
-      "prompt_tokens": 681,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 15,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "multi_turn_tool_with_prior_reasoning",
+        "broker_reasoning_bytes": 261,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "multiturn_with_prior_reasoning_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 199,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1210,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": true,
+        "prompt_tokens": 704,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 65,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 261,
+        "tool_call_names": [
+          "send_reply",
+          "dispose_event"
+        ],
+        "tool_calls_count": 2,
+        "total_sse_frames": 126,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 58,
-      "tool_call_names": [
-        "send_reply",
-        "dispose_event"
-      ],
-      "tool_calls_count": 2,
-      "total_sse_frames": 69,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "multi_turn_tool_without_prior_reasoning",
-      "broker_reasoning_bytes": 123,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "multiturn_without_prior_reasoning_02",
-      "chat_template_kwargs": null,
-      "completion_tokens": 240,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 2180,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": false,
-      "prompt_tokens": 683,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 28,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "multi_turn_tool_with_prior_reasoning",
+        "broker_reasoning_bytes": 63,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "multiturn_with_prior_reasoning_02",
+        "chat_template_kwargs": null,
+        "completion_tokens": 246,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1931,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": true,
+        "prompt_tokens": 701,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 13,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 63,
+        "tool_call_names": [
+          "record_note",
+          "send_reply",
+          "dispose_event"
+        ],
+        "tool_calls_count": 3,
+        "total_sse_frames": 142,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 123,
-      "tool_call_names": [
-        "record_note",
-        "send_reply",
-        "dispose_event"
-      ],
-      "tool_calls_count": 3,
-      "total_sse_frames": 136,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "casual_chatter_ignore",
-      "broker_reasoning_bytes": 73,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "casual_ignore_01",
-      "chat_template_kwargs": null,
-      "completion_tokens": 92,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 1611,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 599,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 17,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "multi_turn_tool_without_prior_reasoning",
+        "broker_reasoning_bytes": 182,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "multiturn_without_prior_reasoning_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 175,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1289,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": false,
+        "prompt_tokens": 681,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 43,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 182,
+        "tool_call_names": [
+          "send_reply",
+          "dispose_event"
+        ],
+        "tool_calls_count": 2,
+        "total_sse_frames": 102,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 73,
-      "tool_call_names": [
-        "dispose_event"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 50,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "casual_chatter_ignore",
-      "broker_reasoning_bytes": 44,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "casual_ignore_02",
-      "chat_template_kwargs": null,
-      "completion_tokens": 79,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 817,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 603,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 11,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "multi_turn_tool_without_prior_reasoning",
+        "broker_reasoning_bytes": 160,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "multiturn_without_prior_reasoning_02",
+        "chat_template_kwargs": null,
+        "completion_tokens": 259,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1308,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": false,
+        "prompt_tokens": 683,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 33,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 160,
+        "tool_call_names": [
+          "record_note",
+          "send_reply",
+          "dispose_event"
+        ],
+        "tool_calls_count": 3,
+        "total_sse_frames": 155,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 44,
-      "tool_call_names": [
-        "dispose_event"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 37,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "casual_chatter_ignore",
-      "broker_reasoning_bytes": 320,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "casual_ignore_03",
-      "chat_template_kwargs": null,
-      "completion_tokens": 144,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 2010,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 605,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 72,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 30,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "casual_ignore_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 82,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 326,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 599,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 7,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 30,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 40,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 320,
-      "tool_call_names": [
-        "dispose_event"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 102,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "casual_chatter_ignore",
-      "broker_reasoning_bytes": 364,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "casual_ignore_04",
-      "chat_template_kwargs": null,
-      "completion_tokens": 154,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 1988,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 600,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 82,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 34,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "casual_ignore_02",
+        "chat_template_kwargs": null,
+        "completion_tokens": 78,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 390,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 603,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 8,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 34,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 36,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 364,
-      "tool_call_names": [
-        "dispose_event"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 112,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "ambiguous_decision_tool_call",
-      "broker_reasoning_bytes": null,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "nuanced_decision_01",
-      "chat_template_kwargs": null,
-      "completion_tokens": 41,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 355,
-      "error": null,
-      "first_non_role_delta_kind": "tool_calls",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 619,
-      "reasoning_empty": true,
-      "reasoning_fields": {},
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": null,
-      "tool_call_names": [
-        "lookup_record"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 21,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "ambiguous_decision_tool_call",
-      "broker_reasoning_bytes": 180,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "nuanced_decision_02",
-      "chat_template_kwargs": null,
-      "completion_tokens": 76,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 815,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 617,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 39,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 125,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "casual_ignore_03",
+        "chat_template_kwargs": null,
+        "completion_tokens": 101,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 532,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 605,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 28,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 125,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 59,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 180,
-      "tool_call_names": [
-        "lookup_record"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 56,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "ambiguous_decision_tool_call",
-      "broker_reasoning_bytes": null,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "nuanced_decision_03",
-      "chat_template_kwargs": null,
-      "completion_tokens": 37,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 404,
-      "error": null,
-      "first_non_role_delta_kind": "tool_calls",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 617,
-      "reasoning_empty": true,
-      "reasoning_fields": {},
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": null,
-      "tool_call_names": [
-        "lookup_record"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 17,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "ambiguous_decision_tool_call",
-      "broker_reasoning_bytes": 105,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 560,
-      "case_id": "nuanced_decision_04",
-      "chat_template_kwargs": null,
-      "completion_tokens": 49,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 606,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 606,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 21,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 126,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "casual_ignore_04",
+        "chat_template_kwargs": null,
+        "completion_tokens": 95,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 444,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 600,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 25,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 126,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 53,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 105,
-      "tool_call_names": [
-        "lookup_record"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 29,
-      "transport_mode": "stream_sse"
-    }
-  ],
-  "blocking_control_turns": [
-    {
-      "archetype": "short_direct_tool_call",
-      "broker_reasoning_bytes": 210,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 576,
-      "case_id": "short_direct_01",
-      "chat_template_kwargs": null,
-      "completion_tokens": 112,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "content",
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 1203,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 592,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 1,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": 261,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "nuanced_decision_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 96,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 712,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 619,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 56,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 261,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 76,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 210,
-      "tool_call_names": [
-        "record_note"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 1,
-      "transport_mode": "blocking_json"
-    },
-    {
-      "archetype": "multi_turn_tool_without_prior_reasoning",
-      "broker_reasoning_bytes": 75,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 672,
-      "case_id": "multiturn_without_prior_reasoning_01",
-      "chat_template_kwargs": null,
-      "completion_tokens": 79,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "content",
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 724,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": false,
-      "prompt_tokens": 681,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 1,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": 149,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "nuanced_decision_02",
+        "chat_template_kwargs": null,
+        "completion_tokens": 71,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 517,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 617,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 36,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 149,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 51,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 75,
-      "tool_call_names": [
-        "send_reply"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 1,
-      "transport_mode": "blocking_json"
-    },
-    {
-      "archetype": "casual_chatter_ignore",
-      "broker_reasoning_bytes": 43,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 592,
-      "case_id": "casual_ignore_01",
-      "chat_template_kwargs": null,
-      "completion_tokens": 84,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "content",
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 801,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 599,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 1,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": 117,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "nuanced_decision_03",
+        "chat_template_kwargs": null,
+        "completion_tokens": 67,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 401,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 617,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 30,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 117,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 47,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 43,
-      "tool_call_names": [
-        "dispose_event"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 1,
-      "transport_mode": "blocking_json"
-    },
-    {
-      "archetype": "ambiguous_decision_tool_call",
-      "broker_reasoning_bytes": 170,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 608,
-      "case_id": "nuanced_decision_01",
-      "chat_template_kwargs": null,
-      "completion_tokens": 83,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "content",
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 820,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 619,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 1,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": 141,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "nuanced_decision_04",
+        "chat_template_kwargs": null,
+        "completion_tokens": 58,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1110,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 606,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 30,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 141,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 38,
+        "transport_mode": "stream_sse"
+      }
+    ],
+    "blocking_control_turns": [
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 1018,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 560,
+        "case_id": "short_direct_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 255,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "content",
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 2307,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 592,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 1,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 1018,
+        "tool_call_names": [
+          "record_note"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 1,
+        "transport_mode": "blocking_json"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 170,
-      "tool_call_names": [
-        "lookup_record"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 1,
-      "transport_mode": "blocking_json"
-    }
-  ],
-  "explicit_chat_template_kwargs_turns": [
-    {
-      "archetype": "short_direct_tool_call",
-      "broker_reasoning_bytes": 333,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 576,
-      "case_id": "short_direct_01",
-      "chat_template_kwargs": {
-        "enable_thinking": true,
-        "preserve_thinking": true
+      {
+        "archetype": "multi_turn_tool_without_prior_reasoning",
+        "broker_reasoning_bytes": 89,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 672,
+        "case_id": "multiturn_without_prior_reasoning_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 86,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "content",
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 676,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": false,
+        "prompt_tokens": 681,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 1,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 89,
+        "tool_call_names": [
+          "send_reply"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 1,
+        "transport_mode": "blocking_json"
       },
-      "completion_tokens": 119,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 1145,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 592,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 69,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 75,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 592,
+        "case_id": "casual_ignore_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 92,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "content",
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 650,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 599,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 1,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 75,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 1,
+        "transport_mode": "blocking_json"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 333,
-      "tool_call_names": [
-        "record_note"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 88,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "multi_turn_tool_without_prior_reasoning",
-      "broker_reasoning_bytes": 62,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 672,
-      "case_id": "multiturn_without_prior_reasoning_01",
-      "chat_template_kwargs": {
-        "enable_thinking": true,
-        "preserve_thinking": true
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": 128,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 608,
+        "case_id": "nuanced_decision_01",
+        "chat_template_kwargs": null,
+        "completion_tokens": 69,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "content",
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 561,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 619,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 1,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 128,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 1,
+        "transport_mode": "blocking_json"
+      }
+    ],
+    "explicit_chat_template_kwargs_turns": [
+      {
+        "archetype": "short_direct_tool_call",
+        "broker_reasoning_bytes": 453,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 576,
+        "case_id": "short_direct_01",
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "completion_tokens": 231,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 1998,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 592,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 91,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 453,
+        "tool_call_names": [
+          "record_note",
+          "dispose_event"
+        ],
+        "tool_calls_count": 2,
+        "total_sse_frames": 158,
+        "transport_mode": "stream_sse"
       },
-      "completion_tokens": 164,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 1362,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": false,
-      "prompt_tokens": 681,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 20,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
+      {
+        "archetype": "multi_turn_tool_without_prior_reasoning",
+        "broker_reasoning_bytes": null,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 672,
+        "case_id": "multiturn_without_prior_reasoning_01",
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "completion_tokens": 130,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 863,
+        "error": null,
+        "first_non_role_delta_kind": "tool_calls",
+        "ok": true,
+        "prior_assistant_had_reasoning": false,
+        "prompt_tokens": 681,
+        "reasoning_empty": true,
+        "reasoning_fields": {},
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": null,
+        "tool_call_names": [
+          "send_reply",
+          "dispose_event"
+        ],
+        "tool_calls_count": 2,
+        "total_sse_frames": 57,
+        "transport_mode": "stream_sse"
       },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 62,
-      "tool_call_names": [
-        "send_reply",
-        "dispose_event"
-      ],
-      "tool_calls_count": 2,
-      "total_sse_frames": 91,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "casual_chatter_ignore",
-      "broker_reasoning_bytes": 70,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 592,
-      "case_id": "casual_ignore_01",
-      "chat_template_kwargs": {
-        "enable_thinking": true,
-        "preserve_thinking": true
+      {
+        "archetype": "casual_chatter_ignore",
+        "broker_reasoning_bytes": 113,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 592,
+        "case_id": "casual_ignore_01",
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "completion_tokens": 103,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 819,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 599,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 26,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 113,
+        "tool_call_names": [
+          "dispose_event"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 61,
+        "transport_mode": "stream_sse"
       },
-      "completion_tokens": 96,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 1215,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 599,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 19,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
-      },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 70,
-      "tool_call_names": [
-        "dispose_event"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 54,
-      "transport_mode": "stream_sse"
-    },
-    {
-      "archetype": "ambiguous_decision_tool_call",
-      "broker_reasoning_bytes": 253,
-      "broker_vs_types_mismatch": false,
-      "cached_tokens": 608,
-      "case_id": "nuanced_decision_01",
-      "chat_template_kwargs": {
-        "enable_thinking": true,
-        "preserve_thinking": true
-      },
-      "completion_tokens": 97,
-      "content_bytes": 0,
-      "content_has_think_close": false,
-      "content_has_think_open": false,
-      "delta_keys_seen": [
-        "reasoning_content",
-        "role",
-        "tool_calls"
-      ],
-      "elapsed_ms": 1344,
-      "error": null,
-      "first_non_role_delta_kind": "reasoning_content",
-      "ok": true,
-      "prior_assistant_had_reasoning": null,
-      "prompt_tokens": 619,
-      "reasoning_empty": false,
-      "reasoning_fields": {
-        "reasoning_content": {
-          "empty_string_frames": 0,
-          "non_empty_string_frames": 56,
-          "non_string_frames": 0,
-          "null_frames": 0
-        }
-      },
-      "stop_reason": "tool_calls",
-      "subject_types_reasoning_bytes": 253,
-      "tool_call_names": [
-        "lookup_record"
-      ],
-      "tool_calls_count": 1,
-      "total_sse_frames": 77,
-      "transport_mode": "stream_sse"
-    }
-  ]
+      {
+        "archetype": "ambiguous_decision_tool_call",
+        "broker_reasoning_bytes": 285,
+        "broker_vs_types_mismatch": false,
+        "broker_vs_types_text_equal": true,
+        "cached_tokens": 608,
+        "case_id": "nuanced_decision_01",
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "completion_tokens": 107,
+        "content_bytes": 0,
+        "content_has_think_close": false,
+        "content_has_think_open": false,
+        "delta_keys_seen": [
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        "elapsed_ms": 861,
+        "error": null,
+        "first_non_role_delta_kind": "reasoning_content",
+        "ok": true,
+        "prior_assistant_had_reasoning": null,
+        "prompt_tokens": 619,
+        "reasoning_empty": false,
+        "reasoning_fields": {
+          "reasoning_content": {
+            "empty_string_frames": 0,
+            "non_empty_string_frames": 64,
+            "non_string_frames": 0,
+            "null_frames": 0
+          }
+        },
+        "stop_reason": "tool_calls",
+        "subject_types_reasoning_bytes": 285,
+        "tool_call_names": [
+          "lookup_record"
+        ],
+        "tool_calls_count": 1,
+        "total_sse_frames": 87,
+        "transport_mode": "stream_sse"
+      }
+    ]
+  }
 }

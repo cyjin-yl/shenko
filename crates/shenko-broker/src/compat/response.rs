@@ -1258,6 +1258,175 @@ pub fn parse_google_generative_ai_frame(
     Ok(events)
 }
 
+/// Incremental leading `<think>...</think>` splitter for OpenAI-compatible
+/// streams that omit native reasoning fields. Keeps live `StreamEvent`
+/// publication strictly byte-for-byte consistent with `split_leading_think_tag`.
+enum LeadingThinkState {
+    /// Examining initial bytes to decide if they match optional blank lines +
+    /// at most 3 spaces + `<think>`.
+    MatchingPrefix { raw_buf: String },
+    /// Matched opening `<think>` (whose prefix ends at `open_prefix_len`);
+    /// buffering until `</think>` or EOF.
+    InsideThink { raw_buf: String, open_prefix_len: usize },
+    /// Closed a non-empty leading `<think>...</think>` and emitted
+    /// `ReasoningDelta`; stripping leading `\r`/`\n` before visible prose.
+    StripLeadingNewlines,
+    /// Decided: forward every subsequent `TextDelta` directly with zero buffering.
+    Passthrough,
+}
+
+impl LeadingThinkState {
+    fn for_protocol(protocol: ApiProtocol) -> Self {
+        if protocol == ApiProtocol::OpenAiCompletions {
+            Self::MatchingPrefix {
+                raw_buf: String::new(),
+            }
+        } else {
+            Self::Passthrough
+        }
+    }
+
+    /// Scan `raw_buf` with the exact same leading whitespace rule as
+    /// `shenko_types::subject::split_leading_think_tag`.
+    fn scan_leading_prefix(raw: &str) -> Option<usize> {
+        let mut spaces_on_line = 0usize;
+        for (pos, ch) in raw.char_indices() {
+            match ch {
+                '\r' | '\n' => {
+                    spaces_on_line = 0;
+                }
+                ' ' if spaces_on_line < 3 => {
+                    spaces_on_line += 1;
+                }
+                _ => {
+                    return Some(pos);
+                }
+            }
+        }
+        None
+    }
+
+    /// Called when non-whitespace native reasoning arrives on the stream:
+    /// native reasoning always wins over `<think>` tag fallback.
+    fn disable_for_native_reasoning(&mut self) -> Vec<StreamEvent> {
+        let flushed = match std::mem::replace(self, Self::Passthrough) {
+            Self::MatchingPrefix { raw_buf } | Self::InsideThink { raw_buf, .. } => raw_buf,
+            Self::StripLeadingNewlines | Self::Passthrough => String::new(),
+        };
+        if flushed.is_empty() {
+            Vec::new()
+        } else {
+            vec![StreamEvent::TextDelta { text: flushed }]
+        }
+    }
+
+    /// Feed a `TextDelta` chunk and return zero or more emitted `StreamEvent`s
+    /// (`ReasoningDelta` / `TextDelta`) that are safe to publish immediately.
+    fn push_text(&mut self, delta: &str) -> Vec<StreamEvent> {
+        if delta.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match self {
+            Self::Passthrough => {
+                out.push(StreamEvent::TextDelta {
+                    text: delta.to_string(),
+                });
+            }
+            Self::StripLeadingNewlines => {
+                let rest = delta.trim_start_matches(['\r', '\n']);
+                if !rest.is_empty() {
+                    *self = Self::Passthrough;
+                    out.push(StreamEvent::TextDelta {
+                        text: rest.to_string(),
+                    });
+                }
+            }
+            Self::MatchingPrefix { raw_buf } => {
+                raw_buf.push_str(delta);
+                let Some(idx) = Self::scan_leading_prefix(raw_buf) else {
+                    // Only allowed leading blank lines / <=3 spaces so far.
+                    return out;
+                };
+                let rest = &raw_buf[idx..];
+                if rest.starts_with("<think>") {
+                    let open_prefix_len = idx + "<think>".len();
+                    let buf = std::mem::take(raw_buf);
+                    *self = Self::InsideThink {
+                        raw_buf: buf,
+                        open_prefix_len,
+                    };
+                    self.try_close_think(open_prefix_len, &mut out);
+                } else if "<think>".starts_with(rest) {
+                    // Ambiguous prefix like `<` or `<thi`; keep buffering.
+                } else {
+                    let flushed = std::mem::take(raw_buf);
+                    *self = Self::Passthrough;
+                    out.push(StreamEvent::TextDelta { text: flushed });
+                }
+            }
+            Self::InsideThink {
+                raw_buf,
+                open_prefix_len,
+            } => {
+                let prev_len = raw_buf.len();
+                let open_len = *open_prefix_len;
+                raw_buf.push_str(delta);
+                let search_from = prev_len
+                    .saturating_sub("</think>".len() - 1)
+                    .max(open_len);
+                let search_from = raw_buf.floor_char_boundary(search_from);
+                self.try_close_think(search_from, &mut out);
+            }
+        }
+        out
+    }
+
+    fn try_close_think(&mut self, search_from: usize, out: &mut Vec<StreamEvent>) {
+        let Self::InsideThink {
+            raw_buf,
+            open_prefix_len,
+        } = self
+        else {
+            return;
+        };
+        let open_len = *open_prefix_len;
+        let start = search_from.max(open_len);
+        let Some(rel_close) = raw_buf[start..].find("</think>") else {
+            return;
+        };
+        let close_abs = start + rel_close;
+        let thought = raw_buf[open_len..close_abs].trim();
+        if thought.is_empty() {
+            // Empty `<think></think>` is never treated as reasoning: flush all
+            // raw bytes verbatim as visible prose and switch to passthrough.
+            let flushed = std::mem::take(raw_buf);
+            *self = Self::Passthrough;
+            out.push(StreamEvent::TextDelta { text: flushed });
+            return;
+        }
+        let thought_owned = thought.to_string();
+        let after_close = raw_buf[close_abs + "</think>".len()..].to_string();
+        *self = Self::StripLeadingNewlines;
+        out.push(StreamEvent::ReasoningDelta {
+            text: thought_owned,
+        });
+        if !after_close.is_empty() {
+            out.extend(self.push_text(&after_close));
+        }
+    }
+
+    /// Flush any undecided prefix or unclosed `<think>` at stream EOF verbatim
+    /// as visible prose so live output and final `response.content` match.
+    fn finish(&mut self) -> Option<String> {
+        let flushed = match std::mem::replace(self, Self::Passthrough) {
+            Self::MatchingPrefix { raw_buf } | Self::InsideThink { raw_buf, .. } => raw_buf,
+            Self::StripLeadingNewlines | Self::Passthrough => String::new(),
+        };
+        (!flushed.is_empty()).then_some(flushed)
+    }
+}
+
 /// Shared SSE stream accumulator used across `LocalModelProvider`,
 /// `NativeBackendProvider`, and `AnthropicProvider`.
 ///
@@ -1273,6 +1442,7 @@ pub struct StreamAccumulator {
     protocol: ApiProtocol,
     profile: Option<ProviderProfile>,
     supports_finish_reason: bool,
+    think_filter: LeadingThinkState,
     raw_frames: Vec<String>,
     content: String,
     reasoning: String,
@@ -1298,10 +1468,12 @@ impl StreamAccumulator {
         profile: Option<ProviderProfile>,
         compat: &ResolvedProviderCompat,
     ) -> Self {
+        let protocol = compat.protocol();
         Self {
-            protocol: compat.protocol(),
+            protocol,
             profile,
             supports_finish_reason: compat.supports_finish_reason(),
+            think_filter: LeadingThinkState::for_protocol(protocol),
             raw_frames: Vec::new(),
             content: String::new(),
             reasoning: String::new(),
@@ -1313,6 +1485,22 @@ impl StreamAccumulator {
             events: 0,
             batches: 0,
         }
+    }
+
+    fn emit_filtered_event(
+        &mut self,
+        event: StreamEvent,
+        publisher: &BoundedStreamPublisher,
+        now_ms: i64,
+    ) -> Result<()> {
+        match &event {
+            StreamEvent::TextDelta { text } => self.content.push_str(text),
+            StreamEvent::ReasoningDelta { text } => self.reasoning.push_str(text),
+            _ => {}
+        }
+        publisher.push(event, now_ms)?;
+        self.batches += 1;
+        Ok(())
     }
 
     /// Feed one decoded SSE frame, publish its normalized events to `publisher`,
@@ -1328,18 +1516,35 @@ impl StreamAccumulator {
         self.capture_anthropic_citation_delta(frame);
         for event in parse_stream_frame_with_profile(self.protocol, frame, self.profile.as_ref())? {
             self.events += 1;
-            match &event {
+            match event {
                 StreamEvent::TextDelta { text } => {
                     progressed |= !text.is_empty();
-                    self.content.push_str(text);
+                    let emitted = self.think_filter.push_text(&text);
+                    for out_event in emitted {
+                        self.emit_filtered_event(out_event, publisher, now_ms)?;
+                    }
+                    continue;
                 }
                 StreamEvent::ReasoningDelta { text } => {
                     progressed |= !text.is_empty();
-                    self.reasoning.push_str(text);
+                    self.reasoning.push_str(&text);
+                    if !self.reasoning.trim().is_empty() {
+                        let flushed = self.think_filter.disable_for_native_reasoning();
+                        for out_event in flushed {
+                            self.emit_filtered_event(out_event, publisher, now_ms)?;
+                        }
+                    }
+                    publisher.push(StreamEvent::ReasoningDelta { text }, now_ms)?;
+                    self.batches += 1;
+                    continue;
                 }
-                StreamEvent::ToolUseStart { index, id, name } => {
+                StreamEvent::ToolUseStart {
+                    index,
+                    ref id,
+                    ref name,
+                } => {
                     self.saw_tool_calls = true;
-                    let entry = self.tool_calls.entry(*index).or_insert_with(|| ProviderToolCall {
+                    let entry = self.tool_calls.entry(index).or_insert_with(|| ProviderToolCall {
                         id: String::new(),
                         name: String::new(),
                         arguments: String::new(),
@@ -1354,10 +1559,10 @@ impl StreamAccumulator {
                 }
                 StreamEvent::ToolUseDelta {
                     index,
-                    partial_json,
+                    ref partial_json,
                 } => {
                     self.saw_tool_calls = true;
-                    let entry = self.tool_calls.entry(*index).or_insert_with(|| ProviderToolCall {
+                    let entry = self.tool_calls.entry(index).or_insert_with(|| ProviderToolCall {
                         id: String::new(),
                         name: String::new(),
                         arguments: String::new(),
@@ -1365,12 +1570,12 @@ impl StreamAccumulator {
                     progressed |= !partial_json.is_empty();
                     entry.arguments.push_str(partial_json);
                 }
-                StreamEvent::MessageStop { stop_reason } => {
+                StreamEvent::MessageStop { ref stop_reason } => {
                     if !stop_reason.is_empty() {
                         self.stop_reason = stop_reason.clone();
                     }
                 }
-                StreamEvent::Usage { usage: reported } => {
+                StreamEvent::Usage { usage: ref reported } => {
                     self.usage = Some(merge_usage(self.usage.as_ref(), reported));
                 }
                 _ => {}
@@ -1379,6 +1584,20 @@ impl StreamAccumulator {
             self.batches += 1;
         }
         Ok(progressed)
+    }
+
+    /// Flush any buffered undecided leading prefix or unclosed `<think>` tag
+    /// to `publisher` and `self.content` at stream EOF so live published text
+    /// matches the final `response.content` byte-for-byte.
+    pub fn flush_pending(
+        &mut self,
+        publisher: &BoundedStreamPublisher,
+        now_ms: i64,
+    ) -> Result<()> {
+        if let Some(text) = self.think_filter.finish() {
+            self.emit_filtered_event(StreamEvent::TextDelta { text }, publisher, now_ms)?;
+        }
+        Ok(())
     }
 
     fn capture_anthropic_citation_delta(&mut self, frame: &SseFrame) {
@@ -1419,20 +1638,15 @@ impl StreamAccumulator {
 
     /// Finalize the stream into a [`StreamOutcome`].
     pub fn finish(mut self, ratelimit_headers: Vec<(String, String)>) -> StreamOutcome {
+        if let Some(text) = self.think_filter.finish() {
+            self.content.push_str(&text);
+        }
         if self.stop_reason.is_empty() && !self.supports_finish_reason {
             self.stop_reason = if self.saw_tool_calls {
                 "tool_calls".to_string()
             } else {
                 "stop".to_string()
             };
-        }
-        if self.protocol == ApiProtocol::OpenAiCompletions
-            && self.reasoning.trim().is_empty()
-            && let Some((thought, remainder)) =
-                shenko_types::subject::split_leading_think_tag(&self.content)
-        {
-            self.reasoning = thought;
-            self.content = remainder;
         }
         StreamOutcome {
             response: InferenceResponse {
@@ -1603,6 +1817,60 @@ mod tool_call_accumulation_tests {
     #[test]
     fn openai_compat_reasoning_extracts_thinking_field_and_leading_think_tag_safely() -> Result<()>
     {
+        use crate::request::{TerminationEvidence, TerminationKind};
+        use crate::stream::{InspectStreamSink, PublicStreamSink, PublicTextChunk, StreamSinkError};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct CaptureSink {
+            published_text: Mutex<String>,
+            published_reasoning: Mutex<String>,
+        }
+        impl InspectStreamSink for CaptureSink {
+            fn append_reasoning(
+                &self,
+                _request_id: EntityId,
+                _identity: &StreamIdentity,
+                _chunk_seq: u64,
+                text: &str,
+            ) -> std::result::Result<(), StreamSinkError> {
+                self.published_reasoning
+                    .lock()
+                    .expect("reasoning lock")
+                    .push_str(text);
+                Ok(())
+            }
+            fn show_tool_calls(
+                &self,
+                _request_id: EntityId,
+                _identity: &StreamIdentity,
+                _events: Vec<StreamEvent>,
+            ) {
+            }
+        }
+        impl PublicStreamSink for CaptureSink {
+            fn inspect_stream_sink(&self) -> Option<&dyn InspectStreamSink> {
+                Some(self)
+            }
+            fn publish_text(
+                &self,
+                chunk: &PublicTextChunk,
+            ) -> std::result::Result<(), StreamSinkError> {
+                self.published_text
+                    .lock()
+                    .expect("text lock")
+                    .push_str(&chunk.text);
+                Ok(())
+            }
+            fn publish_terminal(
+                &self,
+                _request_id: EntityId,
+                _terminal: &TerminationEvidence,
+            ) -> std::result::Result<(), StreamSinkError> {
+                Ok(())
+            }
+        }
+
         // 1. Non-streaming `thinking` field + untouched literal `<think>` in prose.
         let raw_thinking = r#"{"choices":[{"message":{"content":"说明 `<think>demo</think>` 用法。","thinking":"先确认示例语法"},"finish_reason":"stop"}]}"#;
         let parsed_thinking = parse_openai_completions_response(raw_thinking.into(), None, Vec::new())?;
@@ -1618,47 +1886,162 @@ mod tool_call_accumulation_tests {
         assert_eq!(parsed_tag.response.tool_calls.len(), 1);
         assert_eq!(parsed_tag.response.raw_response, raw_tag);
 
-        // 3. Streaming SSE: `reasoning_content` across frames before `tool_calls`, plus `<think>` fallback when absent.
         let chat_profile =
             crate::local_provider::LocalModelProvider::new("http://127.0.0.1:8000".into(), "qwen".into())
                 .profile()
                 .clone()
                 .with_api_protocol(ApiProtocol::OpenAiCompletions);
         let chat_compat = crate::compat::schema::resolve_provider_compat(&chat_profile);
-        let publisher = test_publisher();
-        let mut acc = StreamAccumulator::new(&chat_compat);
-        for (i, data) in [
+
+        let run_stream_case = |frames: &[&str]| -> Result<(StreamOutcome, String, String)> {
+            let sink = Arc::new(CaptureSink::default());
+            let publisher = BoundedStreamPublisher::new(
+                EntityId::new(),
+                StreamIdentity {
+                    literal_content: true,
+                    direct_content: false,
+                    message_id: "msg-think".into(),
+                    part_id: "text/0".into(),
+                    stream_id: EntityId::new(),
+                    attempt_id: EntityId::new(),
+                },
+                None,
+                Some(sink.clone()),
+            );
+            let mut acc = StreamAccumulator::new(&chat_compat);
+            for (i, data) in frames.iter().enumerate() {
+                acc.push_frame(&SseFrame { event: None, data: (*data).into() }, &publisher, (i as i64) * 200)?;
+            }
+            acc.flush_pending(&publisher, 99_999)?;
+            publisher.finish(
+                &TerminationEvidence {
+                    kind: TerminationKind::ProviderTerminal,
+                    stop_reason: Some("stop".into()),
+                    max_tokens: None,
+                    output_tokens: None,
+                    length: false,
+                },
+                100_000,
+            )?;
+            let outcome = acc.finish(Vec::new());
+            let pub_text = sink.published_text.lock().expect("text").clone();
+            let pub_reasoning = sink.published_reasoning.lock().expect("reasoning").clone();
+            // Live published text & reasoning MUST match final outcome byte-for-byte.
+            assert_eq!(pub_text, outcome.response.content);
+            assert_eq!(pub_reasoning, outcome.response.reasoning.clone().unwrap_or_default());
+            Ok((outcome, pub_text, pub_reasoning))
+        };
+
+        // 3. Native `thinking` + `reasoning_details` across frames before `tool_calls` + native wins over `<think>` in content.
+        let (outcome_native, _, _) = run_stream_case(&[
             r#"{"choices":[{"delta":{"reasoning_content":"","thinking":"分片一"}}]}"#,
             r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"分片二"}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"<think>字面正文</think>"}}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
-        ]
-        .iter()
-        .enumerate()
-        {
-            acc.push_frame(&SseFrame { event: None, data: (*data).into() }, &publisher, i as i64)?;
-        }
-        let outcome = acc.finish(Vec::new());
-        assert_eq!(outcome.response.reasoning.as_deref(), Some("分片一分片二"));
+        ])?;
+        assert_eq!(outcome_native.response.reasoning.as_deref(), Some("分片一分片二"));
+        assert_eq!(outcome_native.response.content, "<think>字面正文</think>");
         assert_eq!(
-            shenko_types::subject::extract_reasoning_from_raw_response(&outcome.response.raw_response).as_deref(),
+            shenko_types::subject::extract_reasoning_from_raw_response(&outcome_native.response.raw_response).as_deref(),
             Some("分片一分片二")
         );
 
-        let publisher2 = test_publisher();
-        let mut acc_tag = StreamAccumulator::new(&chat_compat);
-        for (i, data) in [
-            r#"{"choices":[{"delta":{"content":"<think>流式思考"}}]}"#,
-            r#"{"choices":[{"delta":{"content":"完成</think>\n可见回复"}}]}"#,
-            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
-        ]
-        .iter()
-        .enumerate()
+        // 4. Cross-chunk `<thi` + `nk>` and `</th` + `ink>` and cross-chunk `\r`/`\n` after `</think>`:
+        //    must NEVER leak thinking as published TextDelta before `</think>` closes.
         {
-            acc_tag.push_frame(&SseFrame { event: None, data: (*data).into() }, &publisher2, i as i64)?;
+            let sink = Arc::new(CaptureSink::default());
+            let publisher = BoundedStreamPublisher::new(
+                EntityId::new(),
+                StreamIdentity {
+                    literal_content: true,
+                    direct_content: false,
+                    message_id: "msg-midstream".into(),
+                    part_id: "text/0".into(),
+                    stream_id: EntityId::new(),
+                    attempt_id: EntityId::new(),
+                },
+                None,
+                Some(sink.clone()),
+            );
+            let mut acc = StreamAccumulator::new(&chat_compat);
+            let split_frames = [
+                r#"{"choices":[{"delta":{"content":"\n  <thi"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"nk>流式思考"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"完成</th"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"ink>\r"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"\n\n可见"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"回复"},"finish_reason":"stop"}]}"#,
+            ];
+            for (i, data) in split_frames.iter().enumerate() {
+                acc.push_frame(
+                    &SseFrame { event: None, data: (*data).into() },
+                    &publisher,
+                    (i as i64) * 200,
+                )?;
+                if i < 3 {
+                    // Before `</think>` completes, zero text may leak to subscribers.
+                    publisher.flush((i as i64) * 200 + 150)?;
+                    assert_eq!(
+                        sink.published_text.lock().expect("text").as_str(),
+                        "",
+                        "thinking leaked to public text stream at frame {i}"
+                    );
+                }
+            }
+            acc.flush_pending(&publisher, 99_999)?;
+            publisher.finish(
+                &TerminationEvidence {
+                    kind: TerminationKind::ProviderTerminal,
+                    stop_reason: Some("stop".into()),
+                    max_tokens: None,
+                    output_tokens: None,
+                    length: false,
+                },
+                100_000,
+            )?;
+            let outcome_split = acc.finish(Vec::new());
+            let pub_text = sink.published_text.lock().expect("text").clone();
+            let pub_reasoning = sink.published_reasoning.lock().expect("reasoning").clone();
+            assert_eq!(pub_reasoning, "流式思考完成");
+            assert_eq!(pub_text, "可见回复");
+            assert_eq!(pub_text, outcome_split.response.content);
+            assert_eq!(outcome_split.response.reasoning.as_deref(), Some("流式思考完成"));
+            assert_eq!(
+                shenko_types::subject::extract_reasoning_from_raw_response(&outcome_split.response.raw_response).as_deref(),
+                Some("流式思考完成")
+            );
         }
-        let tag_outcome = acc_tag.finish(Vec::new());
-        assert_eq!(tag_outcome.response.reasoning.as_deref(), Some("流式思考完成"));
-        assert_eq!(tag_outcome.response.content, "可见回复");
+
+        // 5. Unclosed `<think>` flushes verbatim at EOF; reasoning stays None.
+        let (outcome_unclosed, pub_unclosed, _) = run_stream_case(&[
+            r#"{"choices":[{"delta":{"content":"<think>未闭合"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"内容"},"finish_reason":"stop"}]}"#,
+        ])?;
+        assert_eq!(outcome_unclosed.response.reasoning, None);
+        assert_eq!(pub_unclosed, "<think>未闭合内容");
+
+        // 6. Empty `<think></think>` flushes verbatim as visible text; reasoning stays None.
+        let (outcome_empty_tag, pub_empty_tag, _) = run_stream_case(&[
+            r#"{"choices":[{"delta":{"content":"<think>\n  "}}]}"#,
+            r#"{"choices":[{"delta":{"content":"\n</think>\n正文"},"finish_reason":"stop"}]}"#,
+        ])?;
+        assert_eq!(outcome_empty_tag.response.reasoning, None);
+        assert_eq!(pub_empty_tag, "<think>\n  \n</think>\n正文");
+
+        // 7. 4-space indented Markdown code block and ordinary prose pass through immediately.
+        let (outcome_indent, pub_indent, _) = run_stream_case(&[
+            r#"{"choices":[{"delta":{"content":"  "}}]}"#,
+            r#"{"choices":[{"delta":{"content":"  <think>code</think>"},"finish_reason":"stop"}]}"#,
+        ])?;
+        assert_eq!(outcome_indent.response.reasoning, None);
+        assert_eq!(pub_indent, "    <think>code</think>");
+
+        let (outcome_plain, pub_plain, _) = run_stream_case(&[
+            r#"{"choices":[{"delta":{"content":"普通正文直通"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"无延迟"},"finish_reason":"stop"}]}"#,
+        ])?;
+        assert_eq!(outcome_plain.response.reasoning, None);
+        assert_eq!(pub_plain, "普通正文直通无延迟");
         Ok(())
     }
 }

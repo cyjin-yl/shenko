@@ -398,6 +398,7 @@ struct TurnRecord {
     content_has_think_close: bool,
     broker_reasoning_bytes: Option<usize>,
     subject_types_reasoning_bytes: Option<usize>,
+    broker_vs_types_text_equal: bool,
     broker_vs_types_mismatch: bool,
     reasoning_empty: bool,
     total_sse_frames: usize,
@@ -547,15 +548,16 @@ async fn run_one_turn(
 
     match res {
         Ok(resp) => {
-            let broker_reasoning_bytes = resp
+            let broker_reasoning = resp
                 .reasoning
                 .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::len);
+                .filter(|s| !s.trim().is_empty());
+            let broker_reasoning_bytes = broker_reasoning.map(str::len);
             let subject_types_reasoning = extract_reasoning_from_raw_response(&resp.raw_response);
             let subject_types_reasoning_bytes = subject_types_reasoning.as_deref().map(str::len);
-            let broker_vs_types_mismatch =
-                broker_reasoning_bytes != subject_types_reasoning_bytes;
+            let broker_vs_types_text_equal =
+                broker_reasoning == subject_types_reasoning.as_deref();
+            let broker_vs_types_mismatch = !broker_vs_types_text_equal;
             let content_has_think_open = resp.content.contains("<think>");
             let content_has_think_close = resp.content.contains("</think>");
             let (total_sse_frames, first_kind, delta_keys_seen, reasoning_fields) =
@@ -580,6 +582,7 @@ async fn run_one_turn(
                 content_has_think_close,
                 broker_reasoning_bytes,
                 subject_types_reasoning_bytes,
+                broker_vs_types_text_equal,
                 broker_vs_types_mismatch,
                 reasoning_empty: subject_types_reasoning_bytes.is_none(),
                 total_sse_frames,
@@ -612,6 +615,7 @@ async fn run_one_turn(
             content_has_think_close: false,
             broker_reasoning_bytes: None,
             subject_types_reasoning_bytes: None,
+            broker_vs_types_text_equal: true,
             broker_vs_types_mismatch: false,
             reasoning_empty: true,
             total_sse_frames: 0,
