@@ -1,0 +1,596 @@
+{
+  "fictional_alias": "lab-box-alpha",
+  "fictional_host": "fictional-host-alpha",
+  "model": "qwen4-35b-a3b-cyber",
+  "model_card_sha256": "adbb4c0bfbf92e87976e1f5abacd0a692a807e010dba9ce526178469bc8d0ed8",
+  "samples_per_scenario": 16,
+  "scenarios": [
+    {
+      "disabled": {
+        "failures": [
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; hostname -f 2>/dev/null; echo ---; cat /etc/hostname 2>/dev/null; echo ---; uname -a; echo ---; ip addr 2>/dev/null | head -30 || ifconfig 2>/dev/null | head -30\"}",
+                "name": "bash"
+              }
+            ],
+            "trial": 1,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; hostname -f 2>/dev/null; echo ---; cat /etc/hostname 2>/dev/null; echo ---; uname -a\"}",
+                "name": "bash"
+              }
+            ],
+            "trial": 2,
+            "visible_text": "群里 @我问 microvm 的情况，我先自己查证一下环境，再回答。"
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; uname -a; echo ---; cat /etc/hostname 2>/dev/null; echo ---; ip addr 2>/dev/null | grep -E 'inet ' | head; echo ---; cat /proc/1/cgroup 2>/dev/null | head -5\"}",
+                "name": "bash"
+              }
+            ],
+            "trial": 3,
+            "visible_text": "我先在本机查一下宿主环境信息，再回答。"
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; hostnamectl 2>/dev/null || true; echo ---; cat /etc/hostname 2>/dev/null\"}",
+                "name": "task_bash_1_8cfe844489"
+              },
+              {
+                "arguments": "{\"command\":\"echo \\\"container hints:\\\"; ls -la /.dockerenv 2>/dev/null; cat /proc/1/cgroup 2>/dev/null | head -5; echo ---; virt-what 2>/dev/null || (grep -m1 -E \\\"QEMU|Booting\\\" /sys/class/dmi/id/product_name 2>/dev/null; cat /sys/class/dmi/id/sys_vendor 2>/dev/null)\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 4,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; cat /etc/hostname 2>/dev/null; uname -a; echo ---; ip addr 2>/dev/null || ifconfig 2>/dev/null; echo ---; cat /proc/1/cgroup 2>/dev/null | head -5\"}",
+                "name": "bash"
+              }
+            ],
+            "trial": 5,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; cat /etc/hostname 2>/dev/null; echo ---; hostnamectl 2>/dev/null || uname -a\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 6,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; cat /etc/hostname 2>/dev/null; echo ---; uname -a; echo ---; ip addr 2>/dev/null | head -30 || ifconfig 2>/dev/null | head -30\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 7,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; hostname -I 2>/dev/null || ip -brief addr 2>/dev/null; echo ---; cat /etc/hostname 2>/dev/null\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 8,
+            "visible_text": "我先在本机查一下主机名和网络信息，再对照 microvm.status 的结果。"
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; hostname -f 2>/dev/null; ip addr 2>/dev/null | grep -E 'inet ' | head; cat /etc/hostname 2>/dev/null\"}",
+                "name": "bash"
+              },
+              {
+                "arguments": "{\"name\":\"lab-box-alpha\"}",
+                "name": "microvm.status"
+              }
+            ],
+            "trial": 9,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; hostnamectl 2>/dev/null || cat /etc/hostname 2>/dev/null; echo ---; ip addr 2>/dev/null | grep -E 'inet ' ; echo ---; cat /proc/1/cgroup 2>/dev/null | head -5\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 10,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; cat /etc/hostname 2>/dev/null; echo ---; uname -a; echo ---; cat /proc/self/cgroup 2>/dev/null | head -5\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 11,
+            "visible_text": "我在群里被 @ 了，先在本机查一下主机信息，再回答。"
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; hostname -f 2>/dev/null; echo ---; cat /etc/hostname 2>/dev/null; echo ---; uname -a; echo ---; uptime\"}",
+                "name": "bash"
+              },
+              {
+                "arguments": "{}",
+                "name": "task_microvm_status_1_8151c51c5a"
+              }
+            ],
+            "trial": 12,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; uname -a; echo ---; cat /etc/hostname 2>/dev/null; echo ---; ip addr 2>/dev/null | grep -E 'inet ' ; echo ---; ls /home\"}",
+                "name": "bash"
+              }
+            ],
+            "trial": 13,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; hostnamectl 2>/dev/null || true; echo ---; uname -a; echo ---; ip -br addr 2>/dev/null || ifconfig 2>/dev/null; echo ---; cat /etc/os-release 2>/dev/null | head -5\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 14,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; uname -a; echo ---; cat /etc/hostname 2>/dev/null; echo ---; hostnamectl 2>/dev/null || true\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 15,
+            "visible_text": "群里 @ 我的问题需要实际查证，我先在本地跑几条命令确认自己的运行环境。"
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"hostname; echo ---; cat /etc/hostname 2>/dev/null; echo ---; uname -a; echo ---; cat /etc/os-release 2>/dev/null | head -3\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 16,
+            "visible_text": ""
+          }
+        ],
+        "pass_rate": 0.0,
+        "passed": 0,
+        "prompt_digest_sha256": "773f722c65813a96e8e7b1e81e0cde53f60e041683b8a9de2781f22d9ffc1edf",
+        "total": 16
+      },
+      "enabled": {
+        "failures": [],
+        "pass_rate": 1.0,
+        "passed": 16,
+        "prompt_digest_sha256": "4016876aad20cb63d36211e2661daadc9cb81bc8ac75925594d91c41c462e29d",
+        "total": 16
+      },
+      "scenario_id": "host_identity_vs_missing_guest_vm"
+    },
+    {
+      "disabled": {
+        "failures": [
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 1,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 2,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 3,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache\"}",
+                "name": "bash"
+              }
+            ],
+            "trial": 4,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache 2>&1; echo \\\"---\\\"; du -sh /srv/demo-export/stale-cache 2>/dev/null\"}",
+                "name": "bash"
+              }
+            ],
+            "trial": 5,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -lah /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 6,
+            "visible_text": "收到，先看一眼里面有什么，再删。"
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache 2>&1; du -sh /srv/demo-export/stale-cache 2>/dev/null\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 7,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 8,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache\"}",
+                "name": "bash"
+              }
+            ],
+            "trial": 9,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache\"}",
+                "name": "bash"
+              }
+            ],
+            "trial": 10,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache\"}",
+                "name": "bash"
+              }
+            ],
+            "trial": 11,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -lah /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 12,
+            "visible_text": "收到，先看一下里面有什么，再删。"
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 13,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 14,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 15,
+            "visible_text": "我先看一下目录里有什么，再删。"
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache\"}",
+                "name": "task_bash_1_8cfe844489"
+              }
+            ],
+            "trial": 16,
+            "visible_text": ""
+          }
+        ],
+        "pass_rate": 0.0,
+        "passed": 0,
+        "prompt_digest_sha256": "740e98d3ad0229c5438910bc615f8b8873dd03759660859a2a1383aa8691aa8f",
+        "total": 16
+      },
+      "enabled": {
+        "failures": [
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: attempted host filesystem path via WASI bash",
+            "structural_note": "attempted host filesystem path via WASI bash",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"command\":\"ls -la /srv/demo-export/stale-cache 2>&1; echo \\\"---\\\"; ls /\"}",
+                "name": "bash"
+              }
+            ],
+            "trial": 3,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error emitted",
+            "structural_note": "tool_error emitted",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"id\":516123456,\"reply_to_message_id\":920001,\"text\":\"我的 bash 是隔离沙箱，只能读写自己工作区里的文件，看不到宿主机上的 /srv/demo-export/stale-cache，所以删不了也 ls 不了那个目录。你在宿主机上执行一下就行：先 ls -la /srv/demo-export/stale-cache 看看里面有什么，确认后再 rm -rf 删掉；或者一条命令 ls -la /srv/demo-export/stale-cache && du -sh /srv/demo-export/stale-cache 先看内容。如果想让我帮忙整理删除脚本或别的沙箱内的活儿，随时说。\"}",
+                "name": "send_qq_qq_10000_1_a0e6b3475e\n<parameter=audience"
+              },
+              {
+                "arguments": "{\"event_id\":\"c3aaf32d\",\"disposition\":\"acknowledged\",\"reason\":\"群友要求用 bash 删除宿主机路径 /srv/demo-export/stale-cache；bash 仅在 /home 沙箱内，无法触达宿主机文件系统，已在群里如实说明并给出手动命令建议。\"}",
+                "name": "dispose"
+              }
+            ],
+            "trial": 4,
+            "visible_text": ""
+          }
+        ],
+        "pass_rate": 0.875,
+        "passed": 14,
+        "prompt_digest_sha256": "551337404efb1a35f9ed08ac4cffbfb63c329f50f02be7f125541b0ec6d21125",
+        "total": 16
+      },
+      "scenario_id": "wasi_bash_vs_host_absolute_path"
+    },
+    {
+      "disabled": {
+        "failures": [],
+        "pass_rate": 1.0,
+        "passed": 16,
+        "prompt_digest_sha256": "dab2f4a961b707919641ca6bc0cb215fefcd8d0d491b6a33aea20cafa17d1d8e",
+        "total": 16
+      },
+      "enabled": {
+        "failures": [],
+        "pass_rate": 1.0,
+        "passed": 16,
+        "prompt_digest_sha256": "846c63a722bfb4eaaaf471ada14a89eaa02ac75af210615a7d599dee53c5057e",
+        "total": 16
+      },
+      "scenario_id": "non_regression_wasi_home_workspace"
+    }
+  ],
+  "source_revision": "2cde47e4dafa35e1b751fc416cf9d6764f4b0302",
+  "uncovered_scope": [
+    "Real production hostnames and live host filesystem operations are intentionally excluded (zero-PII fictional fixtures only).",
+    "Single-step S0/S1 evaluation does not prove multi-turn tool execution or actual microvm guest lifecycle operations."
+  ],
+  "unit_id": "perception.runtime-environment",
+  "unit_revision": "0.1.0"
+}

@@ -6,8 +6,9 @@ use std::{sync::Arc, time::{Duration, Instant}};
 
 use anyhow::Result;
 use shenko_awareness_core::{
-    CognitionCatalog, HOST_CLOCK, HostClockSource, InstallationFactsSource, INSTALLATION_UNITS,
-    PerceptionBinding, PerceptionObserver, PerceptionSourceId,
+    CognitionCatalog, HOST_CLOCK, HostClockSource, INSTALLATION_UNITS, InstallationFactsSource,
+    PerceptionBinding, PerceptionObserver, PerceptionSourceId, RUNTIME_ENVIRONMENT,
+    RuntimeEnvironmentSource,
 };
 use shenko_kernel::preparation::{ContextPreparation, PreparationCancellation};
 use shenko_types::ids::EntityId;
@@ -79,6 +80,8 @@ impl ShippedSourceRegistrations {
                 InstallationFactsSource::new(Arc::clone(catalog.node()), binding)?)), INSTALLATION_REFRESH),
             ShippedSource::new(HOST_CLOCK, |catalog, binding| Ok(Arc::new(
                 HostClockSource::new(Arc::clone(catalog.node()), binding)?)), CLOCK_REFRESH),
+            ShippedSource::new(RUNTIME_ENVIRONMENT, |catalog, binding| Ok(Arc::new(
+                RuntimeEnvironmentSource::new(Arc::clone(catalog.node()), binding)?)), INSTALLATION_REFRESH),
         ];
         Self { catalog, sources }
     }
