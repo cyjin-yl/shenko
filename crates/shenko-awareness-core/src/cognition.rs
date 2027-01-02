@@ -449,6 +449,7 @@ pub const RETIRED_SEEDS: &[(&str, &str)] = &[
     ("subject.idle", "0.1.0"),
     ("subject.idle", "0.2.0"),
     ("subject.idle", "0.3.0"),
+    ("awareness.own-time", "0.1.0"),
     ("awareness.rest", "0.1.0"),
     ("awareness.participation", "0.1.0"),
     ("awareness.reading-the-room", "0.1.0"),
@@ -469,6 +470,9 @@ pub fn is_retired_seed(unit: &CognitionUnit) -> bool {
             || matches(include_bytes!("../retired-seeds/idle-0.1.0.txt")),
         ("subject.idle", "0.2.0") => matches(include_bytes!("../retired-seeds/idle-0.2.0.txt")),
         ("subject.idle", "0.3.0") => matches(include_bytes!("../retired-seeds/idle-0.3.0.txt")),
+        ("awareness.own-time", "0.1.0") => {
+            matches(include_bytes!("../retired-seeds/own-time-0.1.0.txt"))
+        }
         ("awareness.rest", "0.1.0") => matches(include_bytes!("../retired-seeds/rest-0.1.0.txt")),
         ("awareness.participation", "0.1.0") => {
             matches(include_bytes!("../retired-seeds/participation-0.1.0-spec57-4.txt"))
@@ -532,6 +536,10 @@ pub fn seed_packages() -> Result<Vec<CognitionPackage>> {
         (
             "seed-perception/host-clock/PERCEPTION.md",
             include_str!("../seed-perception/host-clock/PERCEPTION.md"),
+        ),
+        (
+            "seed-perception/runtime-environment/PERCEPTION.md",
+            include_str!("../seed-perception/runtime-environment/PERCEPTION.md"),
         ),
         (
             "seed-awareness/subject-frame/AWARENESS.md",
@@ -2258,6 +2266,66 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_runtime_environment_unit_renders_host_wasi_and_microvm_facts() {
+        use crate::perception::{
+            RUNTIME_ENVIRONMENT, RUNTIME_ENVIRONMENT_SOURCE, RUNTIME_ENVIRONMENT_TARGET,
+            RuntimeEnvironmentSnapshot, render_runtime_environment_summary,
+        };
+        let without_microvm = render_runtime_environment_summary(&RuntimeEnvironmentSnapshot {
+            hostname: Some("fictional-node-01".into()),
+            host_alias: Some("lab-box-a".into()),
+            microvm_plugin_installed: false,
+        });
+        assert!(without_microvm.contains("fictional-node-01"), "{without_microvm}");
+        assert!(without_microvm.contains("lab-box-a"), "{without_microvm}");
+        assert!(without_microvm.contains("WASI /home"), "{without_microvm}");
+        assert!(!without_microvm.contains("microvm.status"), "{without_microvm}");
+
+        let with_microvm = render_runtime_environment_summary(&RuntimeEnvironmentSnapshot {
+            hostname: Some("fictional-node-01".into()),
+            host_alias: Some("fictional-node-01".into()),
+            microvm_plugin_installed: true,
+        });
+        assert!(with_microvm.contains("fictional-node-01"), "{with_microvm}");
+        assert!(!with_microvm.contains("别名："), "identical alias should not duplicate: {with_microvm}");
+        assert!(with_microvm.contains("guest VM") && with_microvm.contains("microvm.status"), "{with_microvm}");
+
+        let catalog = installed(RUNTIME_ENVIRONMENT, UnitKind::Perception);
+        assert!(matches!(card(&catalog, RUNTIME_ENVIRONMENT).perception,
+            Some(PerceptionStatus::Unknown { .. })));
+        crate::perception::bind_builtin_perception_sources(
+            Arc::clone(catalog.node()), catalog.perception()).unwrap();
+        let Some(PerceptionStatus::Observed { fact }) =
+            card(&catalog, RUNTIME_ENVIRONMENT).perception else {
+            panic!("the shipped runtime-environment source did not produce a fact")
+        };
+        assert_eq!(fact.binding.unit_id, RUNTIME_ENVIRONMENT);
+        assert_eq!(fact.source, RUNTIME_ENVIRONMENT_SOURCE);
+        assert_eq!(fact.target, RUNTIME_ENVIRONMENT_TARGET);
+        assert!(fact.summary.contains("WASI /home"), "{}", fact.summary);
+        assert!(fact.evidence_digest.is_some());
+
+        // Disabling the unit removes it from active cards and retires its built-in source.
+        catalog
+            .node()
+            .lock()
+            .handle_unit_request(UnitRequest::SetEnabled {
+                unit_id: RUNTIME_ENVIRONMENT.into(),
+                enabled: false,
+            })
+            .unwrap();
+        crate::perception::reconcile_builtin_perception_sources(
+            catalog.node(),
+            catalog.perception(),
+        )
+        .unwrap();
+        assert!(
+            !catalog.cards().unwrap().iter().any(|c| c.unit_id == RUNTIME_ENVIRONMENT),
+            "disabled perception.runtime-environment must not appear in active cards"
+        );
+    }
+
+    #[test]
     fn a_perception_card_reports_the_fact_or_its_absence() {
         let catalog = installed("test.perception", UnitKind::Perception);
         let unknown = card(&catalog, "test.perception");
@@ -2525,8 +2593,13 @@ mod tests {
             include_str!("../retired-seeds/idle-0.3.0.txt"),
             Path::new("seed-awareness/idle-perception/AWARENESS.md"),
         )?;
+        let old_own_time = parse_cognition_entry(
+            include_str!("../retired-seeds/own-time-0.1.0.txt"),
+            Path::new("seed-awareness/own-time/AWARENESS.md"),
+        )?;
         catalog.install(&old_child, &root)?;
         catalog.install(&old_idle, &root)?;
+        catalog.install(&old_own_time, &root)?;
 
         let installed: std::collections::HashMap<_, _> = catalog
             .units()?
@@ -2535,10 +2608,14 @@ mod tests {
             .collect();
         assert!(is_retired_seed(&installed["subject.child-frame"]));
         assert!(is_retired_seed(&installed["subject.idle"]));
+        assert!(is_retired_seed(&installed["awareness.own-time"]));
 
-        // Upgrade retired seeds to the shipped 0.3.0 / 0.4.0 revisions.
+        // Upgrade retired seeds to the shipped 0.3.0 / 0.4.0 / 0.2.0 revisions.
         for pkg in seed_packages()? {
-            if matches!(pkg.unit_id.as_str(), "subject.child-frame" | "subject.idle") {
+            if matches!(
+                pkg.unit_id.as_str(),
+                "subject.child-frame" | "subject.idle" | "awareness.own-time"
+            ) {
                 catalog.install(&pkg, &root)?;
             }
         }
@@ -2549,8 +2626,10 @@ mod tests {
             .collect();
         assert_eq!(upgraded["subject.child-frame"].revision, "0.3.0");
         assert_eq!(upgraded["subject.idle"].revision, "0.4.0");
+        assert_eq!(upgraded["awareness.own-time"].revision, "0.2.0");
         assert!(!is_retired_seed(&upgraded["subject.child-frame"]));
         assert!(!is_retired_seed(&upgraded["subject.idle"]));
+        assert!(!is_retired_seed(&upgraded["awareness.own-time"]));
 
         // Same version with custom body must NOT be treated as retired.
         let custom_child = parse_cognition_entry(

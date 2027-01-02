@@ -1073,6 +1073,35 @@ struct PreparedSubjectModel {
     max_tokens: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StepToolErrorNotice {
+    pub(super) step_no: u64,
+    pub(super) tool_name: String,
+    pub(super) reason: String,
+}
+
+fn tool_error_notices(
+    step_no: u64,
+    output: &shenko_types::output::ParsedOutput,
+) -> Vec<StepToolErrorNotice> {
+    output
+        .controls
+        .iter()
+        .filter_map(|control| match &control.action {
+            OutputAction::ToolError { reason } => Some(StepToolErrorNotice {
+                step_no,
+                tool_name: control
+                    .tool_call
+                    .as_ref()
+                    .map(|call| call.name.clone())
+                    .unwrap_or_else(|| "unknown".to_owned()),
+                reason: reason.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 pub struct SubjectLoopState {
     pub agent_id: EntityId,
     pub head: SubjectBranchHead,
@@ -1152,6 +1181,16 @@ pub struct SubjectLoopState {
     pub(super) quiet_wait: Option<EntityId>,
     /// Set while it is actually quiet, by the committed step that settled.
     pub(super) quiet: Option<crate::own_time::Quiet>,
+    /// Rejected tool calls (`OutputAction::ToolError`) from the immediately
+    /// preceding committed step, surfaced on the next turn so the subject can
+    /// inspect and remedy them instead of silently sleeping past a lost action.
+    pub(super) last_step_tool_errors: Vec<StepToolErrorNotice>,
+    /// Whether the immediately preceding step requested or held quiet sleep
+    /// that was withheld/short-backed-off due to `ToolError`.
+    pub(super) last_step_quiet_withheld: bool,
+    /// Count of consecutive committed steps containing at least one `ToolError`,
+    /// used to apply bounded backoff and prevent infinite spin loops.
+    pub(super) consecutive_tool_error_steps: u32,
 }
 
 impl SubjectLoopState {
@@ -1191,7 +1230,7 @@ impl SubjectLoopState {
                 "IDENTITY_PROVIDER_REVISION_MISMATCH: migrate/reconcile the sealed request before resuming",
             ));
         }
-        let (previous_input_tokens, previous_input_binding, previous_estimated_input_tokens, previous_window_id) = if let Some(id) = head.committed_step_id {
+        let (previous_input_tokens, previous_input_binding, previous_estimated_input_tokens, previous_window_id, last_step_tool_errors) = if let Some(id) = head.committed_step_id {
             let previous = store
                 .get_step(&head.branch_id, id)?
                 .ok_or_else(|| ShenkoError::not_found("committed subject step"))?;
@@ -1203,9 +1242,16 @@ impl SubjectLoopState {
             store.require_subject_raw_coverage(&head, &previous)?;
             let PreviousProjection { binding, estimated, window } = sealed_previous_projection(&store, &previous)?;
             let observed = observed_input_tokens(&store.recorded_model_outcome(&previous)?, binding.as_ref());
-            (observed, binding, estimated, window)
+            let prev_errors = previous
+                .decision_ref
+                .as_ref()
+                .and_then(|obj| read_sealed(&store, obj).ok())
+                .and_then(|bytes| serde_json::from_slice::<StepDecision>(&bytes).ok())
+                .map(|decision| tool_error_notices(previous.step_no, &decision.output))
+                .unwrap_or_default();
+            (observed, binding, estimated, window, prev_errors)
         } else {
-            (None, None, None, None)
+            (None, None, None, None, Vec::new())
         };
         let identity = if step.state == SubjectStepState::Planned {
             store.latest_identity(agent_id)?
@@ -1269,6 +1315,9 @@ impl SubjectLoopState {
             constitution_mode: None,
             quiet_wait: None,
             quiet: None,
+            consecutive_tool_error_steps: u32::from(!last_step_tool_errors.is_empty()),
+            last_step_tool_errors,
+            last_step_quiet_withheld: false,
         };
         state.refresh_contributions()?;
         Ok(state)
@@ -2610,6 +2659,26 @@ pub(super) fn append_step_context(
     }
 
     prompt.finish_section("留意变动反馈", "Store · semantic_wait_receipt");
+
+    if !state.last_step_tool_errors.is_empty() {
+        prompt.text.push_str("\n\n[上一轮有工具调用被拒]");
+        if state.last_step_quiet_withheld {
+            prompt.text.push_str(
+                " 上一轮虽然请求或保持静默等待，但因同轮存在被拒的工具调用，系统没有进入长静默，而是及时唤醒了这一轮以便你核对补救（原等待截止时间不变）：\n",
+            );
+        } else {
+            prompt.text.push_str(
+                " 上一轮以下工具调用未通过校验、没有生效，请核对是否需要修正并重新调用：\n",
+            );
+        }
+        for err in &state.last_step_tool_errors {
+            prompt.text.push_str(&format!(
+                "- 第 {} 步 `{}` 被拒：{}\n",
+                err.step_no, err.tool_name, err.reason
+            ));
+        }
+    }
+    prompt.finish_section("工具拒收反馈", "SubjectLoopState · last_step_tool_errors");
 
     // Once per committed window, when the observed pressure crosses the
     // installed notes strategy's own threshold. This is a capability
@@ -4583,10 +4652,123 @@ async fn execute_step_with_hooks(
             state.semantic_wait_receipt = store.semantic_wait_receipt(step_id)?;
             let now = chrono::Utc::now();
             state.recent_rounds.record(now, crate::own_time::Round::of(&decision.output, &input.events));
-            state.quiet_wait = crate::own_time::quiet_wait(state.quiet_wait, state.semantic_wait.as_ref(), &decision.output);
-            state.quiet = state.semantic_wait.as_ref()
-                .filter(|wait| state.quiet_wait == Some(wait.wait_id) && crate::own_time::settles(&decision.output, &input.events))
-                .map(|wait| crate::own_time::Quiet::until(wait, input.context.source.leaf_seq, now));
+            let step_tool_errors = tool_error_notices(seq, &decision.output);
+            if !step_tool_errors.is_empty() {
+                state.consecutive_tool_error_steps =
+                    state.consecutive_tool_error_steps.saturating_add(1);
+                let active_wait = state.semantic_wait.as_ref().filter(|wait| wait.is_active());
+                let wants_quiet = active_wait.is_some_and(|wait| {
+                    crate::own_time::chose_quiet(&decision.output)
+                        || state.quiet_wait == Some(wait.wait_id)
+                });
+                match crate::own_time::tool_error_backoff(state.consecutive_tool_error_steps) {
+                    Some(delay) => {
+                        // Do not latch a brand-new quiet wait from a step with a
+                        // rejected tool call, and never let the step fall into
+                        // long quiet sleep without giving the subject a prompt
+                        // remediation turn.
+                        state.quiet_wait = crate::own_time::quiet_wait_preserving_existing(
+                            state.quiet_wait,
+                            state.semantic_wait.as_ref(),
+                        );
+                        state.quiet = if wants_quiet && !delay.is_zero() {
+                            active_wait.map(|wait| {
+                                crate::own_time::Quiet::backoff(
+                                    wait,
+                                    input.context.source.leaf_seq,
+                                    now,
+                                    delay,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        state.last_step_quiet_withheld = wants_quiet;
+                    }
+                    None => {
+                        // Consecutive ToolError quiet-block budget exhausted:
+                        // fall back to bounded quiet (capped by original
+                        // deadline_at, never renewed) so a repeating rejection
+                        // cannot spin indefinitely.
+                        state.quiet_wait = crate::own_time::quiet_wait(
+                            state.quiet_wait,
+                            state.semantic_wait.as_ref(),
+                            &decision.output,
+                        );
+                        state.last_step_quiet_withheld = false;
+                        let mut quiet_read_up_to = input.context.source.leaf_seq;
+                        if wants_quiet {
+                            warn!(
+                                seq,
+                                streak = state.consecutive_tool_error_steps,
+                                "consecutive ToolError quiet-block budget exhausted; allowing bounded quiet up to original wait deadline"
+                            );
+                            match store.record_runtime_error(
+                                state.agent_id,
+                                shenko_store::RuntimeErrorContext {
+                                    kind: "tool_error_quiet_block_exhausted".into(),
+                                    source_module: module_path!().into(),
+                                    message: format!(
+                                        "step {seq}: {} consecutive steps contained ToolError alongside quiet wait; allowing bounded quiet up to the existing wait deadline to avoid an infinite retry loop",
+                                        state.consecutive_tool_error_steps
+                                    ),
+                                    step_no: Some(seq),
+                                    task_id: None,
+                                    extra: serde_json::json!({
+                                        "consecutive_tool_error_steps": state.consecutive_tool_error_steps,
+                                        "rejected_tools": step_tool_errors.iter().map(|e| &e.tool_name).collect::<Vec<_>>(),
+                                    }),
+                                },
+                            ) {
+                                Ok(recorded) => {
+                                    // Advance `read_up_to` past this exhaustion notice so it
+                                    // does not immediately self-wake the very quiet pause
+                                    // entered to stop the retry loop. Any subsequent runtime
+                                    // error or new inbox message still wakes immediately.
+                                    let recorded_seq = u64::try_from(recorded.seq).unwrap_or(u64::MAX);
+                                    quiet_read_up_to = Some(quiet_read_up_to.unwrap_or(0).max(recorded_seq));
+                                }
+                                Err(error) => {
+                                    warn!(
+                                        agent_id = %state.agent_id,
+                                        %error,
+                                        "failed to record tool_error_quiet_block_exhausted runtime error"
+                                    );
+                                }
+                            }
+                        }
+                        state.quiet = active_wait
+                            .filter(|wait| state.quiet_wait == Some(wait.wait_id))
+                            .map(|wait| {
+                                crate::own_time::Quiet::until(
+                                    wait,
+                                    quiet_read_up_to,
+                                    now,
+                                )
+                            });
+                    }
+                }
+                state.last_step_tool_errors = step_tool_errors;
+            } else {
+                state.consecutive_tool_error_steps = 0;
+                state.last_step_tool_errors.clear();
+                state.last_step_quiet_withheld = false;
+                state.quiet_wait = crate::own_time::quiet_wait(
+                    state.quiet_wait,
+                    state.semantic_wait.as_ref(),
+                    &decision.output,
+                );
+                state.quiet = state
+                    .semantic_wait
+                    .as_ref()
+                    .filter(|wait| {
+                        state.quiet_wait == Some(wait.wait_id)
+                            && crate::own_time::settles(&decision.output, &input.events)
+                    })
+                    .map(|wait| {
+                        crate::own_time::Quiet::until(wait, input.context.source.leaf_seq, now)
+                    });
+            }
 
             // Read our committed receipt, not latest profile. Its revision and
             // typed conflict were settled atomically with this exact S1.
