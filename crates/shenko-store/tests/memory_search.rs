@@ -28,8 +28,32 @@ fn chinese_substring_search_returns_entry() {
     assert_eq!(hits[0].entry_id, entry.entry_id);
     assert!(hits[0].content.contains("深刻"));
 
+    // Synthetic multi-char & natural-language CJK queries over query_memory and
+    // search_memory_sections must reliably hit contiguous Chinese substrings
+    // without requiring FTS schema migration.
+    let mut recipe = MemoryEntry::new(agent, "秘制红烧鱼头做法：小火慢炖半小时，出锅撒葱花");
+    recipe.scope = "personal".to_string();
+    store.insert_memory_entry(&recipe).unwrap();
+
+    let filter = MemoryQueryFilter {
+        agent_id: Some(agent),
+        ..Default::default()
+    };
+    for query in ["红烧鱼头", "鱼头", "烧鱼头", "「红烧鱼头」", "红烧鱼头怎么炖"] {
+        let q_hits = store.query_memory(Some(query), &filter, 10).unwrap();
+        assert!(
+            q_hits.iter().any(|item| item.entry_id == recipe.entry_id),
+            "query_memory({query:?}) should recall recipe entry, got {q_hits:?}"
+        );
+        let s_hits = store.search_memory_sections(agent, query, &filter, 10).unwrap();
+        assert!(
+            s_hits.iter().any(|hit| hit.section.entry_id == Some(recipe.entry_id)),
+            "search_memory_sections({query:?}) should recall recipe entry"
+        );
+    }
+
     assert!(store.search_memory("不存在的短语", 10).unwrap().is_empty());
-    assert_eq!(store.list_memory(10).unwrap().len(), 1);
+    assert_eq!(store.list_memory(10).unwrap().len(), 2);
 }
 
 #[test]
