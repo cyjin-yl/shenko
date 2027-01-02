@@ -1370,12 +1370,12 @@ impl RuntimeEnvironmentSource {
     }
 
     pub fn observe_now(&self) -> Result<PerceptionFact> {
-        let mut node = self.node.lock();
-        let facts = node.installed_unit_facts()?;
         let hostname = match &self.hostname_override {
             Some(overridden) => overridden.clone(),
             None => read_host_hostname(),
         };
+        let mut node = self.node.lock();
+        let facts = node.installed_unit_facts()?;
         let host_alias = match &self.alias_override {
             Some(overridden) => overridden.clone(),
             None => configured_host_alias(&facts),

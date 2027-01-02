@@ -31,7 +31,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 /// How often the watcher checks for Node/observation/branch changes.
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Matches `INSTALLATION_REFRESH` (5s) to avoid unnecessary Node/Store lock
+/// contention during steady-state operation while still refreshing well within
+/// `KEEPALIVE_MS` / `TTL_MS`.
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Keepalive republish cadence before TTL expires.
 const KEEPALIVE_MS: i64 = 25_000;
 /// Contribution lifetime; expires cleanly if the producer stops.
@@ -511,7 +514,7 @@ mod tests {
             catalog.perception().observe(&binding),
             PerceptionStatus::Observed { .. }
         ));
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 let plan = registry.collect(&scope, chrono::Utc::now().timestamp_millis());
                 if let Some(item) = plan.contributions.first() {
@@ -536,7 +539,7 @@ mod tests {
                 enabled: false,
             })
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 let plan = registry.collect(&scope, chrono::Utc::now().timestamp_millis());
                 if plan.contributions.is_empty() {
