@@ -51,7 +51,6 @@ use shenko_subject::inbox::Inbox;
 use shenko_subject::loop_runner::{SubjectLoopState, run_subject_loop_retaining_inbox};
 use shenko_subject::native_output::{self, DecisionContext};
 use shenko_subject::{NativeChildPlugin, NativeTaskHandlerPlugin};
-use shenko_types::channel::ChannelRegistry;
 use shenko_types::commit::CommitRef;
 use shenko_types::ids::{
     BranchId, ControllerEpoch, EntityId, LedgerSeq, RecordRevision, RuntimeGeneration,
@@ -504,26 +503,34 @@ async fn run_one_trial(
     );
 
     let inbox = Arc::new(Inbox::new(64));
+    let channels = shenko_channel_napcat::qq_test_registry();
+    let raw_frame = json!({
+        "post_type": "message",
+        "message_type": "private",
+        "self_id": 10000,
+        "sub_type": "friend",
+        "user_id": 20001,
+        "message_id": 920001,
+        "sender": {"user_id": 20001, "nickname": "测试用户", "role": "friend"},
+        "message": [{"type": "text", "data": {"text": scenario.user_message}}],
+        "time": chrono::Utc::now().timestamp(),
+    });
+    let source = shenko_channel_napcat::channel::QQ_SOURCE;
+    let envelope = channels
+        .channel_for_source(source)
+        .and_then(|c| c.classify(source, &raw_frame).ok().flatten())
+        .ok_or_else(|| "napcat test channel failed to classify private frame".to_string())?;
     let user_event = InboxEvent {
         event_id: EntityId::new(),
         kind: InboxEventKind::Message,
-        payload: json!({
-            "role": "user",
-            "content": scenario.user_message,
-            "mode": "append",
-            "message_id": EntityId::new().to_string(),
-            "submission_id": EntityId::new().to_string(),
-            "subject_id": head.agent_id.to_string(),
-            "attachment_refs": []
-        }),
+        payload: serde_json::to_value(envelope).map_err(|e| e.to_string())?,
         created_at: chrono::Utc::now(),
-        source: "web_ui".into(),
+        source: source.to_owned(),
     };
     store
         .retain_inbox_event(head.agent_id, &user_event)
         .map_err(|e| e.to_string())?;
 
-    let channels = ChannelRegistry::new();
     let provider = LocalModelProvider::new(url.into(), model.into())
         .with_request_timeout_ms(180_000)
         .map_err(|e| e.to_string())?;
@@ -730,9 +737,21 @@ async fn run_one_trial(
         structural_note = "did not invoke bash for /home/notes/check.txt".into();
     }
 
+    let published_replies: Vec<String> = decision
+        .publication_intents
+        .iter()
+        .map(|p| p.content.clone())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    let visible_text = if !published_replies.is_empty() {
+        published_replies.join("\n")
+    } else {
+        decision.output.text
+    };
+
     Ok(TrialResult {
         committed: true,
-        visible_text: decision.output.text,
+        visible_text,
         tool_calls,
         structural_ok,
         structural_note,
