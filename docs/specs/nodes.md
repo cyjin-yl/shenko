@@ -889,16 +889,22 @@ success proof.
 
 
 Temporary generation failures have a finite half-open path. Once the 30-second
-cooldown ends, a **new** successful metadata observation can admit at most a
-five-minute window for new work. This gives a request started near the beginning
-room for the ordinary 180-second deadline, without extending eligibility for a
-request started near the end. Its evidence remains `CapabilityProbe`, never generation
-success, and its generation-failure count remains intact. Additional metadata
-polls and Unknown observations cannot renew the window. A new explicit generation failure
-closes it immediately; a real successful generation restores normal eligibility.
-If no conclusive generation arrives, the window expires and a fresh observation
-after another 30-second cooldown is required for the next finite window. The
-hard authorization/model-route refusal barrier never takes this path.
+cooldown ends, the background monitor proactively runs a read-only metadata
+probe strictly at `next_recovery_probe_after`. A **new** successful metadata
+observation can admit at most a five-minute window for new work. This gives a
+request started near the beginning room for the ordinary 180-second deadline,
+without extending eligibility for a request started near the end. Its evidence
+remains `CapabilityProbe`, never generation success, and its generation-failure
+count remains intact. Additional metadata polls and Unknown observations cannot
+renew the window. If a scheduled recovery probe still finds the endpoint
+unreachable (`Unavailable` or `Unknown`), the monitor applies bounded
+exponential backoff (`30s -> 60s -> 120s` cap) and advances both
+`next_recovery_probe_after` and `retry_after` to match the actual next probe
+time. A new explicit generation failure closes an open recovery window
+immediately; a real successful generation restores normal eligibility. If no
+conclusive generation arrives, the window expires and a fresh observation after
+another 30-second cooldown is required for the next finite window. The hard
+authorization/model-route refusal barrier never takes this path.
 
 This is admission for new work under the existing broker reservations, quotas
 and authority checks. It creates no diagnostic generation and never replays an

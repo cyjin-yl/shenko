@@ -516,3 +516,162 @@ fn minority_agreement_survives_reopen_and_supersession_fences_original_branch() 
     );
     Ok(())
 }
+
+#[test]
+fn recovery_probe_rollback_compat_clock_put_back_and_backoff_invariants() -> Result<()> {
+    use shenko_node::RecoveryProbeSchedule;
+
+    // Exact pre-PR schema-version-1 layout with `deny_unknown_fields`: rolling
+    // back to an older binary must deserialize every persisted snapshot.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyModelEligibility {
+        profile_digest: Option<Digest>,
+        evidence: Option<ModelUsabilityEvidence>,
+        last_observed_at: Option<chrono::DateTime<chrono::Utc>>,
+        #[serde(default)]
+        last_capability_at: Option<chrono::DateTime<chrono::Utc>>,
+        #[serde(default)]
+        last_generation_at: Option<chrono::DateTime<chrono::Utc>>,
+        capability_failures: u32,
+        generation_failures: u32,
+        generation_blocked: bool,
+        #[serde(default)]
+        half_open_until: Option<chrono::DateTime<chrono::Utc>>,
+        #[serde(default)]
+        next_recovery_probe_after: Option<chrono::DateTime<chrono::Utc>>,
+        retry_after: Option<chrono::DateTime<chrono::Utc>>,
+    }
+
+    let t0 = chrono::DateTime::parse_from_rfc3339("2027-01-01T12:00:00Z")?
+        .with_timezone(&chrono::Utc);
+    let profile = Digest::blake3(b"recovery-probe-invariants-fixture");
+    let cap_ev = |at: chrono::DateTime<chrono::Utc>| ModelUsabilityEvidence {
+        evidence_digest: Digest::blake3(b"cap"),
+        source: ModelUsabilitySource::CapabilityProbe,
+        observed_at: at,
+        valid_until: at + chrono::Duration::minutes(15),
+    };
+    let gen_ev = |at: chrono::DateTime<chrono::Utc>| ModelUsabilityEvidence {
+        evidence_digest: Digest::blake3(b"gen"),
+        source: ModelUsabilitySource::Inference {
+            request_id: EntityId::new(),
+        },
+        observed_at: at,
+        valid_until: at + chrono::Duration::minutes(15),
+    };
+
+    // 1. Expired evidence -> Unknown probes back off 30s -> 60s -> 120s -> HTTP 503
+    // clears evidence with capability_failures=1 but MUST keep RecoveryAt(+120s).
+    let mut expired = ModelEligibility::default();
+    expired.observe(profile.clone(), ModelUsabilityOutcome::Available, cap_ev(t0))?;
+    let t_exp = t0 + chrono::Duration::minutes(15);
+    assert_eq!(
+        expired.recovery_probe_schedule_at(t_exp),
+        RecoveryProbeSchedule::RecoveryAt(t_exp)
+    );
+    expired.observe(profile.clone(), ModelUsabilityOutcome::Unknown, cap_ev(t_exp))?;
+    let t_30 = t_exp + chrono::Duration::seconds(30);
+    assert_eq!(
+        expired.recovery_probe_schedule_at(t_exp),
+        RecoveryProbeSchedule::RecoveryAt(t_30)
+    );
+    expired.observe(profile.clone(), ModelUsabilityOutcome::Unknown, cap_ev(t_30))?;
+    let t_90 = t_30 + chrono::Duration::seconds(60);
+    assert_eq!(
+        expired.recovery_probe_schedule_at(t_30),
+        RecoveryProbeSchedule::RecoveryAt(t_90)
+    );
+    expired.observe(profile.clone(), ModelUsabilityOutcome::Unknown, cap_ev(t_90))?;
+    let t_210 = t_90 + chrono::Duration::seconds(120);
+    assert_eq!(
+        expired.recovery_probe_schedule_at(t_90),
+        RecoveryProbeSchedule::RecoveryAt(t_210)
+    );
+    // HTTP 503 at t_210 sets capability_failures=1 and evidence=None; schedule must stay RecoveryAt(t_210 + 120s).
+    expired.observe(
+        profile.clone(),
+        ModelUsabilityOutcome::Unavailable,
+        cap_ev(t_210),
+    )?;
+    let t_330 = t_210 + chrono::Duration::seconds(120);
+    assert_eq!(
+        expired.recovery_probe_schedule_at(t_210),
+        RecoveryProbeSchedule::RecoveryAt(t_330),
+        "expired evidence hitting first 503 must preserve 120s recovery backoff instead of dropping to Routine"
+    );
+
+    // 2. Rollback compatibility: persisted JSON must contain zero new/unknown fields
+    // and deserialize directly into the pre-PR `deny_unknown_fields` layout.
+    let json_bytes = serde_json::to_vec(&expired)?;
+    let json_val: serde_json::Value = serde_json::from_slice(&json_bytes)?;
+    assert!(
+        json_val.get("recovery_probe_failures").is_none(),
+        "schema-version-1 JSON must not serialize recovery_probe_failures: {json_val}"
+    );
+    let legacy: LegacyModelEligibility = serde_json::from_slice(&json_bytes)?;
+    assert_eq!(legacy.profile_digest, Some(profile.clone()));
+    assert!(legacy.evidence.is_none());
+    assert!(legacy.last_observed_at.is_some());
+    assert!(legacy.last_capability_at.is_some());
+    assert!(legacy.last_generation_at.is_none());
+    assert_eq!(legacy.capability_failures, 1);
+    assert_eq!(legacy.generation_failures, 0);
+    assert!(!legacy.generation_blocked);
+    assert!(legacy.half_open_until.is_none());
+    assert_eq!(legacy.next_recovery_probe_after, Some(t_330));
+    assert_eq!(legacy.retry_after, Some(t_330));
+
+    // 3. Late in-flight generation Unavailable while already withdrawn at 120s backoff
+    // must NOT shorten next_recovery_probe_after / retry_after or reset backoff step.
+    let mut gen_backed_off = ModelEligibility::default();
+    gen_backed_off.observe(profile.clone(), ModelUsabilityOutcome::Unavailable, gen_ev(t0))?;
+    gen_backed_off.observe(profile.clone(), ModelUsabilityOutcome::Unavailable, gen_ev(t0))?;
+    gen_backed_off.observe(
+        profile.clone(),
+        ModelUsabilityOutcome::Unknown,
+        cap_ev(t0 + chrono::Duration::seconds(30)),
+    )?;
+    gen_backed_off.observe(
+        profile.clone(),
+        ModelUsabilityOutcome::Unknown,
+        cap_ev(t0 + chrono::Duration::seconds(90)),
+    )?;
+    let established_due = t0 + chrono::Duration::seconds(210);
+    assert_eq!(
+        gen_backed_off.recovery_probe_schedule_at(t0 + chrono::Duration::seconds(90)),
+        RecoveryProbeSchedule::RecoveryAt(established_due)
+    );
+    // Late in-flight generation 503 arrives at T+95 (T+95+30 = T+125 < T+210).
+    let t_late = t0 + chrono::Duration::seconds(95);
+    gen_backed_off.observe(
+        profile.clone(),
+        ModelUsabilityOutcome::Unavailable,
+        gen_ev(t_late),
+    )?;
+    assert_eq!(
+        gen_backed_off.recovery_probe_schedule_at(t_late),
+        RecoveryProbeSchedule::RecoveryAt(established_due),
+        "late in-flight generation failure must not shorten established 120s backoff"
+    );
+    // Next due recovery probe failure at T+210 must still back off by 120s (not reset to 60s).
+    gen_backed_off.observe(
+        profile.clone(),
+        ModelUsabilityOutcome::Unknown,
+        cap_ev(established_due),
+    )?;
+    assert_eq!(
+        gen_backed_off.recovery_probe_schedule_at(established_due),
+        RecoveryProbeSchedule::RecoveryAt(established_due + chrono::Duration::seconds(120))
+    );
+
+    // 4. Large clock put-back (> 5 min, e.g., 3 days) invalidates stale future deadlines
+    // in `recovery_probe_schedule_at` so neither startup nor monitor sleeps for days.
+    let past_now = t0 - chrono::Duration::days(3);
+    assert_eq!(
+        gen_backed_off.recovery_probe_schedule_at(past_now),
+        RecoveryProbeSchedule::RecoveryAt(past_now)
+    );
+
+    Ok(())
+}
