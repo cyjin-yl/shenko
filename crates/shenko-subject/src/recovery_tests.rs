@@ -14913,7 +14913,7 @@ async fn semantic_wait_schema_and_parse_enforce_per_action_matrix_and_600s_no_re
             && wait_tool.description.contains("continue")
             && wait_tool.description.contains("replace")
             && wait_tool.description.contains("end")
-            && wait_tool.description.contains("禁止传 condition、max_wait_secs"),
+            && wait_tool.description.contains("禁止condition,max_wait_secs"),
         "{}",
         wait_tool.description
     );

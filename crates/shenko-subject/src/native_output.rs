@@ -163,25 +163,25 @@ enum WaitAction {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WaitToolInput {
-    /// 操作类型（先看「当前语义等待」状态行再选）：start（仅无活动等待时开启；必填 condition、max_wait_secs；可选 quiet、wake_filter）、continue（已有活动等待时维持，不延长截止时间；无必填；可选 quiet、wake_filter、reason；禁止 condition、max_wait_secs）、replace（已有活动等待时更换条件，不延长原截止时间；必填 condition、reason；可选 max_wait_secs、quiet、wake_filter）、end（已有活动等待时提前结束；必填 reason；禁止 condition、max_wait_secs、quiet、wake_filter）。
+    /// start/continue/replace/end
     action: WaitAction,
-    /// 【仅 start/replace 必填；continue/end 禁止传入】自然语言备忘，说明你在留意什么；不参与自动唤醒匹配（要过滤唤醒请用 wake_filter）。
+    /// start/replace必填;continue/end禁止
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     condition: Option<String>,
-    /// 【start 必填（1–600 整数秒）；replace 可选（省略则沿用原时长且不延长原截止时间）；continue/end 禁止传入】单次等待最长 600 秒。
+    /// start必填1-600;replace可选;continue/end禁止
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u64", range(min = 1, max = 600))]
     max_wait_secs: Option<u64>,
-    /// 【start/continue/replace 可选；end 禁止传入】true 表示本次等待期间保持安静（不逐轮推理，仅在满足唤醒条件、出错或到时限时醒来）；false 或省略则照常逐轮思考。
+    /// start/continue/replace可选;end禁止
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     quiet: Option<bool>,
-    /// 【end/replace 必填（非空）；continue 可选；start 无需传入】说明为何更换条件、结束或继续当前等待。
+    /// end/replace必填;continue可选
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     reason: Option<String>,
-    /// 【start/continue/replace 可选；end 禁止传入】安静时过滤谁能叫醒你（mentions_only / include_chat_ids / exclude_chat_ids / sources，同时满足才叫醒，exclude 优先）。continue 时传入会更新过滤但不延长时间；信息不全的消息保险起见照常叫醒；到了 max_wait_secs 到点必醒。
+    /// start/continue/replace可选;end禁止。唤醒过滤(mentions_only/include_chat_ids/exclude_chat_ids/sources,exclude优先,到max_wait_secs必醒)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wake_filter: Option<shenko_types::subject::WakeFilter>,
 }
@@ -244,7 +244,7 @@ pub fn catalog_for(
         subject_tool::<SteerSpec>("steer", "采用这一轮收到的实时插话。", &artifact),
         subject_tool::<PolicySpec>("policy", "提出对系统运行设置的调整请求。", &artifact),
         subject_tool::<ReconcileSpec>("reconcile", "有件事发出去后结果还不确定，如果决定先带着这份不确定往下做，用这个工具记下你的判断（不会把它改成成功，也不会重发）。", &artifact),
-        subject_tool::<WaitToolInput>("semantic_wait", "留意一件事（单次最长 600 秒；continue/replace/end 均不会延长原截止时间）。调用前先看「当前语义等待」状态行，再按 action 传参：\n- start（仅无活动等待或上一轮已到期后）：必填 condition、max_wait_secs（1–600）；可选 quiet、wake_filter；已有活动等待时禁止重复 start。\n- continue（仅已有活动等待时维持，其实也可不调用直接保持）：无必填；可选 quiet、wake_filter、reason；禁止传 condition、max_wait_secs。\n- replace（仅已有活动等待时更换条件）：必填 condition、reason；可选 max_wait_secs（1–600，省略沿用原时长且不延长原截止时间）、quiet、wake_filter。\n- end（仅已有活动等待时提前结束）：必填 reason；禁止传 condition、max_wait_secs、quiet、wake_filter。\ncondition 只是写给自己的备忘，不会自动做唤醒匹配；quiet=true 时想挑着被叫醒请填可选 wake_filter（没填则有新未处理消息即叫醒；出错或到时限必定叫醒）。调用后会返回实际生效的唤醒规则。", &artifact),
+        subject_tool::<WaitToolInput>("semantic_wait", "留意一件事(≤600s;continue/replace/end不延长截止)。先看「当前语义等待」行：\n- start(无等待):必填condition,max_wait_secs(1-600);可选quiet,wake_filter\n- continue(进行中):可选quiet,wake_filter,reason;禁止condition,max_wait_secs\n- replace(进行中):必填condition,reason;可选max_wait_secs(省略沿用原时长),quiet,wake_filter\n- end(进行中):必填reason;禁止condition,max_wait_secs,quiet,wake_filter\ncondition只是备忘，不会自动拿来做唤醒匹配；quiet=true时可用wake_filter过滤。", &artifact),
         subject_tool::<TaskCancelSpec>("task_cancel", "取消一个正在跑的子任务。取消只会停掉后续新动作，撤不回已经发出去的效果，也不会删掉原来的记录。", &artifact),
     ];
     if identity.is_some() {

@@ -218,18 +218,18 @@ pub fn wait_status_line(
             let summary =
                 summarize_wait_condition(&wait.condition, MAX_WAIT_CONDITION_SUMMARY_CHARS);
             format!(
-                "\n当前语义等待：当前无活动等待（上一轮等待已到时限结束，原条件：{summary}）；若需再等请用 action=\"start\"（必填 condition、max_wait_secs），不要调 continue/replace。\n"
+                "\n当前语义等待：当前无活动等待（上一轮等待已到时限结束，原条件：{summary}）；若需再等请用 action=\"start\"，不要调 continue/replace。\n"
             )
         }
         Some(wait)
             if matches!(wait.status, SemanticWaitStatus::Ended { .. })
                 && now - wait.last_observed_at <= TimeDelta::minutes(ENDED_MENTION_MINUTES) =>
         {
-            "\n当前语义等待：当前无活动等待（上一轮等待已结束）；如需等待请用 action=\"start\"（必填 condition、max_wait_secs），勿调 continue/replace/end。\n"
+            "\n当前语义等待：当前无活动等待（上一轮等待已结束）；如需等待请用 action=\"start\"（勿调 continue/replace/end）。\n"
                 .to_owned()
         }
         _ => {
-            "\n当前语义等待：当前无活动等待；如需等待请用 action=\"start\"（必填 condition、max_wait_secs），勿调 continue/replace/end。\n"
+            "\n当前语义等待：当前无活动等待；如需等待请用 action=\"start\"（勿调 continue/replace/end）。\n"
                 .to_owned()
         }
     }
