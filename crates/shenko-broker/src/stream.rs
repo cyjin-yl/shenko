@@ -25,7 +25,10 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use shenko_types::{
     ids::EntityId,
-    output::{OutputSource, TURN_END, control_line_content, leading_inline_turn_end_body_offset},
+    output::{
+        OutputSource, TURN_END, control_line_content, leading_inline_turn_end_body_offset,
+        strip_native_turn_end_from,
+    },
 };
 
 use crate::request::{InferenceResponse, ProviderBinding, TerminationEvidence, TokenUsage};
@@ -229,6 +232,12 @@ pub struct ControlGate {
     /// ends the turn. The committed text never carries that line.
     only_turn_end: bool,
     has_visible_content: bool,
+    /// In `only_turn_end` mode, once a candidate top-level `[end]` marker
+    /// appears (standalone or leading inline `[end]  `/`[end]\t`), defer
+    /// emitting the suffix until EOF so a later Markdown reference link
+    /// definition (`[end]: /url`) can reclassify it identically to the
+    /// complete decoder without retracting already-published chunks.
+    defer_until_eof: bool,
     source: String,
     line_start: usize,
     published: usize,
@@ -239,6 +248,7 @@ impl Default for ControlGate {
         Self {
             only_turn_end: false,
             has_visible_content: false,
+            defer_until_eof: false,
             source: String::new(),
             line_start: 0,
             published: 0,
@@ -267,6 +277,9 @@ impl ControlGate {
     /// Feed a text delta and receive the publishable pieces.
     pub fn push(&mut self, delta: &str) -> Vec<String> {
         self.source.push_str(delta);
+        if self.defer_until_eof {
+            return Vec::new();
+        }
         let mut published = Vec::new();
 
         while let Some(index) = self.source[self.line_start..].find('\n') {
@@ -275,6 +288,9 @@ impl ControlGate {
                 && !text.is_empty()
             {
                 published.push(text);
+            }
+            if self.defer_until_eof {
+                return published;
             }
             self.line_start = end;
             self.published = end;
@@ -285,10 +301,14 @@ impl ControlGate {
             if self.only_turn_end
                 && !self.has_visible_content
                 && self.published == self.line_start
-                && let Some(body_offset) = leading_inline_turn_end_body_offset(pending)
+                && leading_inline_turn_end_body_offset(pending).is_some()
                 && OutputSource::new(&self.source).is_control_line(self.line_start, pending)
             {
-                self.published = self.line_start + body_offset;
+                // Cannot strip yet: a subsequent `[end]: /url` reference
+                // definition in a later chunk would reclassify `[end]` as a
+                // literal Markdown link. Hold from this line start until EOF.
+                self.defer_until_eof = true;
+                return published;
             }
             let chunk = self.source[self.published..].to_owned();
             if !chunk.trim().is_empty() {
@@ -305,6 +325,21 @@ impl ControlGate {
 
     /// The remaining incomplete line at the end of a stream.
     pub fn finish(&mut self) -> Vec<String> {
+        if self.defer_until_eof {
+            let tail = strip_native_turn_end_from(
+                &self.source,
+                self.published,
+                self.has_visible_content,
+            );
+            self.line_start = self.source.len();
+            self.published = self.source.len();
+            self.defer_until_eof = false;
+            return if tail.is_empty() {
+                Vec::new()
+            } else {
+                vec![tail]
+            };
+        }
         if self.line_start == self.source.len() {
             return Vec::new();
         }
@@ -314,6 +349,21 @@ impl ControlGate {
         let published = self
             .classify_line(start, end)
             .filter(|text| !text.is_empty());
+        if self.defer_until_eof {
+            let tail = strip_native_turn_end_from(
+                &self.source,
+                self.published,
+                self.has_visible_content,
+            );
+            self.line_start = self.source.len();
+            self.published = self.source.len();
+            self.defer_until_eof = false;
+            return if tail.is_empty() {
+                Vec::new()
+            } else {
+                vec![tail]
+            };
+        }
         self.line_start = end;
         self.published = end;
         published.into_iter().collect()
@@ -334,20 +384,17 @@ impl ControlGate {
 
         if self.only_turn_end {
             if self.published == start {
-                if content.trim_end() == TURN_END {
-                    let source = OutputSource::new(&self.source);
-                    if source.is_control_line(start, trimmed) {
-                        return None;
-                    }
-                } else if !self.has_visible_content
-                    && let Some(body_offset) = leading_inline_turn_end_body_offset(trimmed)
+                let is_standalone = content.trim_end() == TURN_END;
+                let is_leading_inline = !self.has_visible_content
+                    && leading_inline_turn_end_body_offset(trimmed).is_some();
+                if (is_standalone || is_leading_inline)
+                    && OutputSource::new(&self.source).is_control_line(start, trimmed)
                 {
-                    let source = OutputSource::new(&self.source);
-                    if source.is_control_line(start, trimmed) {
-                        let out = self.source[start + body_offset..end].to_owned();
-                        self.has_visible_content = true;
-                        return Some(out);
-                    }
+                    // Defer from `start` until EOF so any later `[end]: /url`
+                    // reference definition keeps streaming 100% consistent with
+                    // the complete decoder.
+                    self.defer_until_eof = true;
+                    return None;
                 }
             }
             if has_non_ws {
@@ -987,6 +1034,8 @@ mod reply_gate_tests {
             "```text\n[end]\n[end]  示例\n```\n正文\n[end]\n",
             "    [end]\n",
             "> 引用\n[end]\n",
+            "[end]  链接\n\n[end]: /spec\n",
+            "正文\n[end]\n\n[end]: /spec\n",
         ] {
             let expected = shenko_types::output::strip_native_turn_end(raw);
             assert_eq!(
@@ -1002,6 +1051,36 @@ mod reply_gate_tests {
                 "single-chunk stream must match committed visible text for {raw:?}"
             );
         }
+
+        // Exact two-chunk split for Markdown reference definitions arriving after
+        // an apparent leading/mid-document `[end]` marker must match complete decode.
+        for chunks in [
+            vec!["[end]  链接", "\n\n[end]: /spec\n"],
+            vec!["[end]  链接\n", "\n[end]: /spec\n"],
+            vec!["正文\n", "[end]\n", "\n[end]: /spec\n"],
+        ] {
+            let raw = chunks.concat();
+            let expected = shenko_types::output::strip_native_turn_end(&raw);
+            assert_eq!(expected, raw, "reference definition keeps [end] literal: {raw:?}");
+            let mut gate = ControlGate::turn_end_only();
+            let mut out = String::new();
+            for piece in chunks {
+                for chunk in gate.push(piece) {
+                    out.push_str(&chunk);
+                }
+            }
+            for chunk in gate.finish() {
+                out.push_str(&chunk);
+            }
+            assert_eq!(out, expected, "split-chunk stream must match complete decode: {raw:?}");
+        }
+
+        // Ordinary prose without leading `[end]` still streams with zero latency.
+        let mut live = ControlGate::turn_end_only();
+        assert_eq!(live.push("你好，"), vec!["你好，".to_string()]);
+        assert_eq!(live.push("正在处理。"), vec!["正在处理。".to_string()]);
+        assert_eq!(live.push("\n[end]"), vec!["\n".to_string()]);
+        assert!(live.finish().is_empty());
     }
 }
 

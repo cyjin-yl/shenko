@@ -5716,24 +5716,158 @@ mod tests {
         assert_eq!(e_foreign_out, OperationOutcome::Failed, "{e_foreign}");
         assert_eq!(e_foreign["status"], "not_found");
 
-        // 4. SQLite EXPLAIN QUERY PLAN asserts index/PK SEARCH with zero full-table SCAN on all 4 prefix queries.
+        // 4. Regression for >256 duplicate/invisible rows sharing one prefix:
+        //    (a) 260 duplicate `subject_raw_inputs` rows for event A followed by visible event B
+        //        must report `ambiguous`, never false `Unique(A)`.
+        //    (b) 260 foreign-branch `session_events` rows followed by 2 visible events C/D
+        //        must report `ambiguous`, never `not_found` or `Unique`.
+        //    (c) >1024 foreign-branch `tasks` rows plus 1 visible task T1 must fail closed with
+        //        `prefix_too_broad`, never false `Unique(T1)` or `not_found`.
+        let dup_src_a: EntityId = "e1e2e3e4-0001-4000-8000-000000000001".parse()?;
+        let dup_src_b: EntityId = "e1e2e3e4-0002-4000-8000-000000000002".parse()?;
+        let hidden_vis_c: EntityId = "f1f2f3f4-9991-4000-8000-000000000001".parse()?;
+        let hidden_vis_d: EntityId = "f1f2f3f4-9992-4000-8000-000000000002".parse()?;
+        let broad_task_vis: EntityId = "a9a8a7a6-0000-4000-8000-000000000001".parse()?;
+        {
+            let conn = rusqlite::Connection::open(&db)?;
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            let branch_s = branch.to_string();
+            let foreign_s = foreign_branch.to_string();
+            let mut next_seq: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE session_id=?1",
+                [&branch_s],
+                |r| r.get(0),
+            )?;
+            let raw_a = EntityId::new();
+            let raw_b = EntityId::new();
+            conn.execute(
+                "INSERT INTO session_events(event_id,session_id,seq,event_type,role,data,created_at)
+                 VALUES(?1,?2,?3,'user','user',?4,datetime('now'))",
+                rusqlite::params![raw_a.to_string(), &branch_s, next_seq, json!({"v":1,"text":"重复来源甲"}).to_string()],
+            )?;
+            let seq_a = next_seq;
+            next_seq += 1;
+            conn.execute(
+                "INSERT INTO session_events(event_id,session_id,seq,event_type,role,data,created_at)
+                 VALUES(?1,?2,?3,'user','user',?4,datetime('now'))",
+                rusqlite::params![raw_b.to_string(), &branch_s, next_seq, json!({"v":1,"text":"重复来源乙"}).to_string()],
+            )?;
+            let seq_b = next_seq;
+            next_seq += 1;
+            for i in 0..260u32 {
+                let fake_step = EntityId::new();
+                conn.execute(
+                    "INSERT INTO subject_raw_inputs(step_id,source_event_id,raw_event_id,session_id,seq,commit_seq)
+                     VALUES(?1,?2,?3,?4,?5,?6)",
+                    rusqlite::params![
+                        fake_step.to_string(),
+                        dup_src_a.to_string(),
+                        raw_a.to_string(),
+                        &branch_s,
+                        seq_a,
+                        i64::from(i + 1)
+                    ],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO subject_raw_inputs(step_id,source_event_id,raw_event_id,session_id,seq,commit_seq)
+                 VALUES(?1,?2,?3,?4,?5,999)",
+                rusqlite::params![
+                    step_amb_b.to_string(),
+                    dup_src_b.to_string(),
+                    raw_b.to_string(),
+                    &branch_s,
+                    seq_b
+                ],
+            )?;
+
+            // (b) 260 foreign-branch session_events before 2 visible events sharing `f1f2f3f4`.
+            for i in 0..260u32 {
+                let fid = format!("f1f2f3f4-0000-4000-8000-{i:012x}");
+                conn.execute(
+                    "INSERT INTO session_events(event_id,session_id,seq,event_type,role,data,created_at)
+                     VALUES(?1,?2,?3,'assistant','assistant','{\"v\":1}',datetime('now'))",
+                    rusqlite::params![fid, &foreign_s, i64::from(i + 10)],
+                )?;
+            }
+            for (eid, sid) in [(hidden_vis_c, step_amb_a), (hidden_vis_d, step_amb_b)] {
+                conn.execute(
+                    "INSERT INTO session_events(event_id,session_id,seq,event_type,role,data,created_at)
+                     VALUES(?1,?2,?3,'assistant','assistant',?4,datetime('now'))",
+                    rusqlite::params![
+                        eid.to_string(),
+                        &branch_s,
+                        next_seq,
+                        json!({"v":1,"text":"可见事件","step_id":sid}).to_string()
+                    ],
+                )?;
+                next_seq += 1;
+            }
+
+            // (c) >1024 foreign-branch tasks + 1 visible task sharing `a9a8a7a6` -> fail-closed.
+            let sample_task_raw: String = conn.query_row(
+                "SELECT data FROM tasks WHERE task_id='33445566-aaaa-4aaa-8aaa-aaaaaaaaaaaa'",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut vis_task_val: serde_json::Value = serde_json::from_str(&sample_task_raw)?;
+            vis_task_val["task_id"] = json!(broad_task_vis);
+            conn.execute(
+                "INSERT INTO tasks(task_id,record_revision,data,updated_commit_seq,created_at)
+                 VALUES(?1,1,?2,10,datetime('now'))",
+                rusqlite::params![broad_task_vis.to_string(), vis_task_val.to_string()],
+            )?;
+            let mut foreign_task_val: serde_json::Value = serde_json::from_str(&sample_task_raw)?;
+            foreign_task_val["created_by_step_id"] = json!(step_foreign);
+            let mut ins_task = conn.prepare(
+                "INSERT INTO tasks(task_id,record_revision,data,updated_commit_seq,created_at)
+                 VALUES(?1,1,?2,10,datetime('now'))",
+            )?;
+            for i in 1..=1030u32 {
+                let tid = format!("a9a8a7a6-1000-4000-8000-{i:012x}");
+                foreign_task_val["task_id"] = json!(&tid);
+                ins_task.execute(rusqlite::params![&tid, foreign_task_val.to_string()])?;
+            }
+            drop(ins_task);
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        }
+        let (dup_res, dup_out) = run(json!({"op":"step","event_id":"e1e2e3e4"}))?;
+        assert_eq!(dup_out, OperationOutcome::Failed, "{dup_res}");
+        assert_eq!(dup_res["status"], "ambiguous", "{dup_res}");
+        assert_eq!(dup_res["error"]["candidates"].as_array().unwrap().len(), 2, "{dup_res}");
+
+        let (hid_res, hid_out) = run(json!({"op":"step","event_id":"f1f2f3f4"}))?;
+        assert_eq!(hid_out, OperationOutcome::Failed, "{hid_res}");
+        assert_eq!(hid_res["status"], "ambiguous", "{hid_res}");
+        assert_eq!(hid_res["error"]["candidates"].as_array().unwrap().len(), 2, "{hid_res}");
+
+        let (broad_res, broad_out) = run(json!({"op":"tasks","task_id":"a9a8a7a6"}))?;
+        assert_eq!(broad_out, OperationOutcome::Failed, "{broad_res}");
+        assert_eq!(broad_res["status"], "ambiguous", "{broad_res}");
+        assert_eq!(broad_res["error"]["code"], "prefix_too_broad", "{broad_res}");
+
+        // 5. SQLite EXPLAIN QUERY PLAN asserts index/PK SEARCH with zero full-table SCAN on all prefix queries.
         let conn = rusqlite::Connection::open(&db)?;
         for (name, sql) in [
             (
-                "tasks_prefix",
-                "EXPLAIN QUERY PLAN SELECT data FROM tasks WHERE task_id >= '33445566' AND task_id < '33445567' ORDER BY task_id LIMIT 256",
+                "tasks_prefix_keyset",
+                "EXPLAIN QUERY PLAN SELECT task_id, data FROM tasks WHERE task_id > '33445566' AND task_id < '33445567' ORDER BY task_id LIMIT 64",
             ),
             (
-                "subject_steps_prefix",
-                "EXPLAIN QUERY PLAN SELECT step_id, branch_id, step_no FROM subject_steps WHERE step_id >= '12345678' AND step_id < '12345679' ORDER BY step_id LIMIT 256",
+                "subject_steps_prefix_keyset",
+                "EXPLAIN QUERY PLAN SELECT step_id, branch_id, step_no FROM subject_steps WHERE step_id > '12345678' AND step_id < '12345679' ORDER BY step_id LIMIT 64",
             ),
             (
-                "session_events_prefix",
-                "EXPLAIN QUERY PLAN SELECT event_id, session_id, seq FROM session_events WHERE event_id >= '22334455' AND event_id < '22334456' ORDER BY event_id LIMIT 256",
+                "session_events_prefix_keyset",
+                "EXPLAIN QUERY PLAN SELECT event_id, session_id, seq FROM session_events WHERE event_id > '22334455' AND event_id < '22334456' ORDER BY event_id LIMIT 64",
             ),
             (
-                "subject_raw_inputs_prefix",
-                "EXPLAIN QUERY PLAN SELECT i.source_event_id, i.session_id, i.seq, e.session_id, e.seq FROM subject_raw_inputs i JOIN session_events e ON e.event_id = i.raw_event_id WHERE i.source_event_id >= '22334455' AND i.source_event_id < '22334456' ORDER BY i.source_event_id LIMIT 256",
+                "subject_raw_inputs_distinct_jump",
+                "EXPLAIN QUERY PLAN SELECT i.source_event_id FROM subject_raw_inputs i WHERE i.source_event_id > 'e1e2e3e4' AND i.source_event_id < 'e1e2e3e5' ORDER BY i.source_event_id LIMIT 1",
+            ),
+            (
+                "subject_raw_inputs_visibility_exists",
+                "EXPLAIN QUERY PLAN SELECT 1 FROM subject_raw_inputs i CROSS JOIN session_events e ON e.event_id = i.raw_event_id WHERE i.source_event_id = 'e1e2e3e4-0001-4000-8000-000000000001' AND i.session_id = '00000000-0000-0000-0000-000000000001' AND i.seq BETWEEN 0 AND 999 AND e.session_id = i.session_id AND e.seq = i.seq",
             ),
         ] {
             let plans: Vec<String> = conn

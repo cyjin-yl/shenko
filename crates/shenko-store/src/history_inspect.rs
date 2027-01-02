@@ -45,9 +45,11 @@ pub struct StepNeighbors {
     pub assistant_seq: Option<i64>,
 }
 
-/// Bounded lookup cap for index-range UUID prefix scans; loops still return
-/// immediately as soon as two distinct visible matches establish ambiguity.
-pub(crate) const PREFIX_SCAN_CAP: i64 = 256;
+/// Keyset page size for bounded index-range UUID prefix lookups.
+pub(crate) const PREFIX_PAGE_SIZE: i64 = 64;
+/// Maximum distinct index candidates probed in one prefix range before failing
+/// closed (`PrefixTooBroad`) rather than risking a false `Unique` or `NotFound`.
+pub(crate) const MAX_PREFIX_CANDIDATES: usize = 1024;
 
 /// Result of resolving an 8–35 character canonical UUID prefix within a
 /// branch-scoped, index-backed range.
@@ -56,6 +58,9 @@ pub enum IdPrefixMatch {
     Unique(EntityId),
     NotFound,
     Ambiguous(Vec<EntityId>),
+    /// Prefix range exceeded the bounded probe budget without completing;
+    /// callers fail closed and ask for a longer prefix.
+    PrefixTooBroad { observed: Vec<EntityId> },
 }
 
 impl Store {
@@ -375,8 +380,10 @@ impl Store {
     }
 
     /// Resolve a canonical lowercase `step_id` prefix `[canonical, upper)` on
-    /// `branch` (visible through `through`) using the primary-key B-tree range
-    /// scan on `subject_steps`.
+    /// `branch` (visible through `through`) using keyset-paginated primary-key
+    /// B-tree range scans on `subject_steps`. Fails closed with
+    /// [`IdPrefixMatch::PrefixTooBroad`] if the bounded probe budget is hit
+    /// before the prefix range is exhausted.
     pub fn resolve_branch_step_id_prefix(
         &self,
         branch: EntityId,
@@ -387,47 +394,90 @@ impl Store {
         if through < 0 {
             return Ok(IdPrefixMatch::NotFound);
         }
-        let candidates = {
-            let conn = self.ledger.conn.lock();
-            let lineage = branch_lineage(&conn, branch)?;
-            let mut stmt = conn.prepare_cached(
-                "SELECT step_id, branch_id, step_no
-                 FROM subject_steps
-                 WHERE step_id >= ?1 AND step_id < ?2
-                 ORDER BY step_id
-                 LIMIT ?3",
-            )?;
-            let mut rows = stmt.query(params![canonical, upper, PREFIX_SCAN_CAP])?;
-            let mut in_lineage = Vec::new();
-            while let Some(row) = rows.next()? {
-                let raw_step: String = row.get(0)?;
-                let raw_branch: String = row.get(1)?;
-                let step_no: u64 = row.get(2)?;
-                let (Ok(step_id), Ok(scope)) =
-                    (raw_step.parse::<EntityId>(), raw_branch.parse::<EntityId>())
-                else {
-                    continue;
+        let mut cursor: Option<String> = None;
+        let mut matches: Vec<EntityId> = Vec::new();
+        let mut examined: usize = 0;
+        loop {
+            let (in_lineage, page_rows, next_cursor) = {
+                let conn = self.ledger.conn.lock();
+                let lineage = branch_lineage(&conn, branch)?;
+                let mut stmt = if cursor.is_some() {
+                    conn.prepare_cached(
+                        "SELECT step_id, branch_id, step_no
+                         FROM subject_steps
+                         WHERE step_id > ?1 AND step_id < ?2
+                         ORDER BY step_id
+                         LIMIT ?3",
+                    )?
+                } else {
+                    conn.prepare_cached(
+                        "SELECT step_id, branch_id, step_no
+                         FROM subject_steps
+                         WHERE step_id >= ?1 AND step_id < ?2
+                         ORDER BY step_id
+                         LIMIT ?3",
+                    )?
                 };
-                if lineage
-                    .iter()
-                    .any(|s| s.branch_id == scope && s.max_step_no.is_none_or(|max| step_no <= max))
-                {
-                    in_lineage.push(step_id);
+                let bound = cursor.as_deref().unwrap_or(canonical);
+                let mut rows = stmt.query(params![bound, upper, PREFIX_PAGE_SIZE])?;
+                let mut in_lineage = Vec::new();
+                let mut count = 0usize;
+                let mut last_id: Option<String> = None;
+                while let Some(row) = rows.next()? {
+                    count += 1;
+                    let raw_step: String = row.get(0)?;
+                    let raw_branch: String = row.get(1)?;
+                    let step_no: u64 = row.get(2)?;
+                    last_id = Some(raw_step.clone());
+                    let (Ok(step_id), Ok(scope)) =
+                        (raw_step.parse::<EntityId>(), raw_branch.parse::<EntityId>())
+                    else {
+                        continue;
+                    };
+                    if lineage
+                        .iter()
+                        .any(|s| s.branch_id == scope && s.max_step_no.is_none_or(|max| step_no <= max))
+                    {
+                        in_lineage.push(step_id);
+                    }
+                }
+                (in_lineage, count, last_id)
+            };
+            examined += page_rows;
+            for candidate in in_lineage {
+                if matches.contains(&candidate) {
+                    continue;
+                }
+                if self.history_step_neighbors(branch, candidate, through)?.is_some() {
+                    matches.push(candidate);
+                    if matches.len() >= 2 {
+                        return Ok(IdPrefixMatch::Ambiguous(matches));
+                    }
                 }
             }
-            in_lineage
-        };
-        let mut matches = Vec::new();
-        for candidate in candidates {
-            if matches.contains(&candidate) {
-                continue;
+            if (page_rows as i64) < PREFIX_PAGE_SIZE {
+                break;
             }
-            if self.history_step_neighbors(branch, candidate, through)?.is_some() {
-                matches.push(candidate);
-                if matches.len() >= 2 {
-                    return Ok(IdPrefixMatch::Ambiguous(matches));
+            let Some(last_id) = next_cursor else {
+                break;
+            };
+            if examined >= MAX_PREFIX_CANDIDATES {
+                let conn = self.ledger.conn.lock();
+                let has_more: bool = conn.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM subject_steps
+                         WHERE step_id > ?1 AND step_id < ?2
+                         LIMIT 1
+                     )",
+                    params![&last_id, upper],
+                    |row| row.get(0),
+                )?;
+                if has_more {
+                    return Ok(IdPrefixMatch::PrefixTooBroad { observed: matches });
                 }
+                break;
             }
+            cursor = Some(last_id);
         }
         Ok(match matches.as_slice() {
             [only] => IdPrefixMatch::Unique(*only),

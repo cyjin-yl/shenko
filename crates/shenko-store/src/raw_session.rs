@@ -1143,7 +1143,7 @@ impl Store {
         canonical: &str,
         upper: &str,
     ) -> Result<crate::history_inspect::IdPrefixMatch, ShenkoError> {
-        use crate::history_inspect::{IdPrefixMatch, PREFIX_SCAN_CAP};
+        use crate::history_inspect::{IdPrefixMatch, MAX_PREFIX_CANDIDATES, PREFIX_PAGE_SIZE};
 
         if through < 0 {
             return Ok(IdPrefixMatch::NotFound);
@@ -1160,69 +1160,160 @@ impl Store {
             })
         };
         let mut matches: Vec<EntityId> = Vec::new();
+        // 1. Keyset-paginated primary-key range scan over `session_events(event_id)`.
         {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT event_id, session_id, seq
-                     FROM session_events
-                     WHERE event_id >= ?1 AND event_id < ?2
-                     ORDER BY event_id
-                     LIMIT ?3",
-                )
-                .map_err(storage_error)?;
-            let mut rows = stmt
-                .query(params![canonical, upper, PREFIX_SCAN_CAP])
-                .map_err(storage_error)?;
-            while let Some(row) = rows.next().map_err(storage_error)? {
-                let raw_id: String = row.get(0).map_err(storage_error)?;
-                let raw_session: String = row.get(1).map_err(storage_error)?;
-                let seq: i64 = row.get(2).map_err(storage_error)?;
-                if !in_segments(&raw_session, seq) {
-                    continue;
-                }
-                let Ok(id) = raw_id.parse::<EntityId>() else {
-                    continue;
+            let mut cursor: Option<String> = None;
+            let mut examined: usize = 0;
+            loop {
+                let mut stmt = if cursor.is_some() {
+                    conn.prepare_cached(
+                        "SELECT event_id, session_id, seq
+                         FROM session_events
+                         WHERE event_id > ?1 AND event_id < ?2
+                         ORDER BY event_id
+                         LIMIT ?3",
+                    )
+                    .map_err(storage_error)?
+                } else {
+                    conn.prepare_cached(
+                        "SELECT event_id, session_id, seq
+                         FROM session_events
+                         WHERE event_id >= ?1 AND event_id < ?2
+                         ORDER BY event_id
+                         LIMIT ?3",
+                    )
+                    .map_err(storage_error)?
                 };
-                if !matches.contains(&id) {
-                    matches.push(id);
-                    if matches.len() >= 2 {
-                        return Ok(IdPrefixMatch::Ambiguous(matches));
+                let bound = cursor.as_deref().unwrap_or(canonical);
+                let mut rows = stmt
+                    .query(params![bound, upper, PREFIX_PAGE_SIZE])
+                    .map_err(storage_error)?;
+                let mut page_rows = 0usize;
+                let mut last_id: Option<String> = None;
+                while let Some(row) = rows.next().map_err(storage_error)? {
+                    page_rows += 1;
+                    let raw_id: String = row.get(0).map_err(storage_error)?;
+                    let raw_session: String = row.get(1).map_err(storage_error)?;
+                    let seq: i64 = row.get(2).map_err(storage_error)?;
+                    last_id = Some(raw_id.clone());
+                    if !in_segments(&raw_session, seq) {
+                        continue;
+                    }
+                    let Ok(id) = raw_id.parse::<EntityId>() else {
+                        continue;
+                    };
+                    if !matches.contains(&id) {
+                        matches.push(id);
+                        if matches.len() >= 2 {
+                            return Ok(IdPrefixMatch::Ambiguous(matches));
+                        }
                     }
                 }
+                drop(rows);
+                drop(stmt);
+                examined += page_rows;
+                if (page_rows as i64) < PREFIX_PAGE_SIZE {
+                    break;
+                }
+                let Some(last_id) = last_id else {
+                    break;
+                };
+                if examined >= MAX_PREFIX_CANDIDATES {
+                    let has_more: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(
+                                 SELECT 1 FROM session_events
+                                 WHERE event_id > ?1 AND event_id < ?2
+                                 LIMIT 1
+                             )",
+                            params![&last_id, upper],
+                            |row| row.get(0),
+                        )
+                        .map_err(storage_error)?;
+                    if has_more {
+                        return Ok(IdPrefixMatch::PrefixTooBroad { observed: matches });
+                    }
+                    break;
+                }
+                cursor = Some(last_id);
             }
         }
+        // 2. Distinct keyset B-tree jump over `idx_subject_raw_inputs_source_session`.
+        // Stepping strictly past each distinct `source_event_id` skips arbitrary
+        // duplicate staging rows of the same event in O(log N) per distinct ID.
         {
-            let mut stmt = conn
+            let mut cursor: Option<String> = None;
+            let mut distinct_examined: usize = 0;
+            let mut first_stmt = conn
                 .prepare_cached(
-                    "SELECT i.source_event_id, i.session_id, i.seq, e.session_id, e.seq
+                    "SELECT i.source_event_id
                      FROM subject_raw_inputs i
-                     JOIN session_events e ON e.event_id = i.raw_event_id
                      WHERE i.source_event_id >= ?1 AND i.source_event_id < ?2
                      ORDER BY i.source_event_id
-                     LIMIT ?3",
+                     LIMIT 1",
                 )
                 .map_err(storage_error)?;
-            let mut rows = stmt
-                .query(params![canonical, upper, PREFIX_SCAN_CAP])
+            let mut next_stmt = conn
+                .prepare_cached(
+                    "SELECT i.source_event_id
+                     FROM subject_raw_inputs i
+                     WHERE i.source_event_id > ?1 AND i.source_event_id < ?2
+                     ORDER BY i.source_event_id
+                     LIMIT 1",
+                )
                 .map_err(storage_error)?;
-            while let Some(row) = rows.next().map_err(storage_error)? {
-                let raw_source_id: String = row.get(0).map_err(storage_error)?;
-                let i_session: String = row.get(1).map_err(storage_error)?;
-                let i_seq: i64 = row.get(2).map_err(storage_error)?;
-                let e_session: String = row.get(3).map_err(storage_error)?;
-                let e_seq: i64 = row.get(4).map_err(storage_error)?;
-                if i_session != e_session || i_seq != e_seq || !in_segments(&i_session, i_seq) {
-                    continue;
-                }
-                let Ok(id) = raw_source_id.parse::<EntityId>() else {
-                    continue;
+            let mut visible_stmt = conn
+                .prepare_cached(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM subject_raw_inputs i
+                         CROSS JOIN session_events e ON e.event_id = i.raw_event_id
+                         WHERE i.source_event_id = ?1 AND i.session_id = ?2 AND i.seq BETWEEN ?3 AND ?4
+                           AND e.session_id = i.session_id AND e.seq = i.seq
+                     )",
+                )
+                .map_err(storage_error)?;
+            loop {
+                let candidate: Option<String> = match &cursor {
+                    None => first_stmt
+                        .query_row(params![canonical, upper], |row| row.get(0))
+                        .optional()
+                        .map_err(storage_error)?,
+                    Some(after) => next_stmt
+                        .query_row(params![after, upper], |row| row.get(0))
+                        .optional()
+                        .map_err(storage_error)?,
                 };
-                if !matches.contains(&id) {
-                    matches.push(id);
-                    if matches.len() >= 2 {
-                        return Ok(IdPrefixMatch::Ambiguous(matches));
+                let Some(raw_source_id) = candidate else {
+                    break;
+                };
+                if distinct_examined >= MAX_PREFIX_CANDIDATES {
+                    return Ok(IdPrefixMatch::PrefixTooBroad { observed: matches });
+                }
+                distinct_examined += 1;
+                if let Ok(id) = raw_source_id.parse::<EntityId>()
+                    && !matches.contains(&id)
+                {
+                    let mut visible = false;
+                    for (scope, lo, hi) in &segments {
+                        let found: bool = visible_stmt
+                            .query_row(
+                                params![&raw_source_id, scope.to_string(), *lo, *hi],
+                                |row| row.get(0),
+                            )
+                            .map_err(storage_error)?;
+                        if found {
+                            visible = true;
+                            break;
+                        }
+                    }
+                    if visible {
+                        matches.push(id);
+                        if matches.len() >= 2 {
+                            return Ok(IdPrefixMatch::Ambiguous(matches));
+                        }
                     }
                 }
+                cursor = Some(raw_source_id);
             }
         }
         Ok(match matches.as_slice() {
@@ -1300,6 +1391,23 @@ impl Store {
                 Err(format!(
                     "origin_event_id 前缀 {trimmed:?} 存在歧义，在本分支已封存历史中匹配到多个事件（{}），请提供更长前缀或完整 UUID。",
                     listed.join("、")
+                ))
+            }
+            IdPrefixMatch::PrefixTooBroad { observed } => {
+                let hint = if observed.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "（已见候选：{}）",
+                        observed
+                            .iter()
+                            .map(EntityId::to_string)
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    )
+                };
+                Err(format!(
+                    "origin_event_id 前缀 {trimmed:?} 覆盖的索引候选过多，无法安全确认唯一性{hint}，请补长前缀或提供完整 UUID。"
                 ))
             }
             IdPrefixMatch::NotFound => Err(format!(

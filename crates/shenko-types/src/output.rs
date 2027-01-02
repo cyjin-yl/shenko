@@ -74,11 +74,17 @@ pub fn extract_native_visible_text(
 /// Strip residual top-level `[end]` markers from native visible text when the
 /// strict output-end contract is not required for the turn.
 pub fn strip_native_turn_end(raw: &str) -> String {
+    strip_native_turn_end_from(raw, 0, false)
+}
+
+/// Strip residual top-level `[end]` markers from `&raw[from..]`, classifying
+/// CommonMark literal ranges (fenced code blocks, blockquotes, reference link
+/// definitions such as `[end]: /spec`) against the complete document `raw`.
+pub fn strip_native_turn_end_from(raw: &str, from: usize, mut seen_visible: bool) -> String {
     let source = OutputSource::new(raw);
-    let mut out = String::with_capacity(raw.len());
-    let mut offset = 0;
-    let mut seen_visible = false;
-    for chunk in raw.split_inclusive('\n') {
+    let mut out = String::with_capacity(raw.len().saturating_sub(from));
+    let mut offset = from;
+    for chunk in raw[from..].split_inclusive('\n') {
         let line = chunk.trim_end_matches(['\r', '\n']);
         let start = offset;
         offset += chunk.len();
@@ -1195,7 +1201,7 @@ pub struct ObligationSpec {
     pub depends_on_task_id: Option<EntityId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_condition: Option<String>,
-    /// 对应的输入事件 ID（支持本轮或本分支历史里的 8 位以上无歧义短前缀，或完整 UUID）。
+    /// 来源事件 ID（8+ 位短前缀或完整 UUID）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub origin_event_id: Option<EntityId>,

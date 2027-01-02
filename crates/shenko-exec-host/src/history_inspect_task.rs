@@ -187,6 +187,12 @@ impl InspectInput {
                                     OperationOutcome::Failed,
                                 ));
                             }
+                            IdPrefixMatch::PrefixTooBroad { observed } => {
+                                return Ok((
+                                    prefix_too_broad_payload("tasks", "task_id", &raw, &observed),
+                                    OperationOutcome::Failed,
+                                ));
+                            }
                         },
                     },
                 };
@@ -233,6 +239,12 @@ impl InspectInput {
                                     OperationOutcome::Failed,
                                 ));
                             }
+                            IdPrefixMatch::PrefixTooBroad { observed } => {
+                                return Ok((
+                                    prefix_too_broad_payload("step", "event_id", &raw, &observed),
+                                    OperationOutcome::Failed,
+                                ));
+                            }
                         },
                     };
                     store.resolve_branch_history_event(branch, resolved_event_id)?
@@ -264,6 +276,12 @@ impl InspectInput {
                             IdPrefixMatch::Ambiguous(conflicts) => {
                                 return Ok((
                                     prefix_ambiguous_payload("step", "step_id", &raw, &conflicts),
+                                    OperationOutcome::Failed,
+                                ));
+                            }
+                            IdPrefixMatch::PrefixTooBroad { observed } => {
+                                return Ok((
+                                    prefix_too_broad_payload("step", "step_id", &raw, &observed),
                                     OperationOutcome::Failed,
                                 ));
                             }
@@ -566,6 +584,23 @@ fn prefix_ambiguous_payload(op: &str, field: &str, raw: &str, conflicts: &[Entit
             "message": format!(
                 "{field} 前缀 {raw:?} 存在歧义，在当前分支匹配到多个候选（{}），请补长前缀或提供完整 {field}。",
                 candidates.join("、")
+            ),
+            "candidates": candidates,
+        }
+    })
+}
+
+fn prefix_too_broad_payload(op: &str, field: &str, raw: &str, observed: &[EntityId]) -> Value {
+    let candidates: Vec<String> = observed.iter().map(EntityId::to_string).collect();
+    json!({
+        "schema_version": 1,
+        "op": op,
+        "status": "ambiguous",
+        "error": {
+            "code": "prefix_too_broad",
+            "field": field,
+            "message": format!(
+                "{field} 前缀 {raw:?} 覆盖的索引候选过多，无法安全确认唯一性，请补长前缀或提供完整 {field}。"
             ),
             "candidates": candidates,
         }
