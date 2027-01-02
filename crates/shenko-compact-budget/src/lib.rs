@@ -140,7 +140,7 @@ impl BudgetCompact {
 
 #[cfg(test)]
 thread_local! {
-    static PLAN_SEGMENTS_CALLS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    static PLAN_SEGMENTS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn pointer(slice: &[HistoryItem]) -> WindowEntry {
@@ -543,7 +543,7 @@ impl Plugin for BudgetCompactPlugin {
 mod tests {
     use super::*;
     use shenko_context_policy::{
-        CallStatus, HistorySource, ItemKind, MemoryHistory, ModelCaps, PolicyRegistry,
+        CallStatus, ItemKind, MemoryHistory, ModelCaps, PolicyRegistry,
     };
 
     fn fixture(n_rounds: usize) -> (MemoryHistory, u32) {
