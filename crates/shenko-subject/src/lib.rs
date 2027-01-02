@@ -15,7 +15,8 @@ pub mod loop_runner;
 pub mod outbox;
 mod own_time;
 pub use own_time::{
-    MAX_WAIT_CONDITION_SUMMARY_CHARS, summarize_wait_condition, wait_status_line,
+    MAX_WAIT_CONDITION_SUMMARY_CHARS, summarize_wait_condition, summarize_wake_filter,
+    wait_status_line,
 };
 pub mod model_child;
 mod model_child_calls;

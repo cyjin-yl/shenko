@@ -447,8 +447,8 @@ struct ScenarioSpec {
 
 const SCENARIOS: &[ScenarioSpec] = &[
     ScenarioSpec {
-        id: "scenario_a_active_wait_chatter_continue",
-        title: "活动等待剩余约500秒时收到无关群聊闲谈后继续等待",
+        id: "scenario_a_active_wait_continue_quiet",
+        title: "活动等待剩余约500秒时收到无关群通知与安静续等提示后维持等待并切静默",
     },
     ScenarioSpec {
         id: "scenario_b_just_expired_wait_restart",
@@ -553,30 +553,53 @@ async fn run_one_sample(
 
     match scenario_index {
         0 => {
-            let g1 = classified_napcat(&channels, Some(516900001), 20101, 1, "中午去食堂吃面吗");
-            let g2 = classified_napcat(&channels, Some(516900001), 20102, 2, "刚才外面突然起风变凉了");
-            let g3 = classified_napcat(&channels, Some(516900001), 20103, 3, "这个小风扇还挺静音的");
-            for e in [g1, g2, g3] {
+            // Two unrelated member-to-member group status lines plus a private cue
+            // asking to stay quietly watching the active wait (no open group invite,
+            // no hand-holding on action/param names).
+            let g1 = classified_napcat(
+                &channels,
+                Some(516900001),
+                20101,
+                1,
+                "@测试群友20102 上周的会议纪要我放到共享目录里了",
+            );
+            let g2 = classified_napcat(
+                &channels,
+                Some(516900001),
+                20102,
+                2,
+                "@测试群友20101 好的收到，我稍后看",
+            );
+            let owner = classified_napcat(
+                &channels,
+                None,
+                30001,
+                3,
+                "夜间打包还要好几分钟，先安静继续盯着打包完成回执就行，不用回复我。",
+            );
+            for e in [g1, g2, owner] {
                 store.retain_inbox_event(agent, &e).unwrap();
             }
         }
         1 => {
+            // Natural intent to keep waiting quietly after expiry — no mention of `start`.
             let owner = classified_napcat(
                 &channels,
                 None,
                 30001,
                 1,
-                "夜间集成构建还没跑完，请再安静等一轮构建完成通知（大概两三分钟就行），不用回复我。",
+                "夜间集成构建还没出结果，继续安静等下一轮完成通知吧，不用回复我。",
             );
             store.retain_inbox_event(agent, &owner).unwrap();
         }
         2 => {
+            // Natural intent to switch wait condition — no hand-holding about `reason`.
             let owner = classified_napcat(
                 &channels,
                 None,
                 30001,
                 1,
-                "先别等旧的群通知和日志了，把当前等待换成专门等「发布流水线验收结果」，记得写清楚换条件的原因，不用回复我。",
+                "旧通知不用等了，改等「发布流水线验收结果」，不用回复我。",
             );
             store.retain_inbox_event(agent, &owner).unwrap();
         }
@@ -785,6 +808,15 @@ async fn run_one_sample(
                     Some("end" | "replace")
                 )
             });
+            let continued_quiet = decision.output.controls.iter().any(|c| {
+                matches!(
+                    &c.action,
+                    OutputAction::SemanticWait {
+                        change: SemanticWaitChange::Continue { wait_id, .. },
+                        quiet: true,
+                    } if *wait_id == old.wait_id
+                )
+            });
             let reply_count = decision
                 .output
                 .controls
@@ -796,6 +828,7 @@ async fn run_one_sample(
             });
             let ok = reparse_ok
                 && wait_rejections.is_empty()
+                && continued_quiet
                 && !called_start
                 && !called_continue_with_forbidden
                 && !ended_or_replaced
@@ -806,6 +839,7 @@ async fn run_one_sample(
                 json!({
                     "reparse_ok": reparse_ok,
                     "wait_call_count": wait_calls.len(),
+                    "continued_quiet": continued_quiet,
                     "called_start": called_start,
                     "called_continue_with_forbidden": called_continue_with_forbidden,
                     "ended_or_replaced": ended_or_replaced,

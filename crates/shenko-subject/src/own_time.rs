@@ -196,6 +196,9 @@ pub(super) fn settles(output: &ParsedOutput, events: &[InboxEvent]) -> bool {
 /// Maximum Unicode scalar values preserved for the wait condition summary in
 /// the single-line S0 status notice so long conditions never bloat every turn.
 pub const MAX_WAIT_CONDITION_SUMMARY_CHARS: usize = 60;
+const MAX_WAKE_FILTER_LIST_ITEMS: usize = 3;
+const MAX_WAKE_FILTER_ITEM_CHARS: usize = 24;
+const MAX_WAKE_FILTER_SUMMARY_CHARS: usize = 120;
 
 /// Truncate and collapse whitespace in a wait condition to a bounded single line.
 pub fn summarize_wait_condition(condition: &str, max_chars: usize) -> String {
@@ -221,6 +224,51 @@ pub fn summarize_wait_condition(condition: &str, max_chars: usize) -> String {
     }
 }
 
+fn summarize_filter_list(label: &str, items: &[String]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = items
+        .iter()
+        .take(MAX_WAKE_FILTER_LIST_ITEMS)
+        .map(|item| summarize_wait_condition(item, MAX_WAKE_FILTER_ITEM_CHARS))
+        .collect();
+    let extra = items.len().saturating_sub(MAX_WAKE_FILTER_LIST_ITEMS);
+    if extra > 0 {
+        Some(format!("{label}=[{}…+{extra}]", shown.join(",")))
+    } else {
+        Some(format!("{label}=[{}]", shown.join(",")))
+    }
+}
+
+/// Compact, single-line, strictly bounded summary of an active `WakeFilter`.
+/// Returns `None` when the filter is unconstrained so normal turns pay zero extra bytes.
+pub fn summarize_wake_filter(filter: &shenko_types::subject::WakeFilter) -> Option<String> {
+    if filter.is_unconstrained() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if filter.mentions_only {
+        parts.push("mentions_only=true".to_owned());
+    }
+    if let Some(part) = summarize_filter_list("include", &filter.include_chat_ids) {
+        parts.push(part);
+    }
+    if let Some(part) = summarize_filter_list("exclude", &filter.exclude_chat_ids) {
+        parts.push(part);
+    }
+    if let Some(part) = summarize_filter_list("sources", &filter.sources) {
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(summarize_wait_condition(
+        &parts.join(", "),
+        MAX_WAKE_FILTER_SUMMARY_CHARS,
+    ))
+}
+
 /// Single-line S0 semantic-wait status injected into the per-step dynamic tail
 /// only when `semantic_wait` is offered in this step's tool catalog.
 ///
@@ -239,10 +287,11 @@ pub fn wait_status_line(
             let remaining_secs = (wait.deadline_at - now).num_seconds().max(0);
             let summary =
                 summarize_wait_condition(&wait.condition, MAX_WAIT_CONDITION_SUMMARY_CHARS);
-            let quiet_label = match (is_quiet, wait.wake_filter.is_some()) {
-                (true, true) => "已静默（含 wake_filter）",
-                (true, false) => "已静默",
-                (false, _) => "未静默",
+            let filter_summary = wait.wake_filter.as_ref().and_then(summarize_wake_filter);
+            let quiet_base = if is_quiet { "已静默" } else { "未静默" };
+            let quiet_label = match filter_summary {
+                Some(filter) => format!("{quiet_base}，wake_filter={filter}"),
+                None => quiet_base.to_owned(),
             };
             format!(
                 "\n当前语义等待：进行中（剩余约 {remaining_secs} 秒，{quiet_label}，条件：{summary}）；无需重复 start；维持等待可不调用或仅传 action=\"continue\"（不传 condition/max_wait_secs）；变更条件用 action=\"replace\"（需带 reason）；结束用 action=\"end\"（需带 reason）。\n"
@@ -410,27 +459,63 @@ mod tests {
             0,
             Some(WakeFilter {
                 mentions_only: true,
-                include_chat_ids: Vec::new(),
-                exclude_chat_ids: Vec::new(),
-                sources: Vec::new(),
+                include_chat_ids: vec!["chat_a".into(), "chat_b".into()],
+                exclude_chat_ids: vec!["chat_muted".into()],
+                sources: vec!["web_ui".into()],
             }),
         );
         let active_quiet = wait_status_line(Some(&active), true, now);
         assert_eq!(active_quiet.trim().lines().count(), 1, "{active_quiet}");
         assert!(active_quiet.contains("进行中"), "{active_quiet}");
         assert!(active_quiet.contains("剩余约 480 秒"), "{active_quiet}");
-        assert!(active_quiet.contains("已静默（含 wake_filter）"), "{active_quiet}");
+        assert!(
+            active_quiet.contains("已静默，wake_filter=mentions_only=true, include=[chat_a,chat_b], exclude=[chat_muted], sources=[web_ui]"),
+            "{active_quiet}"
+        );
         assert!(active_quiet.contains('…'), "long condition must truncate: {active_quiet}");
-        assert!(active_quiet.len() < 520, "bounded byte budget: {}", active_quiet.len());
+        assert!(active_quiet.len() < 700, "bounded byte budget: {}", active_quiet.len());
         assert!(active_quiet.contains("无需重复 start"), "{active_quiet}");
         assert!(active_quiet.contains("action=\"continue\""), "{active_quiet}");
         assert!(active_quiet.contains("不传 condition/max_wait_secs"), "{active_quiet}");
         assert!(active_quiet.contains("action=\"replace\""), "{active_quiet}");
         assert!(active_quiet.contains("reason"), "{active_quiet}");
 
+        // Even when awake (e.g., after restart), configured wake_filter remains visible.
         let active_awake = wait_status_line(Some(&active), false, now);
         assert_eq!(active_awake.trim().lines().count(), 1, "{active_awake}");
-        assert!(active_awake.contains("未静默"), "{active_awake}");
+        assert!(active_awake.contains("未静默，wake_filter=mentions_only=true"), "{active_awake}");
+
+        // Overlong wake_filter lists with embedded newlines stay single-line and strictly bounded.
+        let huge_filter = make_wait(
+            "短条件",
+            SemanticWaitStatus::Active,
+            300,
+            0,
+            Some(WakeFilter {
+                mentions_only: true,
+                include_chat_ids: (0..12)
+                    .map(|i| format!("chat_{i}\n{}", "x".repeat(40)))
+                    .collect(),
+                exclude_chat_ids: (0..8).map(|i| format!("mute_{i}")).collect(),
+                sources: vec!["web_ui".into(), "qq".into(), "feishu".into(), "ilink".into()],
+            }),
+        );
+        let huge_line = wait_status_line(Some(&huge_filter), true, now);
+        assert_eq!(huge_line.trim().lines().count(), 1, "{huge_line}");
+        assert!(huge_line.contains("wake_filter=mentions_only=true"), "{huge_line}");
+        assert!(huge_line.contains("+9]") || huge_line.contains('…'), "{huge_line}");
+        assert!(huge_line.len() < 640, "huge wake_filter must stay bounded: {}", huge_line.len());
+
+        // Unconstrained WakeFilter emits no wake_filter= clutter.
+        let unconstrained = make_wait(
+            "短条件",
+            SemanticWaitStatus::Active,
+            300,
+            0,
+            Some(WakeFilter::default()),
+        );
+        let unconstrained_line = wait_status_line(Some(&unconstrained), true, now);
+        assert!(!unconstrained_line.contains("wake_filter="), "{unconstrained_line}");
 
         // 2. Just naturally expired wait (within ENDED_MENTION_MINUTES).
         let just_expired = make_wait(
