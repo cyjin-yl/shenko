@@ -1104,21 +1104,51 @@ fn steps_view(state: &ApiState, query: StepsQuery) -> Json<Value> {
     };
     let cumulative_step_no = store.cumulative_committed_step_no(agent_id).unwrap_or(0);
     let runtime_errors = store.recent_runtime_errors(agent_id, 30).unwrap_or_default();
-    let items = if query.summary {
-        store.list_step_chronology(agent_id, limit)
-    } else {
-        store.list_step_inspects(agent_id, limit).and_then(|items| items.into_iter()
-            .map(project_step_inspect).map(|step| Ok(serde_json::to_value(step)?)).collect())
-    };
-    match items {
-        Ok(projected) => {
-            Json(json!({
-                "available": true,
-                "agent_id": agent_id.to_string(),
-                "cumulative_step_no": cumulative_step_no,
-                "items": projected,
-                "runtime_errors": runtime_errors,
-            }))
+    if query.summary {
+        match store.list_step_chronology(agent_id, limit) {
+            Ok(projected) => {
+                return Json(json!({
+                    "available": true,
+                    "agent_id": agent_id.to_string(),
+                    "cumulative_step_no": cumulative_step_no,
+                    "items": projected,
+                    "runtime_errors": runtime_errors,
+                }));
+            }
+            Err(error) => {
+                return Json(json!({
+                    "available": false,
+                    "items": [],
+                    "runtime_errors": runtime_errors,
+                    "note": format!("步骤检查读取失败: {error}"),
+                }));
+            }
+        }
+    }
+    match store.list_step_inspects(agent_id, limit) {
+        Ok(raw_items) => {
+            let reasoning_summary = summarize_step_reasoning_page(&raw_items);
+            let projected: Result<Vec<Value>, serde_json::Error> = raw_items
+                .into_iter()
+                .map(project_step_inspect)
+                .map(serde_json::to_value)
+                .collect();
+            match projected {
+                Ok(items) => Json(json!({
+                    "available": true,
+                    "agent_id": agent_id.to_string(),
+                    "cumulative_step_no": cumulative_step_no,
+                    "items": items,
+                    "reasoning_summary": reasoning_summary,
+                    "runtime_errors": runtime_errors,
+                })),
+                Err(error) => Json(json!({
+                    "available": false,
+                    "items": [],
+                    "runtime_errors": runtime_errors,
+                    "note": format!("步骤检查读取失败: {error}"),
+                })),
+            }
         }
         Err(error) => Json(json!({
             "available": false,
@@ -1127,6 +1157,89 @@ fn steps_view(state: &ApiState, query: StepsQuery) -> Json<Value> {
             "note": format!("步骤检查读取失败: {error}"),
         })),
     }
+}
+
+/// Bounded page-level reasoning summary computed purely over the already-fetched
+/// `StepInspect` slice (zero extra SQLite queries, zero full-table scans).
+///
+/// Only committed steps with a readable outcome (`Present`, `ProviderEmpty`,
+/// `ProviderAbsent`) enter the observable empty-reasoning denominators; steps
+/// with `OutcomeMissing` or `OutcomeOversized` are reported separately under
+/// `committed_outcome_unreadable` so undecodable outcomes never inflate the
+/// empty-reasoning rate.
+fn summarize_step_reasoning_page(items: &[shenko_store::trajectory::StepInspect]) -> Value {
+    use shenko_types::subject::ReasoningStatus;
+
+    let mut committed_steps = 0usize;
+    let mut committed_observable_steps = 0usize;
+    let mut committed_outcome_unreadable = 0usize;
+    let mut committed_with_reasoning = 0usize;
+    let mut committed_empty_reasoning = 0usize;
+    let mut tool_calls_steps = 0usize;
+    let mut tool_calls_empty_reasoning = 0usize;
+    let mut status_counts: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+    let mut source_counts: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+
+    for step in items {
+        *status_counts.entry(step.reasoning_status.as_str()).or_insert(0) += 1;
+        *source_counts.entry(step.reasoning_source.as_str()).or_insert(0) += 1;
+        if step.state == "committed" {
+            committed_steps += 1;
+            let is_tool_calls = matches!(
+                step.stop_reason.as_deref(),
+                Some("tool_calls" | "tool_use" | "function_call")
+            );
+            match step.reasoning_status {
+                ReasoningStatus::Present => {
+                    committed_observable_steps += 1;
+                    committed_with_reasoning += 1;
+                    if is_tool_calls {
+                        tool_calls_steps += 1;
+                    }
+                }
+                ReasoningStatus::ProviderEmpty | ReasoningStatus::ProviderAbsent => {
+                    committed_observable_steps += 1;
+                    committed_empty_reasoning += 1;
+                    if is_tool_calls {
+                        tool_calls_steps += 1;
+                        tool_calls_empty_reasoning += 1;
+                    }
+                }
+                ReasoningStatus::OutcomeMissing | ReasoningStatus::OutcomeOversized => {
+                    committed_outcome_unreadable += 1;
+                }
+            }
+        }
+    }
+
+    let committed_empty_rate = if committed_observable_steps == 0 {
+        0.0
+    } else {
+        committed_empty_reasoning as f64 / committed_observable_steps as f64
+    };
+    let tool_calls_empty_rate = if tool_calls_steps == 0 {
+        0.0
+    } else {
+        tool_calls_empty_reasoning as f64 / tool_calls_steps as f64
+    };
+
+    json!({
+        "window_only": true,
+        "steps_in_page": items.len(),
+        "committed_steps": committed_steps,
+        "committed_observable_steps": committed_observable_steps,
+        "committed_outcome_unreadable": committed_outcome_unreadable,
+        "committed_with_reasoning": committed_with_reasoning,
+        "committed_empty_reasoning": committed_empty_reasoning,
+        "committed_empty_reasoning_rate": committed_empty_rate,
+        "tool_calls_steps": tool_calls_steps,
+        "tool_calls_empty_reasoning": tool_calls_empty_reasoning,
+        "tool_calls_empty_reasoning_rate": tool_calls_empty_rate,
+        "status_counts": status_counts,
+        "source_counts": source_counts,
+    })
 }
 
 /// `GET /api/steps/{id}` — detailed inspect projection for a single subject step.
@@ -2481,6 +2594,193 @@ mod file_boundary_tests {
             ensure!(inputs[0]["actor"]["group_alias"] == "阿丽");
             ensure!(inputs[0]["actor"]["group_name"] == "户外徒步群");
             ensure!(inputs[0]["actor"]["platform_id"] == "U1");
+
+            drop(store);
+            std::fs::remove_dir_all(dir)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn steps_endpoint_reports_reasoning_status_source_and_bounded_page_summary() -> anyhow::Result<()> {
+        use anyhow::{Context as _, ensure};
+        use shenko_types::{
+            commit::CommitRef,
+            ids::{EntityId, LedgerSeq, RecordRevision},
+            subject::{SubjectModelOutcome, SubjectStep, SubjectStepState},
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "shenko-api-reasoning-summary-{}",
+                EntityId::new()
+            ));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            }
+            #[cfg(not(unix))]
+            std::fs::create_dir_all(&dir)?;
+
+            let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+            let agent = init_test_subject(&store)?;
+            let (head, first) = store.load_subject(agent)?;
+            let ledger_id = store.ledger.ledger_id();
+
+            let seal_outcome = |raw_response: &str, stop_reason: &str| -> anyhow::Result<_> {
+                let res_ref = store
+                    .cas
+                    .seal_object(b"", "text/plain", "model_results", "text", 1)?
+                    .object;
+                let outcome = SubjectModelOutcome {
+                    schema_version: 3,
+                    request_id: EntityId::new(),
+                    result_ref: res_ref,
+                    stop_reason: stop_reason.to_string(),
+                    tool_calls: Vec::new(),
+                    raw_response: raw_response.to_string(),
+                    usage: None,
+                };
+                Ok(store
+                    .cas
+                    .seal_object(
+                        &serde_json::to_vec(&outcome)?,
+                        "application/json",
+                        "model_outcomes",
+                        "SubjectModelOutcome",
+                        3,
+                    )?
+                    .object)
+            };
+
+            let out_present = seal_outcome(
+                r#"{"choices":[{"message":{"content":"","reasoning_content":"先查台账再决定"}}]}"#,
+                "tool_calls",
+            )?;
+            let out_absent = seal_outcome(
+                concat!(
+                    r#"{"choices":[{"delta":{"role":"assistant"}}]}"#, "\n",
+                    r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+                ),
+                "tool_calls",
+            )?;
+            let out_provider_empty = seal_outcome(
+                r#"{"choices":[{"message":{"content":"","reasoning_content":null}}]}"#,
+                "tool_calls",
+            )?;
+            let mut out_oversized = out_present.clone();
+            out_oversized.bytes = 5 * 1024 * 1024;
+
+            let mut s1 = first;
+            s1.state = SubjectStepState::Committed;
+            s1.model_outcome_ref = Some(out_present);
+            s1.commit_ref = Some(CommitRef::new(ledger_id, LedgerSeq(1)));
+
+            let make_committed = |step_no: u64, prev: EntityId, outcome_ref: Option<shenko_types::object::ObjectRef>| SubjectStep {
+                step_id: EntityId::new(),
+                branch_id: head.branch_id.clone(),
+                step_no,
+                expected_parent_commit: CommitRef::new(ledger_id, LedgerSeq(step_no - 1)),
+                controller_epoch: head.controller_epoch,
+                software_generation: head.software_generation.clone(),
+                state: SubjectStepState::Committed,
+                input_plan_ref: None,
+                context_revision: None,
+                active_request_id: None,
+                active_attempt_id: None,
+                model_result_ref: None,
+                model_outcome_ref: outcome_ref,
+                decision_ref: None,
+                commit_ref: Some(CommitRef::new(ledger_id, LedgerSeq(step_no))),
+                retry_reason_ref: None,
+                record_revision: RecordRevision(1),
+                created_by_step_id: Some(prev),
+            };
+            let s2 = make_committed(2, s1.step_id, Some(out_absent));
+            let s3 = make_committed(3, s2.step_id, Some(out_provider_empty));
+            let s4 = make_committed(4, s3.step_id, Some(out_oversized));
+            let s5 = make_committed(5, s4.step_id, None);
+            {
+                let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
+                conn.execute(
+                    "UPDATE subject_steps SET state='committed', data=?1, updated_commit_seq=1 WHERE step_id=?2",
+                    rusqlite::params![serde_json::to_string(&s1)?, s1.step_id.to_string()],
+                )?;
+                for step in [&s2, &s3, &s4, &s5] {
+                    conn.execute(
+                        "INSERT INTO subject_steps (step_id, branch_id, step_no, state, data, created_at, updated_commit_seq) \
+                         VALUES (?1, ?2, ?3, 'committed', ?4, '2027-01-02T00:00:00Z', ?3)",
+                        rusqlite::params![
+                            step.step_id.to_string(),
+                            head.branch_id.0.to_string(),
+                            step.step_no as i64,
+                            serde_json::to_string(step)?,
+                        ],
+                    )?;
+                }
+            }
+
+            let state = ApiState::new().with_store(Arc::clone(&store));
+            let Json(steps) = steps_handler(State(state.clone()), Query(StepsQuery::default())).await;
+            ensure!(steps["available"] == true);
+            let summary = &steps["reasoning_summary"];
+            ensure!(summary["window_only"] == true);
+            ensure!(summary["committed_steps"] == 5);
+            ensure!(summary["committed_observable_steps"] == 3);
+            ensure!(summary["committed_outcome_unreadable"] == 2);
+            ensure!(summary["committed_with_reasoning"] == 1);
+            ensure!(summary["committed_empty_reasoning"] == 2);
+            let empty_rate = summary["committed_empty_reasoning_rate"]
+                .as_f64()
+                .context("committed_empty_reasoning_rate")?;
+            ensure!((empty_rate - (2.0 / 3.0)).abs() < 1e-9, "got {empty_rate}");
+            ensure!(summary["tool_calls_steps"] == 3);
+            ensure!(summary["tool_calls_empty_reasoning"] == 2);
+            let tc_rate = summary["tool_calls_empty_reasoning_rate"]
+                .as_f64()
+                .context("tool_calls_empty_reasoning_rate")?;
+            ensure!((tc_rate - (2.0 / 3.0)).abs() < 1e-9, "got {tc_rate}");
+            ensure!(summary["status_counts"]["present"] == 1);
+            ensure!(summary["status_counts"]["provider_absent"] == 1);
+            ensure!(summary["status_counts"]["provider_empty"] == 1);
+            ensure!(summary["status_counts"]["outcome_oversized"] == 1);
+            ensure!(summary["status_counts"]["outcome_missing"] == 1);
+            ensure!(summary["source_counts"]["reasoning_content"] == 1);
+            ensure!(summary["source_counts"]["none"] == 4);
+
+            let items = steps["items"].as_array().context("items array")?;
+            let step1 = items.iter().find(|item| item["step_no"] == 1).context("step 1")?;
+            ensure!(step1["has_reasoning"] == true);
+            ensure!(step1["reasoning_bytes"] == "先查台账再决定".len());
+            ensure!(step1["reasoning_source"] == "reasoning_content");
+            ensure!(step1["reasoning_status"] == "present");
+
+            let step2 = items.iter().find(|item| item["step_no"] == 2).context("step 2")?;
+            ensure!(step2["has_reasoning"] == false);
+            ensure!(step2["reasoning_bytes"] == 0);
+            ensure!(step2["reasoning_source"] == "none");
+            ensure!(step2["reasoning_status"] == "provider_absent");
+
+            let step3 = items.iter().find(|item| item["step_no"] == 3).context("step 3")?;
+            ensure!(step3["reasoning_status"] == "provider_empty");
+
+            let step4 = items.iter().find(|item| item["step_no"] == 4).context("step 4")?;
+            ensure!(step4["reasoning_status"] == "outcome_oversized");
+
+            let step5 = items.iter().find(|item| item["step_no"] == 5).context("step 5")?;
+            ensure!(step5["reasoning_status"] == "outcome_missing");
+
+            // `?summary=true` remains chronology-only (zero CAS reads, omits reasoning_summary).
+            let Json(chrono_view) = steps_handler(
+                State(state),
+                Query(StepsQuery { limit: Some(10), summary: true }),
+            ).await;
+            ensure!(chrono_view["available"] == true);
+            ensure!(chrono_view.get("reasoning_summary").is_none());
 
             drop(store);
             std::fs::remove_dir_all(dir)?;

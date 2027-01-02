@@ -500,6 +500,7 @@ async fn drive_sse_stream(
     if let Some(frame) = decoder.finish() {
         accumulator.push_frame(&frame, publisher, now_ms())?;
     }
+    accumulator.flush_pending(publisher, now_ms())?;
 
     Ok(accumulator.finish(ratelimit_headers))
 }
