@@ -198,7 +198,9 @@ fn redact_secret_tokens(text: &str) -> String {
             out.push_str("<redacted>");
             i += len;
         } else {
-            let ch = rest.chars().next().unwrap();
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         }
