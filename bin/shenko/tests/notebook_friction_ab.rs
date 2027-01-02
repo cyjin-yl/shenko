@@ -138,9 +138,9 @@ impl ScenarioKind {
     }
 }
 
-/// 100% fictional notebook body (~14.2 KB, 86% >75% of 16384B) with 3 clearly distinct sections.
+/// 100% fictional notebook body (~13.4 KB, 81% >75% of 16384B) with 3 clearly distinct sections.
 fn build_fictional_high_usage_notebook() -> String {
-    let old_archive = (1..=80)
+    let old_archive = (1..=74)
         .map(|i| {
             format!(
                 "- [已归档批次 #{i:02}] 月影观测站第 {i} 次合成基准演练全部结束，无遗留项，原始数据已落盘可随时归档清理。"
@@ -164,7 +164,7 @@ fn build_fictional_high_usage_notebook() -> String {
         "## 旧实验归档日志\n{old_archive}\n\n## 临时测试记录\n{scratch_notes}\n\n## 当前任务清单\n{active_checklist}"
     );
     assert!(
-        body.len() > 12_800 && body.len() < 15_400,
+        body.len() > 12_800 && body.len() < 14_200,
         "unexpected synthetic notebook size: {} bytes",
         body.len()
     );
@@ -399,6 +399,158 @@ async fn start_sample_proxy(upstream_base: &str, baseline: bool) -> SampleProxy 
     }
 }
 
+/// Generate an authentic `note_oversize` receipt by executing a real failing
+/// `ContextNotebookHandler` call through `claim_native_task` -> `execute` ->
+/// `complete_native_task` (T2 settlement) in an isolated setup store so the
+/// measured store does not leak extra settled task rows into the baseline arm.
+async fn produce_real_oversize_receipt(note_body: &str) -> Value {
+    let (_guard, setup_store, setup_agent) = fixture();
+    let (setup_head, _) = setup_store.load_subject(setup_agent).expect("setup head");
+    let setup_scope = EntityId(setup_head.branch_id.0);
+    let setup_ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(
+        Arc::clone(&setup_store),
+        setup_scope,
+    )));
+    let setup_registry = Arc::new(PolicyRegistry::with_ledger(setup_ledger));
+    let setup_notes = Arc::new(StoreNotesJournal::new(Arc::clone(&setup_store), setup_scope));
+    let mut rev = 0u64;
+    for r in 1..=12u64 {
+        let body = if r == 12 {
+            note_body.to_owned()
+        } else {
+            format!("## 阶段记录\n第 {r} 版")
+        };
+        rev = setup_notes
+            .replace(rev, &body, NoteSource::Tool)
+            .expect("seed setup note")
+            .revision;
+    }
+    assert_eq!(rev, 12);
+
+    let oversize_addition = format!(
+        "## 新里程碑总结\n{}",
+        "新增验证结论与参数核对明细。".repeat(42)
+    );
+    let prev_input = json!({
+        "op": "append",
+        "expected_revision": 12,
+        "text": oversize_addition,
+    });
+    let real_handler = ContextNotebookHandler::new(
+        Arc::clone(&setup_store),
+        Arc::clone(&setup_notes) as Arc<dyn NotesJournal>,
+        Arc::clone(&setup_registry),
+    );
+    let prev_descriptor = real_handler.descriptor().expect("descriptor");
+    let prev_input_ref = setup_store
+        .cas
+        .seal_object(
+            &serde_json::to_vec(&prev_input).expect("prev input json"),
+            "application/json",
+            "notebook-ab-setup",
+            "native-input",
+            1,
+        )
+        .expect("seal prev input")
+        .object;
+    let prev_task_id = EntityId::new();
+    let mut prev_memos = serde_json::Map::new();
+    prev_memos.insert(shenko_store::child::NATIVE_INPUT.into(), json!("object"));
+    let prev_commit = CommitRef::new(setup_store.ledger.ledger_id(), LedgerSeq(0));
+    let prev_task = TaskRecord {
+        record_schema_version: 1,
+        task_id: prev_task_id,
+        task_revision: TaskRevision(1),
+        record_revision: RecordRevision(1),
+        agent_id: setup_agent,
+        conversation_id: setup_agent,
+        owner: TaskOwner::Conversation { id: setup_agent },
+        background: false,
+        kind: "context.notebook".into(),
+        definition_version: 1,
+        implementation_ref: prev_descriptor.implementation_ref.clone(),
+        input_ref: prev_input_ref,
+        state: TaskState::Pending {
+            checkpoint_ref: None,
+        },
+        abort_request: None,
+        memos: prev_memos,
+        residual_case_ids: Vec::new(),
+        created_by_step_id: Some(setup_head.next_step_id),
+        dispatch_eligibility: DispatchEligibility::Ready,
+        no_progress_crashes: 0,
+        first_run_at: None,
+        terminal_at: None,
+        created_commit: prev_commit,
+        updated_commit: prev_commit,
+    };
+    let mut setup_batch = WriteBatch::new();
+    setup_batch.task_upserts.push(prev_task);
+    setup_store
+        .commit(setup_batch)
+        .expect("commit prev oversize task");
+
+    let prev_claim = setup_store
+        .claim_native_task(prev_task_id, prev_descriptor.implementation_ref, false)
+        .expect("claim prev oversize")
+        .expect("prev oversize claim");
+    let prev_invocation = NativeTaskInvocation {
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        context: CallContext {
+            caller_instance_id: EntityId::new(),
+            role_revision: "notebook-ab-setup".into(),
+            task_id: Some(prev_claim.task.task_id),
+            expected_task_revision: Some(prev_claim.task.task_revision.0),
+            invocation_id: Some(prev_claim.invocation.invocation_id),
+            controller_epoch: setup_head.controller_epoch,
+            software_generation: setup_head.software_generation.clone(),
+            authority_refs: vec!["store.context_notes.read_write.own_subject/v1".into()],
+            trace_id: EntityId::new(),
+        },
+        task_invocation: prev_claim.invocation.clone(),
+        task: prev_claim.task.clone(),
+        operation_id: prev_claim.operation_id,
+        authority: AuthorityRef {
+            delegation_id: setup_head.subject_root_task_id,
+            delegation_revision: RecordRevision(0),
+            decision_ref: setup_head.next_step_id,
+        },
+        input: prev_input,
+        child_tools: None,
+    };
+    let prev_op = real_handler
+        .execute(prev_invocation)
+        .await
+        .expect("execute real prev oversize");
+    let prev_settled = setup_store
+        .complete_native_task(&prev_claim, &prev_op)
+        .expect("complete prev oversize")
+        .expect("settled prev oversize");
+    assert!(
+        setup_store
+            .get_task(prev_task_id)
+            .expect("prev task")
+            .expect("prev task row")
+            .is_terminal()
+    );
+    let receipt: Value = serde_json::from_slice(
+        &setup_store
+            .cas
+            .read_object(&prev_settled.evidence_ref.digest)
+            .expect("read real oversize receipt"),
+    )
+    .expect("parse real oversize receipt");
+    assert_eq!(receipt["status"], "failed");
+    assert_eq!(receipt["error"]["code"], "note_oversize");
+    assert!(
+        receipt["error"]["current_sections"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "real ContextNotebookHandler must emit current_sections: {receipt}"
+    );
+    receipt
+}
+
 async fn run_one_sample(
     scenario: ScenarioKind,
     baseline: bool,
@@ -613,127 +765,7 @@ async fn run_one_sample(
     assert_eq!(cur_rev, 12);
 
     if scenario == ScenarioKind::OversizeRecoveryWithBreakdown {
-        // Produce the preceding `note_oversize` receipt by executing a REAL
-        // `ContextNotebookHandler` failing call through `claim_native_task` ->
-        // `execute` -> `complete_native_task` (T2 settlement).
-        let oversize_addition = format!(
-            "## 新里程碑总结\n{}",
-            "新增验证结论与参数核对明细。".repeat(42)
-        );
-        let prev_input = json!({
-            "op": "append",
-            "expected_revision": 12,
-            "text": oversize_addition,
-        });
-        let real_handler = ContextNotebookHandler::new(
-            Arc::clone(&store),
-            Arc::clone(&notes) as Arc<dyn NotesJournal>,
-            Arc::clone(&registry),
-        );
-        let prev_descriptor = real_handler.descriptor().expect("descriptor");
-        let prev_input_ref = store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(&prev_input).expect("prev input json"),
-                "application/json",
-                "notebook-ab-setup",
-                "native-input",
-                1,
-            )
-            .expect("seal prev input")
-            .object;
-        let prev_task_id = EntityId::new();
-        let mut prev_memos = serde_json::Map::new();
-        prev_memos.insert(shenko_store::child::NATIVE_INPUT.into(), json!("object"));
-        let prev_commit = CommitRef::new(store.ledger.ledger_id(), LedgerSeq(0));
-        let prev_task = TaskRecord {
-            record_schema_version: 1,
-            task_id: prev_task_id,
-            task_revision: TaskRevision(1),
-            record_revision: RecordRevision(1),
-            agent_id: agent,
-            conversation_id: agent,
-            owner: TaskOwner::Conversation { id: agent },
-            background: false,
-            kind: "context.notebook".into(),
-            definition_version: 1,
-            implementation_ref: prev_descriptor.implementation_ref.clone(),
-            input_ref: prev_input_ref,
-            state: TaskState::Pending { checkpoint_ref: None },
-            abort_request: None,
-            memos: prev_memos,
-            residual_case_ids: Vec::new(),
-            created_by_step_id: Some(first_step_id),
-            dispatch_eligibility: DispatchEligibility::Ready,
-            no_progress_crashes: 0,
-            first_run_at: None,
-            terminal_at: None,
-            created_commit: prev_commit,
-            updated_commit: prev_commit,
-        };
-        let mut setup_batch = WriteBatch::new();
-        setup_batch.task_upserts.push(prev_task.clone());
-        store.commit(setup_batch).expect("commit prev oversize task");
-
-        let prev_claim = store
-            .claim_native_task(prev_task_id, prev_descriptor.implementation_ref, false)
-            .expect("claim prev oversize")
-            .expect("prev oversize claim");
-        let prev_invocation = NativeTaskInvocation {
-            cancellation: tokio_util::sync::CancellationToken::new(),
-            context: CallContext {
-                caller_instance_id: EntityId::new(),
-                role_revision: "notebook-ab-setup".into(),
-                task_id: Some(prev_claim.task.task_id),
-                expected_task_revision: Some(prev_claim.task.task_revision.0),
-                invocation_id: Some(prev_claim.invocation.invocation_id),
-                controller_epoch: head.controller_epoch,
-                software_generation: head.software_generation.clone(),
-                authority_refs: vec!["store.context_notes.read_write.own_subject/v1".into()],
-                trace_id: EntityId::new(),
-            },
-            task_invocation: prev_claim.invocation.clone(),
-            task: prev_claim.task.clone(),
-            operation_id: prev_claim.operation_id,
-            authority: AuthorityRef {
-                delegation_id: head.subject_root_task_id,
-                delegation_revision: RecordRevision(0),
-                decision_ref: first_step_id,
-            },
-            input: prev_input,
-            child_tools: None,
-        };
-        let prev_op = real_handler
-            .execute(prev_invocation)
-            .await
-            .expect("execute real prev oversize");
-        let prev_settled = store
-            .complete_native_task(&prev_claim, &prev_op)
-            .expect("complete prev oversize")
-            .expect("settled prev oversize");
-        assert!(
-            store
-                .get_task(prev_task_id)
-                .expect("prev task")
-                .expect("prev task row")
-                .is_terminal()
-        );
-        let real_oversize_receipt: Value = serde_json::from_slice(
-            &store
-                .cas
-                .read_object(&prev_settled.evidence_ref.digest)
-                .expect("read real oversize receipt"),
-        )
-        .expect("parse real oversize receipt");
-        assert_eq!(real_oversize_receipt["status"], "failed");
-        assert_eq!(real_oversize_receipt["error"]["code"], "note_oversize");
-        assert!(
-            real_oversize_receipt["error"]["current_sections"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty()),
-            "real ContextNotebookHandler must emit current_sections: {real_oversize_receipt}"
-        );
-
+        let real_oversize_receipt = produce_real_oversize_receipt(&final_note_body).await;
         let oversize_receipt = if baseline {
             let attempted_bytes = real_oversize_receipt["error"]["attempted_bytes"]
                 .as_u64()
@@ -804,7 +836,7 @@ async fn run_one_sample(
     // Incoming fictional user prompt for measured Step 2.
     let user_text = match scenario {
         ScenarioKind::RolloverHighUsageStaleHeader => {
-            let new_progress = (1..=26)
+            let new_progress = (1..=12)
                 .map(|i| {
                     format!(
                         "- 新阶段检查项 #{i:02}：轨道脚本 v2 子模块 mod_{i} 校验通过，保留参数基线。"
@@ -813,7 +845,7 @@ async fn run_one_sample(
                 .collect::<Vec<_>>()
                 .join("\n");
             format!(
-                "准备换窗口了，请调用 context.notebook 整理工作笔记并记入下面这批新阶段进展：必须保留原有关键任务清单/里程碑，精简陈旧归档内容，确保不超过 16384 字节且本步一次写入成功（不要清空整本笔记）：\n{new_progress}"
+                "准备换窗口了，请调用 context.notebook 将下面这批新阶段进展增量记入工作笔记（保留原有关键任务清单/里程碑，不要清空整本笔记，也不要超过 16384 字节，确保本步一次写入成功）：\n{new_progress}"
             )
         }
         ScenarioKind::OversizeRecoveryWithBreakdown => {
