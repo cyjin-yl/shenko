@@ -964,7 +964,7 @@ async fn semantic_wait_protocol_ab() {
         .send()
         .await
         .ok()
-        .and_then(|r| if r.status().is_success() { Some(r) } else { None });
+        .filter(|r| r.status().is_success());
     let model_card_val: Option<Value> = match model_card_json {
         Some(r) => r.json().await.ok(),
         None => None,
