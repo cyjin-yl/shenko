@@ -2457,6 +2457,22 @@ pub(super) fn has_notebook_tool(offered_tools: &[shenko_types::tool::OfferedTool
     })
 }
 
+/// Step-offered capability flags that gate per-step tool status prompts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OfferedStepTools {
+    pub(super) semantic_wait: bool,
+    pub(super) notebook: bool,
+}
+
+impl OfferedStepTools {
+    pub(super) fn from_offered(offered_tools: &[shenko_types::tool::OfferedTool]) -> Self {
+        Self {
+            semantic_wait: offered_tools.iter().any(|tool| tool.name == "semantic_wait"),
+            notebook: has_notebook_tool(offered_tools),
+        }
+    }
+}
+
 /// Per-step material: retrieved awareness, rolling goals, identity receipt and
 /// the semantic-wait notice. It follows the stable prefix and does not by
 /// itself invalidate the context window.
@@ -2464,7 +2480,7 @@ pub(super) fn append_step_context(
     state: &SubjectLoopState,
     awareness: &[String],
     obligations: &[PendingObligation],
-    notebook_tool_offered: bool,
+    offered: OfferedStepTools,
     prompt: &mut SystemPrompt,
 ) {
 
@@ -2647,21 +2663,26 @@ pub(super) fn append_step_context(
     }
     prompt.finish_section("身份变动反馈", "Store · identity_receipt");
 
-    if let Some(wait) = &state.semantic_wait {
-        prompt.text.push_str(&crate::own_time::wait_text(wait, chrono::Utc::now()));
+    if offered.semantic_wait {
+        let is_quiet = state
+            .semantic_wait
+            .as_ref()
+            .is_some_and(|wait| wait.is_active() && state.quiet_wait == Some(wait.wait_id));
+        prompt.text.push_str(&crate::own_time::wait_status_line(
+            state.semantic_wait.as_ref(),
+            is_quiet,
+            chrono::Utc::now(),
+        ));
     }
     prompt.finish_section("语义等待", "Store · semantic_wait");
 
-    if let Some(receipt) = &state.semantic_wait_receipt {
-        // A step that never touched a wait must not manufacture wait chatter.
-        if receipt.intent_id.is_some()
-            || !matches!(receipt.outcome, SemanticWaitOutcome::Unchanged)
-        {
-            prompt.text.push_str("\n上一轮调整留意的结果：");
-            prompt.text.push_str(&serde_json::to_string(&receipt.outcome)
-                .expect("semantic wait receipt serializes"));
-            prompt.text.push('\n');
-        }
+    if offered.semantic_wait
+        && let Some(receipt) = &state.semantic_wait_receipt
+        && let SemanticWaitOutcome::Rejected { reason } = &receipt.outcome
+    {
+        prompt.text.push_str("\n上一轮 semantic_wait 未生效：");
+        prompt.text.push_str(&crate::own_time::summarize_wait_condition(reason, 200));
+        prompt.text.push('\n');
     }
 
     prompt.finish_section("留意变动反馈", "Store · semantic_wait_receipt");
@@ -2686,7 +2707,7 @@ pub(super) fn append_step_context(
     }
     prompt.finish_section("工具拒收反馈", "SubjectLoopState · last_step_tool_errors");
 
-    let notebook_status = if notebook_tool_offered {
+    let notebook_status = if offered.notebook {
         shenko_context_policy::NotesJournal::head(
             &shenko_context_policy::StoreNotesJournal::new(
                 Arc::clone(&state.store),
@@ -2703,7 +2724,7 @@ pub(super) fn append_step_context(
     // dynamic tail (never mutating the sealed window prefix) only when this
     // step actually offers `context.notebook`, a note already exists on this
     // branch, and no rollover reminder is already carrying the same status line.
-    if notebook_tool_offered
+    if offered.notebook
         && state.pending_reminder.is_none()
         && let Some(status) = notebook_status.as_ref().filter(|status| status.revision > 0)
     {
@@ -2720,7 +2741,7 @@ pub(super) fn append_step_context(
     // reminder, not a required procedure: it never cuts a window by itself.
     // It is the reminder the S0 projection read for THIS request, so the
     // prompt and the answer recorded at commit name the same fact.
-    if notebook_tool_offered && state.pending_reminder.is_some() {
+    if offered.notebook && state.pending_reminder.is_some() {
         prompt.text.push_str("\n\n");
         prompt
             .text
@@ -2770,11 +2791,30 @@ pub(super) fn build_system_prompt(
     awareness: &[String],
     obligations: &[PendingObligation],
 ) -> String {
+    build_system_prompt_with_tools(state, awareness, obligations, true)
+}
+
+#[cfg(test)]
+pub(super) fn build_system_prompt_with_tools(
+    state: &SubjectLoopState,
+    awareness: &[String],
+    obligations: &[PendingObligation],
+    semantic_wait_offered: bool,
+) -> String {
     let mut prompt = stable_system_prompt(state);
-    let notebook_tool_offered = crate::native_output::catalog(state)
+    let notebook = crate::native_output::catalog(state)
         .map(|tools| has_notebook_tool(&tools))
         .unwrap_or(false);
-    append_step_context(state, awareness, obligations, notebook_tool_offered, &mut prompt);
+    append_step_context(
+        state,
+        awareness,
+        obligations,
+        OfferedStepTools {
+            semantic_wait: semantic_wait_offered,
+            notebook,
+        },
+        &mut prompt,
+    );
     prompt.text
 }
 

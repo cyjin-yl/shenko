@@ -15,7 +15,7 @@ use shenko_types::{error::ShenkoError, ids::EntityId, object::Digest, task::Task
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
 use crate::cognition_hooks::{CognitionDecisions, resolve_cognition};
 use crate::loop_runner::{
-    SubjectLoopState, SystemPrompt, append_step_context, has_notebook_tool,
+    OfferedStepTools, SubjectLoopState, SystemPrompt, append_step_context,
     scoped_rejected_input_limit,
     stable_system_prompt_with_frame,
 };
@@ -3428,11 +3428,12 @@ fn prepare_context_inner(
         shenko_store::subject_state::OBLIGATION_FRONTIER_ITEMS)?;
     let obligation_frontier_digest = frontier.digest()?;
     let offered_tools = crate::native_output::catalog(state)?;
-    let notebook_tool_offered = has_notebook_tool(&offered_tools);
+    let offered = OfferedStepTools::from_offered(&offered_tools);
     // The once-per-window reminder is READ here and answered by the commit of
     // the request that carries it. Reading it twice is idempotent; do not read
     // or spend it on a step that does not actually offer `context.notebook`.
-    state.pending_reminder = notebook_tool_offered
+    state.pending_reminder = offered
+        .notebook
         .then(|| state.context_registry.pending_rollover_reminder())
         .flatten();
     let stable = stable_system_prompt_with_frame(
@@ -3444,7 +3445,7 @@ fn prepare_context_inner(
     let mut prompt = SystemPrompt::default();
     prompt.text.push_str("[这一轮的现场情况]");
     prompt.finish_section("本轮运行记录", "shenko-subject · context_projection");
-    append_step_context(state, &awareness, &[], notebook_tool_offered, &mut prompt);
+    append_step_context(state, &awareness, &[], offered, &mut prompt);
     // About its own time, so only when nothing new came in: next to a group
     // conversation the same words read as a push to join it.
     if recovered.is_empty() && let Some(text) = state.recent_rounds.text(chrono::Utc::now()) {
