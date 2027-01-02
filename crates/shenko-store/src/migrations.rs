@@ -4,7 +4,11 @@ use rusqlite::{Connection, OptionalExtension};
 
 // Only these exact, non-unique access paths are local to the reader. SQLite
 // removes IF NOT EXISTS when it records their SQL in sqlite_schema.
-pub(crate) const LOCAL_SEEKS: [&str; 12] = [
+pub(crate) const LOCAL_SEEKS: [&str; 16] = [
+    "operations_uuid_op_hex ON operations(CASE WHEN json_valid(data) THEN replace(replace(replace(replace(lower(json_extract(data,'$.operation_id')),'urn:uuid:',''),'-',''),'{',''),'}','') END)",
+    "operations_task_hex_key ON operations(CASE WHEN json_valid(data) THEN replace(replace(replace(replace(lower(json_extract(data,'$.task_id')),'urn:uuid:',''),'-',''),'{',''),'}','') END, CASE WHEN json_valid(data) THEN json_extract(data,'$.logical_key') END)",
+    "attempts_uuid_att_hex ON attempts(CASE WHEN json_valid(data) THEN replace(replace(replace(replace(lower(json_extract(data,'$.attempt_id')),'urn:uuid:',''),'-',''),'{',''),'}','') END)",
+    "attempts_uuid_op_hex ON attempts(CASE WHEN json_valid(data) THEN replace(replace(replace(replace(lower(json_extract(data,'$.operation_id')),'urn:uuid:',''),'-',''),'{',''),'}','') END)",
     "inbox_authority_bound ON inbox_events(agent_id,event_id)
         WHERE source IS 'commit-authority' AND json_extract(data,'$.payload.kind') IS 'authority.bound'",
     "operations_unresolved ON operations(json_extract(data,'$.contract_ref.plugin_id'),
