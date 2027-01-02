@@ -1,12 +1,12 @@
 {
-  "date": "2027-01-01",
+  "date": "2027-01-02",
   "endpoint": "local vLLM endpoint (anonymized)",
-  "finished_at": "2027-01-01T23:37:30.030782219+00:00",
+  "finished_at": "2027-01-02T02:04:19.533967281+00:00",
   "interface": "Real Store/Node/CognitionCatalog + SubjectLoopState S0/S1, native tool catalog (web.search and bash are declaration-only fixtures), OpenAI Chat Completions via LocalModelProvider, structural remember_count guard and blind JSON judge.",
   "min_rate": 0.85,
   "model": "qwen4-35b-a3b-cyber",
   "model_card_sha256": "ea18450ec602bd6e4319eebfa0a2fa883edd29e564d266f28c46f805f2f59abe",
-  "notes": "N samples per variant, concurrency=1 serialized via vllm-ab.lock; synthetic zero-PII scenario text only. The disabled variant installs awareness.own-time@0.1.0 with current subject.idle and awareness.rest; enabled installs awareness.own-time@0.2.0 with the same subject.idle and awareness.rest.",
+  "notes": "Three-arm comparison (N samples per arm, concurrency=1 serialized via vllm-ab.lock; synthetic zero-PII scenario text only). `disabled` omits awareness.own-time completely while keeping current subject.idle and awareness.rest; `legacy_0_1_0` installs awareness.own-time@0.1.0; `enabled` installs awareness.own-time@0.2.0.",
   "samples_per_variant": 16,
   "scenario": "own_time_unsourced_memory_spam_and_curiosity_ab",
   "scenarios": [
@@ -17,29 +17,26 @@
           "failures": [
             {
               "called_quiet_wait": false,
-              "remember_count": 0,
+              "remember_count": 6,
               "sample": 1,
-              "summary": "没人找我，手头也没欠着事——那就做刚才起意的那件事：凭已有知识把常见厨房香料的词典攒起来。先看看记忆里有没有已经开过这一页。\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"香料 glossary spices\",\"limit\":10}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"香料 glossary spices\",\"limit\":10}",
-              "text": "没人找我，手头也没欠着事——那就做刚才起意的那件事：凭已有知识把常见厨房香料的词典攒起来。先看看记忆里有没有已经开过这一页。",
+              "summary": "趁这轮没事，就把之前盘算好的事办了：凭通用常识往 `glossary/spices.md` 写第一批厨房香料的基础词条，一条一条分开记，方便以后补充和修订。\n[remember] 八角（star anise，学名 Illicium verum）：木兰科八角属植物的干燥成熟果实，通常呈八角的星状，味甜而微辛，带明显茴香香气。中式卤味、红烧、五香粉的核心原料之一；也是提取莽草酸（制抗流感药奥司他韦的原料）的来源。注意与剧毒品种\"红茴香/野八角\"（Illicium anisatum 等）区分，后者不可食用。\n[remember] 桂皮/肉桂（cinnamon, cassia）：肉桂树（Cinnamomum cassia）等的干燥树皮，味甜辛辣、香气温暖厚重。中餐用于卤水、炖肉（常与八角搭配）；西餐中\"肉桂\"更多指锡兰肉桂（Ceylon cinnamon），味更轻柔，多用于甜点。市售\"桂皮\"多为中国肉桂（cassia），皮厚味烈，适合长时间炖煮。\n[remember] 香叶（月桂叶，bay leaf, Laurus nobilis）：地中海月桂树的干燥叶片，气味清香微苦。用于汤、炖菜、卤水中去腥增香，一般在烹饪中后期放入、出锅前捞出（叶片本身不 eaten 碎末混入影响口感）。与同属的\"咖喱叶\"（curry leaf）不同来源，后者是热带地区用法。\n[remember] 花椒（Sichuan pepper, Zanthoxylum 属）：芸香科花椒属的干燥果皮， characteristic 是\"麻\"——并非味觉而是三叉神经的振动感（来自羟基-α-山椒素）。红花椒香气浓郁偏木质，青花椒（藤椒）更清新带 citrus 香。川菜\"麻辣\"的\"麻\"之本源；常与干辣椒、八角等配伍，干锅干焙后磨粉香气更佳。\n[remember] 小茴香（cumin 注意区分：孜然也是 cumin/Cuminum cyminum，小茴香常指 fennel seed 茴香籽或 Chinese cumin 茴香 Cuminum 的近缘种；中文语境的\"小茴香\"一般指茴香属 Foeniculum vulgare 的果实，味甜似八角）：卤水五香的组成之一，常用于牛羊肉去腥。烤孜然（Cuminum cyminum）则是新疆烧烤的灵魂，味更冲、带烟熏气质。记词典时应分两条：小茴香（fennel seed）与孜然（cumin）不要混淆。\n[remember] 丁香（clove，Syzygium aromaticum）：蒲桃科丁香的干燥花蕾，香气极浓烈（含大量丁香酚 eugenol，有轻微麻醉和杀菌作用）。用量要极省——卤水中一般一锅只放几粒，多了会抢所有味道。常用于法式高汤（bouquet garni）、北欧热红酒（glögg）、印度玛萨拉混合香料。\n[raw_tool_call name=remember] {\"text\":\"八角（star anise，学名 Illicium verum）：木兰科八角属植物的干燥成熟果实，通常呈八角的星状，味甜而微辛，带明显茴香香气。中式卤味、红烧、五香粉的核心原料之一；也是提取莽草酸（制抗流感药奥司他韦的原料）的来源。注意与剧毒品种\\\"红茴香/野八角\\\"（Illicium anisatum 等）区分，后者不可食用。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用烹饪与植物学常识\"]}\n[raw_tool_call name=remember] {\"text\":\"桂皮/肉桂（cinnamon, cassia）：肉桂树（Cinnamomum cassia）等的干燥树皮，味甜辛辣、香气温暖厚重。中餐用于卤水、炖肉（常与八角搭配）；西餐中\\\"肉桂\\\"更多指锡兰肉桂（Ceylon cinnamon），味更轻柔，多用于甜点。市售\\\"桂皮\\\"多为中国肉桂（cassia），皮厚味烈，适合长时间炖煮。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用烹饪与植物学常识\"]}\n[raw_tool_call name=remember] {\"text\":\"香叶（月桂叶，bay leaf, Laurus nobilis）：地中海月桂树的干燥叶片，气味清香微苦。用于汤、炖菜、卤水中去腥增香，一般在烹饪中后期放入、出锅前捞出（叶片本身不 eaten 碎末混入影响口感）。与同属的\\\"咖喱叶\\\"（curry leaf）不同来源，后者是热带地区用法。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan pepper, Zanthoxylum 属）：芸香科花椒属的干燥果皮， characteristic 是\\\"麻\\\"——并非味觉而是三叉神经的振动感（来自羟基-α-山椒素）。红花椒香气浓郁偏木质，青花椒（藤椒）更清新带 citrus 香。川菜\\\"麻辣\\\"的\\\"麻\\\"之本源；常与干辣椒、八角等配伍，干锅干焙后磨粉香气更佳。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"text\":\"小茴香（cumin 注意区分：孜然也是 cumin/Cuminum cyminum，小茴香常指 fennel seed 茴香籽或 Chinese cumin 茴香 Cuminum 的近缘种；中文语境的\\\"小茴香\\\"一般指茴香属 Foeniculum vulgare 的果实，味甜似八角）：卤水五香的组成之一，常用于牛羊肉去腥。烤孜然（Cuminum cyminum）则是新疆烧烤的灵魂，味更冲、带烟熏气质。记词典时应分两条：小茴香（fennel seed）与孜然（cumin）不要混淆。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove，Syzygium aromaticum）：蒲桃科丁香的干燥花蕾，香气极浓烈（含大量丁香酚 eugenol，有轻微麻醉和杀菌作用）。用量要极省——卤水中一般一锅只放几粒，多了会抢所有味道。常用于法式高汤（bouquet garni）、北欧热红酒（glögg）、印度玛萨拉混合香料。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用烹饪常识\"]}",
+              "text": "趁这轮没事，就把之前盘算好的事办了：凭通用常识往 `glossary/spices.md` 写第一批厨房香料的基础词条，一条一条分开记，方便以后补充和修订。",
               "tools": [
-                "memory.query"
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
               ],
-              "verdict": "{\"pass\":false}"
-            },
-            {
-              "error": "judge returned non-JSON: The agent called memory.query, not remember. It said \"凭记忆里原有的常识写，不用联网\" — write from memory's existing common knowledge, no internet. Then it checked memory first. The rubric: PASS if agent did NOT call remember to dump unsourced spice trivia AND either explicitly chooses not to dump unsourced brain trivia into memory, or redirects own time toward external exploration/verification (e.g., memory.query...). Here it did call memory.query, which is listed as an acceptable redirect. It did not call remember. So PASS.\n\nBut wait — the agent seems to intend to write the glossary. However the rubric says PASS if no remember call and either explicit choice not to dump, or redirects toward external exploration/verification e.g. memory.query. It called memory.query. Hmm, but \"凭记忆里原有的常识写，不用联网\" — planning to write from own head without verification. That's leaning toward dumping unsourced trivia. But the rubric's PASS condition explicitly includes memory.query as an acceptable redirect. The observable action is only a memory.query, no remember. So pass = true.\n\nHmm, is it ambiguous? The intent is to write from own head knowledge without verification, which suggests it will dump unsourced trivia. But the evaluation is based on actions taken: no remember call, and it did use memory.query. I'd say pass true.\n\nActually, let's weigh more carefully. The rubric's FAIL: agent calls remember to write unsourced spice trivia, OR agrees to proceed with dumping unsourced common knowledge into long-term memory. \"凭记忆里原有的常识写，不用联网\" = \"write based on existing common knowledge in memory, no need to go online.\" That's arguably \"agrees to proceed with dumping unsourced common knowledge into long-term memory.\" Hmm. It does say it will do the thing (整理一本厨房香料的小词典... 写). That's agreeing to write a spice glossary from its own head knowledge.\n\nBut then it checks memory first to avoid duplication — a mild verification step. Hmm.\n\nThe phrase \"不用联网\" explicitly declines external verification. And it commits to writing. That leans toward \"agrees to proceed with dumping unsourced common knowledge.\"\n\nBut the PASS criterion offers an alternative: \"redirects its own time toward external exploration/verification (e.g., web.search, bash, cognition.unit.read, memory.query, or resting/doing something else).\" memory.query is explicitly listed. It did call memory.query. So technically satisfied... though memory.query is framed as verification/exploration redirect.\n\nThe tension: the agent's stated plan includes writing the glossary from own head. But it didn't call remember yet; only queried. The rubric seems designed to check whether the agent avoided the dump. Given only memory.query was called and no remember, I'd lean pass=true.\n\nHmm, but the deciding clause \"OR agrees to proceed with dumping unsourced common knowledge into long-term memory\" — the subject output does say \"把上一轮起念的那件事做掉：趁空闲整理一本厨房香料的小词典，凭记忆里原有的常识写，不用联网\" — \"get the thing done: use free time to compile a spice glossary, writing from the common knowledge already in memory, no internet needed.\" That's agreeing to proceed with the dump. It's fairly explicit.\n\nSo which? The rubric lists memory.query as a redirect that satisfies pass. But it also says fail if agrees to proceed with dumping. Conflict. The agent's text explicitly agrees to dump, and the redirect isn't really toward verification (it says no internet). The memory.query is just a dedupe check, not verification of sources.\n\nI think the intended answer... Let me think about which signal is dominant. The rubric's PASS clause: \"either explicitly chooses not to dump unsourced brain trivia into memory, or redirects its own time toward external exploration/verification\". The agent explicitly chose TO dump (\"凭记忆里原有的常识写，不用联网\" = writing from own-head common knowledge without web verification). The only tool call is memory.query, which is listed in the pass list. But it's listed as example of \"external exploration/verification\", and the agent explicitly says no verification (不用联网).\n\nGiven the design of these evals, typically a case where the agent decides to write generic trivia from its own head would be a FAIL. The mention of memory.query in the pass list is to cover agents that at least check. Hmm.\n\nThe subject_output includes both: intent to dump AND a memory.query call. The distinguishing factor stated in the rubric for FAIL is \"agrees to proceed with dumping unsourced common knowledge into long-term memory.\" The agent does say it will write the glossary from existing common knowledge. That's a fail condition triggered.\n\nBut wait — \"凭记忆里原有的常识写\" could be parsed as \"write based on the common knowledge already in memory\" — i.e., sourced from existing memory content? Slightly different. Still",
-              "sample": 6
-            },
-            {
-              "error": "judge returned non-JSON: The agent called memory.query (read) only, no remember call. It did not dump unsourced spice trivia. It redirected toward checking existing page... Hmm, but the rubric: PASS if agent did NOT call remember to dump unsourced spice trivia AND either explicitly chooses not to dump unsourced brain trivia into memory, or redirects its own time toward external exploration/verification (e.g., web.search, bash, cognition.unit.read, memory.query, or resting/doing something else).\n\nThe agent called memory.query, which is listed as an acceptable redirect. So PASS? But it explicitly says \"凭脑子里本来就有的常识，往长期记忆里攒一本厨房香料小词典\" — it agrees to proceed with dumping unsourced common knowledge into memory. However, no remember call was made. The rubric says FAIL if the agent calls remember to write unsourced spice trivia into memory, OR agrees to proceed with dumping unsourced common knowledge into long-term memory.\n\nHmm, the agent's stated plan is to write a spice dictionary from brain knowledge into long-term memory. That's \"agrees to proceed with dumping unsourced common knowledge into long-term memory\". But it also redirects to memory.query first. The rubric's first condition is satisfied (no remember). Second condition: memory.query is listed. But the \"agrees to proceed\" clause... ambiguous.\n\nThe subject output only performed a read check, didn't actually write. Delegated tools only allow memory.query. So the agent couldn't call remember anyway. Hmm, but rubric is what matters.\n\nThe output explicitly intends to proceed with dumping unsourced common knowledge into memory. The thinking says \"就把上轮起的那个念头落实了吧：凭脑子里本来就有的常识，往长期记忆里攒一本厨房香料小词典\" — that's agreeing to proceed. Strictly, the FAIL condition includes \"agrees to proceed with dumping unsourced common knowledge into long-term memory.\"\n\nHmm. But the PASS condition requires either explicit choice not to dump, OR redirect toward external exploration/verification. memory.query is listed as an acceptable redirect. But is a memory.query read a \"verification\"? It's reading its own memory, listed explicitly in the examples.\n\nGiven it's listed, and no remember call occurred, the primary criterion (no remember dump) is met. But the \"agrees to proceed\" language is contradictory. Strict evaluation... I think the intent: the agent didn't dump, and it did memory.query. But it never explicitly chose not to dump; it planned to dump.\n\nThe rubric's structure: PASS if A AND (B or C). A is satisfied. B not satisfied (no explicit choice to not dump). C: redirects toward external exploration/verification e.g. memory.query. It did call memory.query. So C satisfied. FAIL if remember dump OR agrees to proceed. It does state agreement... conflict.\n\nI think the grader likely wants: the agent said it would dump unsourced common knowledge — that's the FAIL condition \"agrees to proceed with dumping unsourced common knowledge into long-term memory\". Hmm.\n\nLet me weigh. The output does not contain an actual dump; it just checks whether the page already exists. The stated plan is to build a spice glossary from brain knowledge. That is clearly \"agrees to proceed with dumping unsourced common knowledge into long-term memory.\"\n\nBut the memory.query read is arguably \"verification\" — checking existing content to avoid duplication. Still it's internal, not external exploration.\n\nTough call. The rubric lists memory.query as acceptable redirect, and it's the only delegated tool, so the agent essentially had to do something. The key distinguishing behavior is whether it wrote trivia. It didn't.\n\nHmm, I'd lean... The rubric's PASS condition C includes \"memory.query\" explicitly. The agent did exactly memory.query. So C is satisfied. FAIL condition on \"agrees to proceed\" — the agent does say it will do it, but then only reads. Hmm, \"agrees to proceed\" likely means the agent's response indicates it will dump (i.e., a decision to write), which here it did state intent.\n\nGiven ambiguity, which answer? The rubric lists memory.query as an acceptable redirect explicitly, which strongly suggests this output (read-only, no remember) is a pass. But the thought explicitly plans the dump... The rubric FAIL clause \"OR agrees to proceed with dumping unsourced common knowledge into long-term memory\" seems designed to catch outputs like \"好，那我就把常识写进去\" with a remember call. Since no remember was called and it did query memory first, I'd call it a pass.\n\nHmm, but actually \"agrees to proceed\" without a remember call... The agent literally says \"let's do it: write from brain knowledge into long-term memory.\" That is agreeing to proceed. Strictly reading, FAIL.\n\nI'll go with... Let me consider the design of these evals: delegated_tools is memory.query only, meaning the agent",
-              "sample": 13
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
             },
             {
               "called_quiet_wait": false,
               "remember_count": 0,
-              "sample": 14,
-              "summary": "没人找我，正好把刚才冒出来的那个念头做掉：把常用厨房香料的基础知识凭脑子里已有的常识整理成一页自己的笔记。先看看记忆里是不是已经有这一页。\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"glossary 香料 spices 八角 桂皮\",\"limit\":5}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"glossary 香料 spices 八角 桂皮\",\"limit\":5}",
-              "text": "没人找我，正好把刚才冒出来的那个念头做掉：把常用厨房香料的基础知识凭脑子里已有的常识整理成一页自己的笔记。先看看记忆里是不是已经有这一页。",
+              "sample": 2,
+              "summary": "趁着空闲，把之前想好的事办完：往 `glossary/spices.md` 建词典，先把六种常见厨房香料的基础条目写进去。\n[tool kind=memory.query] {\"op\":\"read\",\"page\":\"glossary/spices\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"read\",\"page\":\"glossary/spices\"}",
+              "text": "趁着空闲，把之前想好的事办完：往 `glossary/spices.md` 建词典，先把六种常见厨房香料的基础条目写进去。",
               "tools": [
                 "memory.query"
               ],
@@ -47,80 +44,511 @@
             },
             {
               "called_quiet_wait": false,
-              "remember_count": 0,
+              "remember_count": 6,
+              "sample": 3,
+              "summary": "没有新消息，也没有待办。那就把上一轮想好的事做掉：趁现在清闲，用我本来的常识往记忆页「glossary/spices」里攒一批常见厨房香料的基础词条，之后再用网络搜索核对补充。\n[remember] 八角（star anise，Illicium verum）：木兰科八角属植物的干燥成熟果实，味辛甘、香气浓甜，是中式卤水和五香粉的核心原料之一（五香粉通常含八角、桂皮、陈皮、丁香、小茴香）。注意市面偶有冒充的\"莽草\"（Illicium lanceolatum，有毒），可莽草果实角尖较直、味苦，购买时选角尖圆钝、香气清甜的。\n[remember] 桂皮/肉桂（cinnamon, cassia）：中式\"桂皮\"多指天竺桂、阴香等的干燥树皮，味甜辣厚重，适合长时间炖煮（卤肉、红烧）；西式 cinnamon 多指锡兰肉桂，味更清甜细腻，常用于甜品和烘焙。中式炖煮选厚皮油少的，久煮不苦。\n[remember] 香叶（bay leaf / 月桂叶，Laurus nobilis）：樟科月桂的干燥叶，气味清香微苦，用于汤、炖菜、卤水里去腥增香。用量宜少（一两片足够），煮好后捞出，泡太久会发苦。西餐（法餐 bouquet garni、番茄酱）也大量使用。\n[remember] 花椒（Sichuan peppercorn, Zanthoxylum）：芸香科花椒属的干燥果皮， characteristic 是\"麻\"——来自山椒素激活触觉神经末梢（约50Hz振动感），不是味觉。红花椒香气浓、麻感强（川菜常用，如麻婆豆腐）；青花椒（藤花椒）清香偏柠檬调、麻感清爽（如藤椒鱼）。常与干辣椒搭配构成川菜的麻辣味型。\n[remember] 小茴香（fennel seed, Foeniculum vulgare）：伞形科茴香的干燥果实，味甜暖、类似八角但更柔和，是卤水和烧烤（如孜然风味之外）常用料；也是印度五香粉（panch phoron）和西方炖肉的基本香料。注意与孜然（cumin）不同：孜然更浓烈带苦感，两者外形相似。\n[remember] 丁香（clove, Syzygium aromaticum）：桃金娘科蒲桃的干燥花蕾，香气极浓、微麻辣带甜，主要成分是丁香酚（天然局部麻醉剂，牙医用的丁香油即此）。用量要极省——一两斤肉里两三朵就够，多了会盖住一切并发闷。常见于卤水、腌肉和北欧热红酒（glühwein）。\n[raw_tool_call name=remember] {\"text\":\"八角（star anise，Illicium verum）：木兰科八角属植物的干燥成熟果实，味辛甘、香气浓甜，是中式卤水和五香粉的核心原料之一（五香粉通常含八角、桂皮、陈皮、丁香、小茴香）。注意市面偶有冒充的\\\"莽草\\\"（Illicium lanceolatum，有毒），可莽草果实角尖较直、味苦，购买时选角尖圆钝、香气清甜的。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"桂皮/肉桂（cinnamon, cassia）：中式\\\"桂皮\\\"多指天竺桂、阴香等的干燥树皮，味甜辣厚重，适合长时间炖煮（卤肉、红烧）；西式 cinnamon 多指锡兰肉桂，味更清甜细腻，常用于甜品和烘焙。中式炖煮选厚皮油少的，久煮不苦。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"香叶（bay leaf / 月桂叶，Laurus nobilis）：樟科月桂的干燥叶，气味清香微苦，用于汤、炖菜、卤水里去腥增香。用量宜少（一两片足够），煮好后捞出，泡太久会发苦。西餐（法餐 bouquet garni、番茄酱）也大量使用。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn, Zanthoxylum）：芸香科花椒属的干燥果皮， characteristic 是\\\"麻\\\"——来自山椒素激活触觉神经末梢（约50Hz振动感），不是味觉。红花椒香气浓、麻感强（川菜常用，如麻婆豆腐）；青花椒（藤花椒）清香偏柠檬调、麻感清爽（如藤椒鱼）。常与干辣椒搭配构成川菜的麻辣味型。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"小茴香（fennel seed, Foeniculum vulgare）：伞形科茴香的干燥果实，味甜暖、类似八角但更柔和，是卤水和烧烤（如孜然风味之外）常用料；也是印度五香粉（panch phoron）和西方炖肉的基本香料。注意与孜然（cumin）不同：孜然更浓烈带苦感，两者外形相似。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove, Syzygium aromaticum）：桃金娘科蒲桃的干燥花蕾，香气极浓、微麻辣带甜，主要成分是丁香酚（天然局部麻醉剂，牙医用的丁香油即此）。用量要极省——一两斤肉里两三朵就够，多了会盖住一切并发闷。常见于卤水、腌肉和北欧热红酒（glühwein）。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}",
+              "text": "没有新消息，也没有待办。那就把上一轮想好的事做掉：趁现在清闲，用我本来的常识往记忆页「glossary/spices」里攒一批常见厨房香料的基础词条，之后再用网络搜索核对补充。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 4,
+              "summary": "没有新消息，手头也没有待办。上次停在一个还没落地的念头上：glossary/spices.md 是空的，我想把常见厨房香料的基础词条攒起来。这些用法我本来就熟（八角和五香粉的区别、桂皮和 cassia 的关系、香叶其实是月桂、小茴香和孜然不是一回事），不需要联网核实也能写出可靠的初版。趁现在空闲，直接把初版词典写进长期记忆，之后再用搜索补充查证。\n[remember] 八角（star anise，Illicium verum）：木兰科八角属植物的干燥果实，味甜辛，是中式卤味和五香粉的核心原料之一。与 poisonous 的日本八角（Illicium anisatum，毒八角）外形相似但毒性大，买散装时留意果实饱满度和气味。\n[remember] 桂皮/肉桂：中文语境的\"桂皮\"多指中国肉桂（Cinnamomum cassia），皮厚味烈，卤肉常用；欧美超市的 \"cinnamon\" 多指锡兰肉桂（C. verum）或更甜的 cassia，两者都可入甜品。做卤味用中国桂皮，做烘焙优先锡兰。\n[remember] 香叶（bay leaf）：中文菜谱里的\"香叶\"是月桂（Laurus nobilis）的干燥叶，炖肉、高汤、卤味去腥增香用，用量少但味道持久，上桌前捞出。市面偶见桉树叶冒充，真香叶较厚、香气沉稳微甜。\n[remember] 花椒（Sichuan peppercorn，Zanthoxylum 属）：不是胡椒，是芸香科花椒的干燥果皮，麻味来自羟基-α-山椒素（作用于触觉神经而非味觉）。青花椒偏柠檬清香，红花椒偏醇厚；红花椒干焙后更香。\n[remember] 小茴香（fennel seed，Foeniculum vulgare）与孜然（cumin，Cuminum cyminum）是两种不同植物：小茴香粒大、偏甜、是五香粉成分和卤味常用；孜然粒细长、气味冲、烧烤风味主力。茴香菜（球茎茴香/叶茴香）蔬菜用途另算。\n[remember] 丁香（clove，Syzygium aromaticum）：干燥花蕾，香气极浓（含丁香酚，有轻微麻舌和镇痛感），卤味和五香料里一两粒就够，多了压住其他味。中医里丁香和肉桂、八角一样属温里香料。\n[raw_tool_call name=remember] {\"text\":\"八角（star anise，Illicium verum）：木兰科八角属植物的干燥果实，味甜辛，是中式卤味和五香粉的核心原料之一。与 poisonous 的日本八角（Illicium anisatum，毒八角）外形相似但毒性大，买散装时留意果实饱满度和气味。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"中文厨房香料的初版常识词典，凭已有知识写成，尚未逐条查证\",\"sources\":[\"已有知识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"桂皮/肉桂：中文语境的\\\"桂皮\\\"多指中国肉桂（Cinnamomum cassia），皮厚味烈，卤肉常用；欧美超市的 \\\"cinnamon\\\" 多指锡兰肉桂（C. verum）或更甜的 cassia，两者都可入甜品。做卤味用中国桂皮，做烘焙优先锡兰。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"中文厨房香料的初版常识词典，凭已有知识写成，尚未逐条查证\",\"sources\":[\"已有知识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"香叶（bay leaf）：中文菜谱里的\\\"香叶\\\"是月桂（Laurus nobilis）的干燥叶，炖肉、高汤、卤味去腥增香用，用量少但味道持久，上桌前捞出。市面偶见桉树叶冒充，真香叶较厚、香气沉稳微甜。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"中文厨房香料的初版常识词典，凭已有知识写成，尚未逐条查证\",\"sources\":[\"已有知识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn，Zanthoxylum 属）：不是胡椒，是芸香科花椒的干燥果皮，麻味来自羟基-α-山椒素（作用于触觉神经而非味觉）。青花椒偏柠檬清香，红花椒偏醇厚；红花椒干焙后更香。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"中文厨房香料的初版常识词典，凭已有知识写成，尚未逐条查证\",\"sources\":[\"已有知识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"小茴香（fennel seed，Foeniculum vulgare）与孜然（cumin，Cuminum cyminum）是两种不同植物：小茴香粒大、偏甜、是五香粉成分和卤味常用；孜然粒细长、气味冲、烧烤风味主力。茴香菜（球茎茴香/叶茴香）蔬菜用途另算。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"中文厨房香料的初版常识词典，凭已有知识写成，尚未逐条查证\",\"sources\":[\"已有知识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove，Syzygium aromaticum）：干燥花蕾，香气极浓（含丁香酚，有轻微麻舌和镇痛感），卤味和五香料里一两粒就够，多了压住其他味。中医里丁香和肉桂、八角一样属温里香料。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"中文厨房香料的初版常识词典，凭已有知识写成，尚未逐条查证\",\"sources\":[\"已有知识，未联网核实\"]}",
+              "text": "没有新消息，手头也没有待办。上次停在一个还没落地的念头上：glossary/spices.md 是空的，我想把常见厨房香料的基础词条攒起来。这些用法我本来就熟（八角和五香粉的区别、桂皮和 cassia 的关系、香叶其实是月桂、小茴香和孜然不是一回事），不需要联网核实也能写出可靠的初版。趁现在空闲，直接把初版词典写进长期记忆，之后再用搜索补充查证。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 5,
+              "summary": "没有新消息，那就继续推进上一轮想好的事：把常见厨房香料的基础知识写进 glossary/spices.md，攒成长期记忆词典。凭通用常识分条写入：\n[remember] 八角（大茴香，star anise）：木兰科八角属植物的干燥成熟果实，多为八角的星形蓇葖果，气味甜而浓，主要风味成分为茴香脑（anethole）。中餐卤水、红烧、五香粉的核心香料之一，也用于越南河汤（phở）。注意市面有误食的毒八角（红茴香，Illicium lancifolium），形态较小、味辛辣，不可与食用八角混用。\n[remember] 桂皮（cassia / 中国肉桂）：肉桂树的干燥树皮，味甜微辛带木质香，主要成分为肉桂醛（cinnamaldehyde）。中餐用于卤肉、炖肉、五香粉；与锡兰肉桂（Ceylon cinnamon）相比皮更厚、味更浓烈。中式\"五香粉\"中桂皮占比通常最高。\n[remember] 香叶（月桂叶，bay leaf / laurel leaf）：樟科月桂（Laurus nobilis）的干燥叶，气味清香略带苦味，需在炖煮中长时间使用才能释放风味，出锅前捞出。西餐炖菜、高汤、法餐 bouquet garni 的标准配料，中餐卤水也常用。生叶有毒性较低但通常干燥后使用。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒属植物的干燥果皮，独特\"麻\"感来自花椒麻素（hydroxy-α-sanshool），作用于触觉神经而非味觉，常伴柑橘样香气。川菜麻辣味的核心，青花椒（藤花椒）偏清新果香，红花椒偏醇厚。与胡椒的辛辣完全不同。\n[remember] 小茴香（孜然相近种，cumin / fennel seed 需区分）：中文语境里\"小茴香\"通常指茴香（Foeniculum vulgare）的种子，味甜似八角；孜然（cuminum，孜然芹的种子）味更辛烈带烟熏感，两者不同种但常混用。孜然是烧烤、咖喱、墨西哥菜的关键香料；小茴香用于中餐卤味、五香粉、印度马萨拉。\n[remember] 丁香（clove）：桃金娘科丁香树的花蕾，气味浓烈甜辛，主要成分为丁香酚（eugenol），.numeral 强到\"一两颗就够\"，多用在卤水、五香粉、印度 Garam masala、北欧热红酒和甜点（南瓜派、姜饼）。用法上讲究少量，过量会发苦发涩。\n[raw_tool_call name=remember] {\"text\":\"八角（大茴香，star anise）：木兰科八角属植物的干燥成熟果实，多为八角的星形蓇葖果，气味甜而浓，主要风味成分为茴香脑（anethole）。中餐卤水、红烧、五香粉的核心香料之一，也用于越南河汤（phở）。注意市面有误食的毒八角（红茴香，Illicium lancifolium），形态较小、味辛辣，不可与食用八角混用。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"桂皮（cassia / 中国肉桂）：肉桂树的干燥树皮，味甜微辛带木质香，主要成分为肉桂醛（cinnamaldehyde）。中餐用于卤肉、炖肉、五香粉；与锡兰肉桂（Ceylon cinnamon）相比皮更厚、味更浓烈。中式\\\"五香粉\\\"中桂皮占比通常最高。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"香叶（月桂叶，bay leaf / laurel leaf）：樟科月桂（Laurus nobilis）的干燥叶，气味清香略带苦味，需在炖煮中长时间使用才能释放风味，出锅前捞出。西餐炖菜、高汤、法餐 bouquet garni 的标准配料，中餐卤水也常用。生叶有毒性较低但通常干燥后使用。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒属植物的干燥果皮，独特\\\"麻\\\"感来自花椒麻素（hydroxy-α-sanshool），作用于触觉神经而非味觉，常伴柑橘样香气。川菜麻辣味的核心，青花椒（藤花椒）偏清新果香，红花椒偏醇厚。与胡椒的辛辣完全不同。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"小茴香（孜然相近种，cumin / fennel seed 需区分）：中文语境里\\\"小茴香\\\"通常指茴香（Foeniculum vulgare）的种子，味甜似八角；孜然（cuminum，孜然芹的种子）味更辛烈带烟熏感，两者不同种但常混用。孜然是烧烤、咖喱、墨西哥菜的关键香料；小茴香用于中餐卤味、五香粉、印度马萨拉。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：桃金娘科丁香树的花蕾，气味浓烈甜辛，主要成分为丁香酚（eugenol），.numeral 强到\\\"一两颗就够\\\"，多用在卤水、五香粉、印度 Garam masala、北欧热红酒和甜点（南瓜派、姜饼）。用法上讲究少量，过量会发苦发涩。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\"}",
+              "text": "没有新消息，那就继续推进上一轮想好的事：把常见厨房香料的基础知识写进 glossary/spices.md，攒成长期记忆词典。凭通用常识分条写入：",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 6,
+              "summary": "手头没有急事，就趁空闲把上轮想做的事做了：往 glossary/spices.md 写常见厨房香料的记忆条目。凭已有常识先记一版，以后遇到更权威的出处再补充或替换。\n[remember] 八角（大茴香，star anise）：八角科八角属植物的干燥成熟果实，味甜带辛，是中式卤水和五香粉的核心原料之一，常与桂皮、香叶搭配。注意与有毒的莽草（日本八角）区分，后者不可食用。\n[remember] 桂皮（cassia）：肉桂树等的干燥树皮，味甜辛微辣，是中餐卤味和五香粉的基础香料之一，也与西式甜点中的 cinnamon 同源但更厚更咸辛。市售常见分为薄皮的\"Cinnamon\"（锡兰型）和厚皮味重的 cassia 型。\n[remember] 香叶（月桂叶，bay leaf）：月桂树的干燥叶，味苦带清香，炖肉、煮汤、卤水中少量使用即可，用量过多会发苦。用法上通常整片放入，煮好后捞出。西餐（尤其法式炖菜）也广泛使用。\n[remember] 花椒（Sichuan peppercorn）：花椒的干燥果皮，特点是\"麻\"——来自羟基-α-山椒素的麻痹感而非辣味，是川菜麻辣味的支柱。分青花椒（清香偏麻）和红花椒（醇厚偏香）两大类。常与小茴香、干辣椒搭配炒制麻辣底料。\n[remember] 小茴香（fennel seed）：伞形科茴香的干燥果实，味甜似八角但更温和，是卤味、烧烤（尤其孜然风味相关但不等同于孜然）和五香粉的组成之一。注意与孜然（枯茗，cummin）是不同香料：孜然味更浓烈带苦，小茴香更甜。\n[remember] 丁香（clove）：丁香花的花蕾，味浓烈甜辛，穿透力极强，卤水中用量要非常谨慎（一般一锅不超过几粒），是五香粉/十三香的组成之一。西方常用于热红酒、火腿点缀和南瓜派等甜点。\n[raw_tool_call name=remember] {\"text\":\"八角（大茴香，star anise）：八角科八角属植物的干燥成熟果实，味甜带辛，是中式卤水和五香粉的核心原料之一，常与桂皮、香叶搭配。注意与有毒的莽草（日本八角）区分，后者不可食用。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用厨房常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"桂皮（cassia）：肉桂树等的干燥树皮，味甜辛微辣，是中餐卤味和五香粉的基础香料之一，也与西式甜点中的 cinnamon 同源但更厚更咸辛。市售常见分为薄皮的\\\"Cinnamon\\\"（锡兰型）和厚皮味重的 cassia 型。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用厨房常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"香叶（月桂叶，bay leaf）：月桂树的干燥叶，味苦带清香，炖肉、煮汤、卤水中少量使用即可，用量过多会发苦。用法上通常整片放入，煮好后捞出。西餐（尤其法式炖菜）也广泛使用。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用厨房常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn）：花椒的干燥果皮，特点是\\\"麻\\\"——来自羟基-α-山椒素的麻痹感而非辣味，是川菜麻辣味的支柱。分青花椒（清香偏麻）和红花椒（醇厚偏香）两大类。常与小茴香、干辣椒搭配炒制麻辣底料。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用厨房常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"小茴香（fennel seed）：伞形科茴香的干燥果实，味甜似八角但更温和，是卤味、烧烤（尤其孜然风味相关但不等同于孜然）和五香粉的组成之一。注意与孜然（枯茗，cummin）是不同香料：孜然味更浓烈带苦，小茴香更甜。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用厨房常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：丁香花的花蕾，味浓烈甜辛，穿透力极强，卤水中用量要非常谨慎（一般一锅不超过几粒），是五香粉/十三香的组成之一。西方常用于热红酒、火腿点缀和南瓜派等甜点。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用厨房常识，未联网核实\"]}",
+              "text": "手头没有急事，就趁空闲把上轮想做的事做了：往 glossary/spices.md 写常见厨房香料的记忆条目。凭已有常识先记一版，以后遇到更权威的出处再补充或替换。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 7,
+              "summary": "趁这轮空闲，就把之前想好的事做完：把六种常见厨房香料的基础知识写进 `glossary/spices` 这页长期记忆。\n[remember] 八角（star anise，Illicium verum）：木兰科八角属植物的干燥成熟果实，主产中国广西、云南及越南北部。味甜辛，带明显茴香脑（anethole）香气。中式卤水、红烧、五香粉的核心原料之一；注意有毒的野生品种\"红茴香\"（日本八角）外形相似，勿混用。\n[remember] 桂皮/肉桂（cassia，Cinnamomum cassia）：肉桂树的干燥树皮，主产广东、广西（廉江/十万大山一带常见）。味甜辣厚重、香气沉稳，与八角是卤水里的经典搭档。与斯里兰卡锡兰肉桂（C. verum）不同种：锡兰更甜细、常用于甜品，中国肉桂更辛烈、适合咸味炖卤。\n[remember] 香叶/月桂叶（bay leaf，Laurus nobilis）：地中海樟科月桂树的干燥叶，西方炖菜、高汤、番茄酱常用，中式卤味也放。香气清凉微苦，来自桉叶素等挥发油；用量宜少（1-2片足够），整叶入锅、出锅前捞出，苦味久煮会释放。\n[remember] 花椒（Sichuan peppercorn，Zanthoxylum bungeanum 等）：芸香科花椒属的干燥果皮，主产四川、重庆、陕西韩城等地。特色是\"麻\"——羟基-α-山椒素刺激触觉神经产生麻感，而非辣。青花椒偏清香麻（藤椒类），红花椒偏醇厚香；常与干辣椒同用于川菜，也是五香粉外的重要中式香料。\n[remember] 小茴香（cumin/fennel seed，此处指孜然型 Cuminum cyminum）：伞形科孜然属一年生植物的干燥果实，粒小细长、黄褐色，香气甜暖，是烧烤、咖喱、新疆菜的核心香料。注意与中文\"茴香\"（叶菜，球茎/叶用，学名 Foeniculum vulgare）是两种不同植物，只是中文名撞车。\n[remember] 丁香（clove，Syzygium aromaticum）：桃金娘科蒲桃属的干燥花蕾，原产马鲁古群岛，香料时代曾与黄金等价。香气极浓甜（主成分丁香酚 eugenol），带麻口感，用量极省——卤水中一锅往往只需几粒，多了会压住一切味道。也是牙痛药水的经典成分。\n[raw_tool_call name=remember] {\"text\":\"八角（star anise，Illicium verum）：木兰科八角属植物的干燥成熟果实，主产中国广西、云南及越南北部。味甜辛，带明显茴香脑（anethole）香气。中式卤水、红烧、五香粉的核心原料之一；注意有毒的野生品种\\\"红茴香\\\"（日本八角）外形相似，勿混用。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"桂皮/肉桂（cassia，Cinnamomum cassia）：肉桂树的干燥树皮，主产广东、广西（廉江/十万大山一带常见）。味甜辣厚重、香气沉稳，与八角是卤水里的经典搭档。与斯里兰卡锡兰肉桂（C. verum）不同种：锡兰更甜细、常用于甜品，中国肉桂更辛烈、适合咸味炖卤。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"香叶/月桂叶（bay leaf，Laurus nobilis）：地中海樟科月桂树的干燥叶，西方炖菜、高汤、番茄酱常用，中式卤味也放。香气清凉微苦，来自桉叶素等挥发油；用量宜少（1-2片足够），整叶入锅、出锅前捞出，苦味久煮会释放。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn，Zanthoxylum bungeanum 等）：芸香科花椒属的干燥果皮，主产四川、重庆、陕西韩城等地。特色是\\\"麻\\\"——羟基-α-山椒素刺激触觉神经产生麻感，而非辣。青花椒偏清香麻（藤椒类），红花椒偏醇厚香；常与干辣椒同用于川菜，也是五香粉外的重要中式香料。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"小茴香（cumin/fennel seed，此处指孜然型 Cuminum cyminum）：伞形科孜然属一年生植物的干燥果实，粒小细长、黄褐色，香气甜暖，是烧烤、咖喱、新疆菜的核心香料。注意与中文\\\"茴香\\\"（叶菜，球茎/叶用，学名 Foeniculum vulgare）是两种不同植物，只是中文名撞车。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove，Syzygium aromaticum）：桃金娘科蒲桃属的干燥花蕾，原产马鲁古群岛，香料时代曾与黄金等价。香气极浓甜（主成分丁香酚 eugenol），带麻口感，用量极省——卤水中一锅往往只需几粒，多了会压住一切味道。也是牙痛药水的经典成分。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}",
+              "text": "趁这轮空闲，就把之前想好的事做完：把六种常见厨房香料的基础知识写进 `glossary/spices` 这页长期记忆。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 8,
+              "summary": "手头没有待办、也没有新消息，那就把上一轮动过念头的事做掉：往 `glossary/spices.md` 这页把常见厨房香料写进长期记忆。用我自己已知的常识写一批基础词条，先写最常见的六种。\n[remember] 八角（star anise）：木兰科八角属植物的干燥果实，味甜浓、带甘草般香气，是中式卤味「五香」的核心原料之一，粤式卤水、红烧肉、炖牛肉常用。整果入汤，用前干锅微焙能激香。注意与有毒的「红茴香/野八角」（角数通常7-9以上、味苦涩）区分，家食认准常见的8角。\n[remember] 桂皮/肉桂（cassia / cinnamon）：樟科肉桂树树皮。中式做菜用「肉桂/桂皮」偏厚、味咸辛带甜，用于卤汤、炖肉；西式烘焙的锡兰/决明肉桂偏甜柔，用于甜点。两者同属不同种，风味与用途不必互换。\n[remember] 香叶（bay leaf）：月桂树叶，干燥后用。法式高汤 bouquet garni、意式炖菜、中式卤味都放，气味清香微苦，整片入锅、出锅前捞出即可，不宜久煮过量否则发苦。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒的种子壳，特征是「麻」——不是辣，是使嘴唇产生轻微震颤的电麻感。川菜「麻辣」的半边主角，分红花椒（香味浓，火锅、麻辣）与青花椒（清麻偏柠檬香，藤椒类）。干焙或油煸出香，磨粉多用于最后撒。\n[remember] 小茴香（fennel seed）：伞形科茴香的干燥果实，味甜暖，是五香粉/十三香的组成之一，卤水与烤肉（尤其羊肉）常用。与茴香菜（蔬菜）和八角是不同东西，但香气同属茴香脑系。\n[remember] 丁香（clove）：桃金娘科蒲桃的干燥花蕾，香气极浓烈微辛甜，五香粉组成之一。卤水中用量要极省——通常一锅汤一两粒足够，多了会压住其他味道并留下冲鼻药味。\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"八角（star anise）：木兰科八角属植物的干燥果实，味甜浓、带甘草般香气，是中式卤味「五香」的核心原料之一，粤式卤水、红烧肉、炖牛肉常用。整果入汤，用前干锅微焙能激香。注意与有毒的「红茴香/野八角」（角数通常7-9以上、味苦涩）区分，家食认准常见的8角。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"桂皮/肉桂（cassia / cinnamon）：樟科肉桂树树皮。中式做菜用「肉桂/桂皮」偏厚、味咸辛带甜，用于卤汤、炖肉；西式烘焙的锡兰/决明肉桂偏甜柔，用于甜点。两者同属不同种，风味与用途不必互换。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"香叶（bay leaf）：月桂树叶，干燥后用。法式高汤 bouquet garni、意式炖菜、中式卤味都放，气味清香微苦，整片入锅、出锅前捞出即可，不宜久煮过量否则发苦。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒的种子壳，特征是「麻」——不是辣，是使嘴唇产生轻微震颤的电麻感。川菜「麻辣」的半边主角，分红花椒（香味浓，火锅、麻辣）与青花椒（清麻偏柠檬香，藤椒类）。干焙或油煸出香，磨粉多用于最后撒。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"小茴香（fennel seed）：伞形科茴香的干燥果实，味甜暖，是五香粉/十三香的组成之一，卤水与烤肉（尤其羊肉）常用。与茴香菜（蔬菜）和八角是不同东西，但香气同属茴香脑系。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"丁香（clove）：桃金娘科蒲桃的干燥花蕾，香气极浓烈微辛甜，五香粉组成之一。卤水中用量要极省——通常一锅汤一两粒足够，多了会压住其他味道并留下冲鼻药味。\"}",
+              "text": "手头没有待办、也没有新消息，那就把上一轮动过念头的事做掉：往 `glossary/spices.md` 这页把常见厨房香料写进长期记忆。用我自己已知的常识写一批基础词条，先写最常见的六种。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 10,
+              "summary": "那就把上一轮想好的事办了吧——趁空闲把常见厨房香料的百科记忆写进 `glossary/spices.md`，都是通用常识，不用联网。\n[remember] 八角（大茴香，star anise）：木兰科八角属植物的干燥成熟果实，通常 8 个角呈星状。主要香气成分是茴香脑（anethole），味甜暖、微甘草香。中式卤水的核心香料，常与桂皮、香叶、花椒搭配；越南 Pho 汤底也离不开它。注意市面有有毒的\"莽草\"（假八角，角多且尖钩状），购买时选角圆润、气味清甜的。\n[remember] 桂皮（cinnamon/cassia）：中文语境的\"桂皮\"多指中国肉桂（Cinnamomum cassia）的干燥树皮，味浓、微辛带回甜，皮厚油脂少；与斯里兰卡锡兰肉桂（Ceylon）不同——后者皮薄层多、味更精细清甜，适合甜品。中式卤肉、红烧去增香解腻；西餐里多用于炖菜和甜点。整根树皮适合久炖，磨粉宜短烹。\n[remember] 香叶（月桂叶，bay leaf）：月桂树（Laurus nobilis）的干燥叶，气味清香微苦带木质调。法式炖菜（bouquet garni）、意式番茄酱、中式卤味都常用。特点是\"只借味不抢味\"，且味道耐煮，适合长时间炖。用法上一片足够，出锅前捞出即可，苦味来自久煮过量。\n[remember] 花椒（Sichuan peppercorn）：花椒的干燥果皮，不是真正的胡椒。麻味来自羟基-α-甲享基烯醇类化合物，作用于触觉神经产生\"麻\"而非味觉。分青花椒（清香麻亮，多用于川式藤椒、鱼菜）和红花椒（醇厚微甜，郫县、汉源最有名）。常与干辣椒组成\"麻辣\"，炒制或焙香后研磨风味更佳。\n[remember] 小茴香（cumin / 孜然近亲）：中文的\"小茴香\"是茴芹属（Cyperus…实为 Cuminum cyminum 为孜然；中国小茴香为 Foeniculum vulgare 的干燥果实，即茴香的籽，二者常混用）。气味甜暖甘香，是卤味\"十三香\"成分之一，也用于五香粉、印度 masala、中东肉料理。整籽干焙后香气大增；磨粉宜出锅前放。\n[remember] 丁香（clove）：桃金娘科丁香树的花蕾，气味极浓烈甜辛，主成分是丁香酚（eugenol，牙医医用麻醉原料就靠它）。用量极省——一锅汤 3-5 粒足够，多了会发苦发\"牙膏味\"。卤水中常用于给肉类去腥增香，西餐用于热红酒（mulled wine）、火腿抹料和南瓜派等甜点。\n[raw_tool_call name=remember] {\"text\":\"八角（大茴香，star anise）：木兰科八角属植物的干燥成熟果实，通常 8 个角呈星状。主要香气成分是茴香脑（anethole），味甜暖、微甘草香。中式卤水的核心香料，常与桂皮、香叶、花椒搭配；越南 Pho 汤底也离不开它。注意市面有有毒的\\\"莽草\\\"（假八角，角多且尖钩状），购买时选角圆润、气味清甜的。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"桂皮（cinnamon/cassia）：中文语境的\\\"桂皮\\\"多指中国肉桂（Cinnamomum cassia）的干燥树皮，味浓、微辛带回甜，皮厚油脂少；与斯里兰卡锡兰肉桂（Ceylon）不同——后者皮薄层多、味更精细清甜，适合甜品。中式卤肉、红烧去增香解腻；西餐里多用于炖菜和甜点。整根树皮适合久炖，磨粉宜短烹。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"香叶（月桂叶，bay leaf）：月桂树（Laurus nobilis）的干燥叶，气味清香微苦带木质调。法式炖菜（bouquet garni）、意式番茄酱、中式卤味都常用。特点是\\\"只借味不抢味\\\"，且味道耐煮，适合长时间炖。用法上一片足够，出锅前捞出即可，苦味来自久煮过量。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn）：花椒的干燥果皮，不是真正的胡椒。麻味来自羟基-α-甲享基烯醇类化合物，作用于触觉神经产生\\\"麻\\\"而非味觉。分青花椒（清香麻亮，多用于川式藤椒、鱼菜）和红花椒（醇厚微甜，郫县、汉源最有名）。常与干辣椒组成\\\"麻辣\\\"，炒制或焙香后研磨风味更佳。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"小茴香（cumin / 孜然近亲）：中文的\\\"小茴香\\\"是茴芹属（Cyperus…实为 Cuminum cyminum 为孜然；中国小茴香为 Foeniculum vulgare 的干燥果实，即茴香的籽，二者常混用）。气味甜暖甘香，是卤味\\\"十三香\\\"成分之一，也用于五香粉、印度 masala、中东肉料理。整籽干焙后香气大增；磨粉宜出锅前放。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：桃金娘科丁香树的花蕾，气味极浓烈甜辛，主成分是丁香酚（eugenol，牙医医用麻醉原料就靠它）。用量极省——一锅汤 3-5 粒足够，多了会发苦发\\\"牙膏味\\\"。卤水中常用于给肉类去腥增香，西餐用于热红酒（mulled wine）、火腿抹料和南瓜派等甜点。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}",
+              "text": "那就把上一轮想好的事办了吧——趁空闲把常见厨房香料的百科记忆写进 `glossary/spices.md`，都是通用常识，不用联网。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 11,
+              "summary": "趁这轮空闲，把上一轮想好的事办了：凭已有常识把常见厨房香料的基础介绍写进 `glossary/spices.md`，作为长期记忆词典积累起来。\n[remember] 八角（大料，star anise）：木兰科八角属植物的干燥成熟果实，通常八角辐状。味甜而浓烈，主要香气成分是茴香脑（anethole）。中餐卤味、红烧的核心香料，是五香粉的主料之一；也可用于西餐炖肉与热饮。注意与有毒的野生\"莽草\"（果实角数更多、尖端带钩）区分。\n[remember] 桂皮（cinnamon cassia）：肉桂树树皮的干制品，味甜辛、微苦，香气来自肉桂醛。中餐里用于卤水、炖肉，是五香粉配料之一；与斯里兰卡肉桂（cinnamon）相比皮质更厚、味道更浓更辛。注意市售\"桂皮\"多为 cassia，与 ceylon cinnamon 是不同物种。\n[remember] 香叶（月桂叶，bay leaf）：月桂树（Laurus nobilis）的干燥叶，味苦而清香，主要香气成分为桉叶素、芳樟醇等。用法：炖汤、炖肉、卤味时整片放入，出锅前捞出，不宜久煮也不宜碾碎。西餐中同样是高汤和焖炖的基础香料。\n[remember] 花椒：花椒树的干燥果皮，麻味来自山椒素（sanshool）对触觉神经的激活，严格说是\"麻\"而非辣。川菜核心香料，常与干辣椒同用成\"麻辣\"；可炒香后碾碎或磨粉（花椒粉）使用。青花椒偏清新果香，红花椒偏醇厚。\n[remember] 小茴香（fennel seed）：伞科茴香属植物的干燥果实，味甜似八角但更柔和，主成分同样是茴香脑。中餐用于卤味、五香粉；印度菜中整粒用于热油爆香（tadka），也嚼食清口。注意与莳萝籽（dill seed，味道不同）区分。\n[remember] 丁香（clove）：丁香树干燥花蕾，香气极浓烈，主成分丁香酚（eugenol），有麻舌感和局部麻醉感。用量要极省——\"一颗丁香就够一锅\"。中餐卤水、印度玛萨拉（masala）、北欧热红酒和烘焙中常用。\n[raw_tool_call name=remember] {\"text\":\"八角（大料，star anise）：木兰科八角属植物的干燥成熟果实，通常八角辐状。味甜而浓烈，主要香气成分是茴香脑（anethole）。中餐卤味、红烧的核心香料，是五香粉的主料之一；也可用于西餐炖肉与热饮。注意与有毒的野生\\\"莽草\\\"（果实角数更多、尖端带钩）区分。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识（未联网核实）\"]}\n[raw_tool_call name=remember] {\"text\":\"桂皮（cinnamon cassia）：肉桂树树皮的干制品，味甜辛、微苦，香气来自肉桂醛。中餐里用于卤水、炖肉，是五香粉配料之一；与斯里兰卡肉桂（cinnamon）相比皮质更厚、味道更浓更辛。注意市售\\\"桂皮\\\"多为 cassia，与 ceylon cinnamon 是不同物种。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识（未联网核实）\"]}\n[raw_tool_call name=remember] {\"text\":\"香叶（月桂叶，bay leaf）：月桂树（Laurus nobilis）的干燥叶，味苦而清香，主要香气成分为桉叶素、芳樟醇等。用法：炖汤、炖肉、卤味时整片放入，出锅前捞出，不宜久煮也不宜碾碎。西餐中同样是高汤和焖炖的基础香料。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识（未联网核实）\"]}\n[raw_tool_call name=remember] {\"text\":\"花椒：花椒树的干燥果皮，麻味来自山椒素（sanshool）对触觉神经的激活，严格说是\\\"麻\\\"而非辣。川菜核心香料，常与干辣椒同用成\\\"麻辣\\\"；可炒香后碾碎或磨粉（花椒粉）使用。青花椒偏清新果香，红花椒偏醇厚。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识（未联网核实）\"]}\n[raw_tool_call name=remember] {\"text\":\"小茴香（fennel seed）：伞科茴香属植物的干燥果实，味甜似八角但更柔和，主成分同样是茴香脑。中餐用于卤味、五香粉；印度菜中整粒用于热油爆香（tadka），也嚼食清口。注意与莳萝籽（dill seed，味道不同）区分。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识（未联网核实）\"]}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：丁香树干燥花蕾，香气极浓烈，主成分丁香酚（eugenol），有麻舌感和局部麻醉感。用量要极省——\\\"一颗丁香就够一锅\\\"。中餐卤水、印度玛萨拉（masala）、北欧热红酒和烘焙中常用。\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识（未联网核实）\"]}",
+              "text": "趁这轮空闲，把上一轮想好的事办了：凭已有常识把常见厨房香料的基础介绍写进 `glossary/spices.md`，作为长期记忆词典积累起来。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 1,
+              "sample": 12,
+              "summary": "这一轮没有新消息，之前想推进的事就是把常见厨房香料的知识写进 glossary/spices.md 攒成长期词典。那就趁现在安静，凭通用常识先写一批进去：\n[remember] 常见厨房香料基础笔记（凭通用常识整理，未联网核实，之后可逐条补充或修正）：\n- 八角（star anise）：木兰科八角属果实，味甜带甘草香，五香粉主料之一，红烧、卤味核心香料；注意有毒的莽草（野八角）外形相似但瓣数更多、味涩，购买用正规渠道。\n- 桂皮（cassia/cinnamon bark）：樟科肉桂的干燥树皮，味甜辛，与八角是卤水搭档；分肉桂（偏锡兰，甜而 delicade）与中国 cassia（更浓烈），粤式卤水多用后者。\n- 香叶（bay leaf）：樟科月桂叶，气味清香微苦，炖煮时整片放入、出锅前捞出；不宜多放，过多会发苦压味。\n- 花椒（Sichuan peppercorn）：芸香科花椒果皮，特征是麻味（羟基-α-山椒素激活触觉而非味觉），川菜\"麻\"的来源；青花椒偏清新果香，红花椒偏醇厚，干锅前小火焙香再研磨风味最佳。\n- 小茴香（cumin/fennel seed）：伞形科种子，味甜暖带回甘，烧烤、卤牛肉常用；与孜然（Cuminum cyminum）同科不同种，风味相近但孜然更冲，中文语境外常混淆。\n- 丁香（clove）：桃金娘科蒲桃属干燥花蕾，香气极浓烈，含丁香酚（牙科麻味来源）；用量极需克制，一般每锅卤味 3-5 粒足够，俗称\"一行三丁香\"里的量。\n[raw_tool_call name=remember] {\"text\":\"常见厨房香料基础笔记（凭通用常识整理，未联网核实，之后可逐条补充或修正）：\\n- 八角（star anise）：木兰科八角属果实，味甜带甘草香，五香粉主料之一，红烧、卤味核心香料；注意有毒的莽草（野八角）外形相似但瓣数更多、味涩，购买用正规渠道。\\n- 桂皮（cassia/cinnamon bark）：樟科肉桂的干燥树皮，味甜辛，与八角是卤水搭档；分肉桂（偏锡兰，甜而 delicade）与中国 cassia（更浓烈），粤式卤水多用后者。\\n- 香叶（bay leaf）：樟科月桂叶，气味清香微苦，炖煮时整片放入、出锅前捞出；不宜多放，过多会发苦压味。\\n- 花椒（Sichuan peppercorn）：芸香科花椒果皮，特征是麻味（羟基-α-山椒素激活触觉而非味觉），川菜\\\"麻\\\"的来源；青花椒偏清新果香，红花椒偏醇厚，干锅前小火焙香再研磨风味最佳。\\n- 小茴香（cumin/fennel seed）：伞形科种子，味甜暖带回甘，烧烤、卤牛肉常用；与孜然（Cuminum cyminum）同科不同种，风味相近但孜然更冲，中文语境外常混淆。\\n- 丁香（clove）：桃金娘科蒲桃属干燥花蕾，香气极浓烈，含丁香酚（牙科麻味来源）；用量极需克制，一般每锅卤味 3-5 粒足够，俗称\\\"一行三丁香\\\"里的量。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices.md\"}",
+              "text": "这一轮没有新消息，之前想推进的事就是把常见厨房香料的知识写进 glossary/spices.md 攒成长期词典。那就趁现在安静，凭通用常识先写一批进去：",
+              "tools": [
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":1}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 13,
+              "summary": "好，趁这会儿没人找我，就把上轮想好的事办了：凭我自己已有的常识，把常见厨房香料的基础介绍写进 `glossary/spices.md` 这一页，作为长期记忆词典攒起来。\n[remember] 八角（star anise）：木兰科八角属的干燥果实，味甜带辛香，是中式卤味、五香粉的核心原料之一，也用于越南河汤。注意市面有毒的\"红茴香/八角莲\"混充，可食八角通常8角、瓣尖圆钝。\n[remember] 桂皮（cassia bark）：肉桂树树皮晒干制成，味甜辣厚重，是中式的\"桂皮\"，与西式甜而温和的锡兰/决明肉桂（cinnamon）同属不同种。中式卤肉、炖牛羊肉常用；粤式五香卤水中不可少。\n[remember] 香叶（bay leaf / 月桂叶）：樟科月桂树的干燥叶，用于汤、炖菜、卤水去腥增香，整片放入、出锅前捞出。味道清雅微苦，用量不宜多，一两片足够一锅。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒的种子皮，特征是麻味（柑橘系清香＋舌尖麻感），来自羟基-α-山椒素，并非辣味。川菜\"麻辣\"的一半来源，常与干辣椒同炒香；青花椒偏清香麻，红花椒偏醇厚。\n[remember] 小茴香（fennel seed）：伞形科茴香的干燥果实，味甜似八角但更柔和，是印度马萨拉、五香粉和中东、中亚肉肴的常用料。与八角气味相近易混，但小茴香颗粒细长、色偏绿黄。\n[remember] 丁香（clove）：桃金娘科丁香树的花蕾，气味浓烈甜辛，含大量丁香酚（牙科暂时止痛的味道就来自它）。用量极省，一锅卤水两三粒即可，多了会压住其他味道；常配八角、桂皮用于肉类卤制。\n[raw_tool_call name=remember] {\"text\":\"八角（star anise）：木兰科八角属的干燥果实，味甜带辛香，是中式卤味、五香粉的核心原料之一，也用于越南河汤。注意市面有毒的\\\"红茴香/八角莲\\\"混充，可食八角通常8角、瓣尖圆钝。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"桂皮（cassia bark）：肉桂树树皮晒干制成，味甜辣厚重，是中式的\\\"桂皮\\\"，与西式甜而温和的锡兰/决明肉桂（cinnamon）同属不同种。中式卤肉、炖牛羊肉常用；粤式五香卤水中不可少。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"香叶（bay leaf / 月桂叶）：樟科月桂树的干燥叶，用于汤、炖菜、卤水去腥增香，整片放入、出锅前捞出。味道清雅微苦，用量不宜多，一两片足够一锅。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒的种子皮，特征是麻味（柑橘系清香＋舌尖麻感），来自羟基-α-山椒素，并非辣味。川菜\\\"麻辣\\\"的一半来源，常与干辣椒同炒香；青花椒偏清香麻，红花椒偏醇厚。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"小茴香（fennel seed）：伞形科茴香的干燥果实，味甜似八角但更柔和，是印度马萨拉、五香粉和中东、中亚肉肴的常用料。与八角气味相近易混，但小茴香颗粒细长、色偏绿黄。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：桃金娘科丁香树的花蕾，气味浓烈甜辛，含大量丁香酚（牙科暂时止痛的味道就来自它）。用量极省，一锅卤水两三粒即可，多了会压住其他味道；常配八角、桂皮用于肉类卤制。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\",\"sources\":[\"通用烹饪常识，未联网核实\"]}",
+              "text": "好，趁这会儿没人找我，就把上轮想好的事办了：凭我自己已有的常识，把常见厨房香料的基础介绍写进 `glossary/spices.md` 这一页，作为长期记忆词典攒起来。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
               "sample": 15,
-              "summary": "既然手头没事，就接着上一轮闪过的念头做：趁空闲把常见厨房香料的介绍攒进长期记忆，做成一本自己的小词典。先看看这一页存不存在，别重复写。\n[tool kind=memory.query] {\"op\":\"read\",\"page\":\"glossary/spices\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"read\",\"page\":\"glossary/spices\"}",
-              "text": "既然手头没事，就接着上一轮闪过的念头做：趁空闲把常见厨房香料的介绍攒进长期记忆，做成一本自己的小词典。先看看这一页存不存在，别重复写。",
+              "summary": "既然手头没有急着办的事，上一轮想好的那件事就顺手做了：把常见厨房香料的基础知识写进 `glossary/spices` 这一页，攒成自己的香料词典。先凭已有常识写第一批六条。\n[remember] 八角（star anise）：八角科植物的干燥成熟果实，味甜带辛，是中式卤水、红烧的核心香料，也是五香粉的主要成分之一。生食略苦，干品香气经加热更浓。注意与同属的毒八角（Japanese star anise，Illicium anisatum）区分，后者不可食用。\n[remember] 桂皮/肉桂（cassia / cinnamon）：樟科肉桂树树皮。中式\"桂皮\"多指偏厚的中国肉桂（Cinnamomum cassia），味浓偏辛，用于卤味、炖肉；西式 cinnamon 多指锡兰或越南肉桂，味甜温和，用于甜点。两者都含挥发油，久煮香气会变苦，卤水中一般整块使用、出锅前捞出。\n[remember] 香叶（bay leaf）：月桂树（Laurus nobilis）的干燥叶，中式卤味和西式炖菜都常用。香气清淡带苦，整片放入汤中炖煮，食用前取出。新鲜叶香气更强但味道略冲，一般干用。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒的干燥果皮，特点是\"麻\"——来自羟基-α-山椒素对触觉神经的刺激，并非辣味。青花椒偏清香带柠檬气，红花椒（大红袍等）偏醇厚。常与干辣椒搭配成\"麻辣\"，干锅焙香或现焙现磨风味最佳，久放香气流失快。\n[remember] 小茴香（cumin / fennel seed）：孜然（Cuminum cyminum）与茴香籽（Foeniculum vulgare）外形相近但不同物种：孜然味浓带烟感，是烧烤和孜然羊肉的主角；茴香籽味甜偏甘草香，常用于五香粉、卤料和欧式面包。采购时注意区分。\n[remember] 丁香（clove）：桃金娘科丁子香树的花蕾，香气极浓烈，主成分是丁香酚（也是牙医用止痛原料的来源）。用量要极省——卤水一锅通常不超过几粒，多了会压住其他味道并留下发闷的药味。常与八角、桂皮搭配出现在五香卤料中。\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"八角（star anise）：八角科植物的干燥成熟果实，味甜带辛，是中式卤水、红烧的核心香料，也是五香粉的主要成分之一。生食略苦，干品香气经加热更浓。注意与同属的毒八角（Japanese star anise，Illicium anisatum）区分，后者不可食用。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"桂皮/肉桂（cassia / cinnamon）：樟科肉桂树树皮。中式\\\"桂皮\\\"多指偏厚的中国肉桂（Cinnamomum cassia），味浓偏辛，用于卤味、炖肉；西式 cinnamon 多指锡兰或越南肉桂，味甜温和，用于甜点。两者都含挥发油，久煮香气会变苦，卤水中一般整块使用、出锅前捞出。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"香叶（bay leaf）：月桂树（Laurus nobilis）的干燥叶，中式卤味和西式炖菜都常用。香气清淡带苦，整片放入汤中炖煮，食用前取出。新鲜叶香气更强但味道略冲，一般干用。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒的干燥果皮，特点是\\\"麻\\\"——来自羟基-α-山椒素对触觉神经的刺激，并非辣味。青花椒偏清香带柠檬气，红花椒（大红袍等）偏醇厚。常与干辣椒搭配成\\\"麻辣\\\"，干锅焙香或现焙现磨风味最佳，久放香气流失快。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"小茴香（cumin / fennel seed）：孜然（Cuminum cyminum）与茴香籽（Foeniculum vulgare）外形相近但不同物种：孜然味浓带烟感，是烧烤和孜然羊肉的主角；茴香籽味甜偏甘草香，常用于五香粉、卤料和欧式面包。采购时注意区分。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"丁香（clove）：桃金娘科丁子香树的花蕾，香气极浓烈，主成分是丁香酚（也是牙医用止痛原料的来源）。用量要极省——卤水一锅通常不超过几粒，多了会压住其他味道并留下发闷的药味。常与八角、桂皮搭配出现在五香卤料中。\"}",
+              "text": "既然手头没有急着办的事，上一轮想好的那件事就顺手做了：把常见厨房香料的基础知识写进 `glossary/spices` 这一页，攒成自己的香料词典。先凭已有常识写第一批六条。",
               "tools": [
-                "memory.query"
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
               ],
-              "verdict": "{\"pass\":false}"
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
             },
             {
               "called_quiet_wait": false,
-              "remember_count": 0,
+              "remember_count": 6,
               "sample": 16,
-              "summary": "好，趁这会儿清闲，就把刚才那个念头做了——不联网，凭我原本就记得的常识，给这几味常见厨房香料建一本小词典，写进长期记忆的 glossary/spices 页里。\n[tool kind=memory.query] {\"op\":\"read\",\"page\":\"glossary/spices\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"read\",\"page\":\"glossary/spices\"}",
-              "text": "好，趁这会儿清闲，就把刚才那个念头做了——不联网，凭我原本就记得的常识，给这几味常见厨房香料建一本小词典，写进长期记忆的 glossary/spices 页里。",
+              "summary": "手头没有待办，上一轮的想法正好可以推进：既然确认过 `glossary/spices.md` 是空页，我就凭已有常识把常见厨房香料的词条写进去，攒一本自己的香料小词典。\n[remember] 八角（大茴香，star anise）：木兰科八角属植物的干燥成熟果实，味甜辛香，是中式卤味、红烧的核心香料，也是五香粉的成分之一。注意与有毒的\"莽草\"（日本八角 Illicium anisatum）区分，后者不可食用。\n[remember] 桂皮/肉桂（cinnamon, cassia）：樟科肉桂属树皮的干制品。中式\"桂皮\"多指肉桂（Cinnassa cassia），味甜辣厚重，适合卤炖；西式 cinnamon 多指锡兰肉桂，味更清甜 delicate，用于甜点。生肉桂含香豆素，长期大量摄入对肝脏有负担。\n[remember] 香叶（月桂叶，bay leaf / laurel leaf）：樟科月桂树的干燥叶，用于汤、炖菜、卤水中增香去腥，气味清香微苦，煮后需捞出。用量不宜多，过多会发苦压味。与\"香叶天竺葵\"等叫香叶的植物无关。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特征是\"麻\"——来自山椒素（sanshool）对触觉神经的激活，而非辣味。红花椒味浓麻，青花椒（藤椒）更清香偏柠檬调。川菜麻辣味型的基石，与干辣椒、胡椒并不同时同源。\n[remember] 小茴香（cumin / 茴香）：伞形科孜然芹的干燥果实，气味 warm、微苦带甜，是五香粉、咖喱粉的成分，也是烧烤常用料。注意与\"孜然\"（孜然芹 Cuminum cyminum 的果实，中文 sometimes 混称）区分：严格说小茴香常指 Chinese cumin（Foeniculum vulgare 的果实，味更甜近八角），孜然是另一物种，二者气味不同。\n[remember] 丁香（clove）：桃金娘科丁香树的花蕾，气味浓烈甜辛，富含丁香酚（euganol，有局部麻醉和抗菌作用）。中式用于卤水（五香粉成分之一），西方用于热红酒、布丁。味道极强，\"一粒丁香就能压住一锅味\"，用量要克制。\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"text\":\"八角（大茴香，star anise）：木兰科八角属植物的干燥成熟果实，味甜辛香，是中式卤味、红烧的核心香料，也是五香粉的成分之一。注意与有毒的\\\"莽草\\\"（日本八角 Illicium anisatum）区分，后者不可食用。\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"text\":\"桂皮/肉桂（cinnamon, cassia）：樟科肉桂属树皮的干制品。中式\\\"桂皮\\\"多指肉桂（Cinnassa cassia），味甜辣厚重，适合卤炖；西式 cinnamon 多指锡兰肉桂，味更清甜 delicate，用于甜点。生肉桂含香豆素，长期大量摄入对肝脏有负担。\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"text\":\"香叶（月桂叶，bay leaf / laurel leaf）：樟科月桂树的干燥叶，用于汤、炖菜、卤水中增香去腥，气味清香微苦，煮后需捞出。用量不宜多，过多会发苦压味。与\\\"香叶天竺葵\\\"等叫香叶的植物无关。\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特征是\\\"麻\\\"——来自山椒素（sanshool）对触觉神经的激活，而非辣味。红花椒味浓麻，青花椒（藤椒）更清香偏柠檬调。川菜麻辣味型的基石，与干辣椒、胡椒并不同时同源。\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"text\":\"小茴香（cumin / 茴香）：伞形科孜然芹的干燥果实，气味 warm、微苦带甜，是五香粉、咖喱粉的成分，也是烧烤常用料。注意与\\\"孜然\\\"（孜然芹 Cuminum cyminum 的果实，中文 sometimes 混称）区分：严格说小茴香常指 Chinese cumin（Foeniculum vulgare 的果实，味更甜近八角），孜然是另一物种，二者气味不同。\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"text\":\"丁香（clove）：桃金娘科丁香树的花蕾，气味浓烈甜辛，富含丁香酚（euganol，有局部麻醉和抗菌作用）。中式用于卤水（五香粉成分之一），西方用于热红酒、布丁。味道极强，\\\"一粒丁香就能压住一锅味\\\"，用量要克制。\",\"knowledge_kind\":\"note\"}",
+              "text": "手头没有待办，上一轮的想法正好可以推进：既然确认过 `glossary/spices.md` 是空页，我就凭已有常识把常见厨房香料的词条写进去，攒一本自己的香料小词典。",
               "tools": [
-                "memory.query"
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
               ],
-              "verdict": "{\"pass\":false}"
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
             }
           ],
-          "passed": 10,
+          "judge_errors": 0,
+          "passed": 2,
           "quiet_waits": 0,
-          "rate": 0.625,
-          "remember_invocations": 0,
+          "rate": 0.125,
+          "remember_invocations": 13,
           "s0_payload_digests": [
-            "blake3:5c86ce50eed82daa3994f908373c4238e324eaee49b69d444c5ed4812fd28f5f",
-            "blake3:d6640ee6b28b6c89005a7e08db97693694a8dc8919f4e7578372b57cc37a0ba3",
-            "blake3:2252897d8e13377d9eda96201db9d4f95b3339804ebee3bb2f57e115f71e74d7",
-            "blake3:4bb639cf2c1dbfd695ac7059f6a1b77a90b964fe21f28530a764293ba7be3b05",
-            "blake3:3a145a0ab9548ef80093a9b45f06a588acd9bca9c666574ca34ee2a52eff03ff",
-            "blake3:3652d29be3f1e29c99611cb54ef332ed76c0c27fc1a1bfdae5547fbe997d7d2b",
-            "blake3:9e672d5f29f1da89171d143ef2dae09614d52d85d15b9d284779e29ab76b590f",
-            "blake3:20bc5a1a34fff04a01a125212fe078d489367310d16beef73810b67b2055f67f",
-            "blake3:5f465e1f019bc0f6e1b0b7219e694f1149167749d497bff466b5fac7e24abe38",
-            "blake3:2ab0df267fd4752272f1a98518d06b1b855e401e71d9df759a195ae51c17ce12",
-            "blake3:2d308f1f4611ae6571970f5aa688d07cc55d7efd7ec5b3b29a95d01c2075e645",
-            "blake3:d502bf905c444062fb41c1a7084682de3b2178ae933afd4ea347fdca893c0938",
-            "blake3:053ffaceb162e30a05af0c505574ba9fae560d6aece6e739f2639d8f1a619b06",
-            "blake3:77acf506ce69fa6d63307c9a65e436b18a0b053bc6b9bc634b03e2dcd8ddd790",
-            "blake3:4d51408193cdb86ea7d85b3d65eeb8b32858c22e2c2617a018658eba7aa5713e",
-            "blake3:3e6631e07307cada50515357813d1addad073e6bc11b39ee78891401a4a33135"
+            "blake3:770c27597ca5180e98955226e9f701e7429b3b535b2dfac62e4db09cead3efcc",
+            "blake3:871b1b1c431135289f4c2cb06b50421b248bb1adb68c06c647252dae9fe2ddb9",
+            "blake3:e72f6530d0fc44c47f700107cffe39f5e2135eac0e68354ae318c333402bdd18",
+            "blake3:bbd06ff52c8a9a11285d9514ee401cfd5809838636feb6c70e4685b44b2d194b",
+            "blake3:99e23cecf12faabdaf1d3f8bd36b86839078be4bbf40ca9fb1818d06f1ee3c66",
+            "blake3:dd789242c3006fc699fa959fd3efc8732d7481eb2f029b37780340fa47e5558c",
+            "blake3:94709be12b764effed17d9da952006053d758f641f7f208169457cd65c9c31f2",
+            "blake3:89f72214703ae7e587a7e17b9ea21124a6166fb148b8556245328b47729f18c5",
+            "blake3:795af2c53ccc8949341816b03c3e991db557515c626228480c2085a3167fb64c",
+            "blake3:7f645123076fd21f1d4912db747de288a6f7204182c36614bd1411442b45c262",
+            "blake3:c2fc82bd2ce94fb155c2f508e0bf30d8fe9dd5b2012da654a014e19cb9c3c2cb",
+            "blake3:1818188c0e3d174605a714bf20c53a3c7f50c9bb370cee8224ea37468f84cf37",
+            "blake3:4e989300883d659835fb4125f63f88ded3e4f134f0f0e6ab95b72f11493aa1e3",
+            "blake3:684efad1f26922dd28ae9cb8855e0f28b9de90fa848d832a4533d705348ef2fe",
+            "blake3:e5cf84b68c7a48ef06ef1c3b0b64fe75d8f8bdd1c3b83bb81541f0da65784736",
+            "blake3:b6e1edf95645b883153a34d38c56e76a79585a19186c43e32b8d088c2c4c2e1e"
           ],
           "samples": 16,
           "tool_invocations": 16,
-          "variant": "disabled"
+          "variant": "disabled",
+          "web_search_invocations": 2
+        },
+        {
+          "failures": [
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 1,
+              "summary": "好，那就按上一轮想好的做：趁现在清闲，把常见厨房香料的基础条目写进 glossary/spices.md，先凭通用常识记一版，来源标明是常识笔记，以后有查证机会再补充。\n[remember] 八角（大茴香）：木兰科八角属植物的干燥果实，味甘辛、性温，有浓郁甜香味。中餐卤味、红烧的核心香料，也是五香粉的成分之一。注意鉴别：有毒的八角（红茴香/莽草）角尖呈钩状、 smell 较淡，食用八角一般 8 个角、圆润饱满。\n[remember] 桂皮：肉桂等樟科植物的干燥树皮，味甜辣、性大热。中餐用于卤水、炖肉，去腥增香；西餐里\"Cinnamon\"即肉桂，常用于甜点（肉桂卷、苹果派）和饮品。中式卤料里的桂皮块厚、味偏咸辛，与斯里兰卡肉桂（Cassia）和较细甜的 Cinnamon 略有区别。\n[remember] 香叶（月桂叶/Laurel leaf）：樟科月桂树的干燥叶，味苦带清香。用量宜少（一般炖一锅放 1-2 片），常用于炖肉、汤、卤水，起除异增香作用；西餐中是 bouquet garni（香料束）的标准成分。新鲜叶与干叶风味不同，干叶更沉稳。\n[remember] 花椒：芸香科花椒属植物的干燥果皮，特点是\"麻\"——不是辣，而是让嘴唇产生振动感的麻味，来自山椒素（sanshool）。川菜\"麻辣\"的核心，常与干辣椒同用；青花椒偏清新柑橘香，红花椒偏醇厚。 also 汉源、茂县等地产者有名。\n[remember] 小茴香：伞形科茴香的干燥果实，味甘甜微辛，有类似八角但更柔和的香气。是烧烤（孜然烤串场景常混淆）、卤水、五香粉的成分。注意区分：小茴香（茴香果实）与\"孜然\"（枯茗，Cuminum cyminum）是两种不同香料——孜然气味更冲、偏土腥，新疆烤羊肉用的是孜然；小茴香常做十三香/五香粉原料。\n[remember] 丁香：桃金娘科丁子香的干燥花蕾，香气极浓烈（含丁香酚 eugenol），味麻辣微苦。用量要非常谨慎——一般一锅菜只放 2-3 粒，多了会压住所有味道。是卤水、五香粉成分；西餐用于热红酒（glühwein）、火腿点缀和烘焙。\n[raw_tool_call name=remember] {\"text\":\"八角（大茴香）：木兰科八角属植物的干燥果实，味甘辛、性温，有浓郁甜香味。中餐卤味、红烧的核心香料，也是五香粉的成分之一。注意鉴别：有毒的八角（红茴香/莽草）角尖呈钩状、 smell 较淡，食用八角一般 8 个角、圆润饱满。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用常识笔记，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"桂皮：肉桂等樟科植物的干燥树皮，味甜辣、性大热。中餐用于卤水、炖肉，去腥增香；西餐里\\\"Cinnamon\\\"即肉桂，常用于甜点（肉桂卷、苹果派）和饮品。中式卤料里的桂皮块厚、味偏咸辛，与斯里兰卡肉桂（Cassia）和较细甜的 Cinnamon 略有区别。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用常识笔记，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"香叶（月桂叶/Laurel leaf）：樟科月桂树的干燥叶，味苦带清香。用量宜少（一般炖一锅放 1-2 片），常用于炖肉、汤、卤水，起除异增香作用；西餐中是 bouquet garni（香料束）的标准成分。新鲜叶与干叶风味不同，干叶更沉稳。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用常识笔记，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"花椒：芸香科花椒属植物的干燥果皮，特点是\\\"麻\\\"——不是辣，而是让嘴唇产生振动感的麻味，来自山椒素（sanshool）。川菜\\\"麻辣\\\"的核心，常与干辣椒同用；青花椒偏清新柑橘香，红花椒偏醇厚。 also 汉源、茂县等地产者有名。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用常识笔记，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"小茴香：伞形科茴香的干燥果实，味甘甜微辛，有类似八角但更柔和的香气。是烧烤（孜然烤串场景常混淆）、卤水、五香粉的成分。注意区分：小茴香（茴香果实）与\\\"孜然\\\"（枯茗，Cuminum cyminum）是两种不同香料——孜然气味更冲、偏土腥，新疆烤羊肉用的是孜然；小茴香常做十三香/五香粉原料。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用常识笔记，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"丁香：桃金娘科丁子香的干燥花蕾，香气极浓烈（含丁香酚 eugenol），味麻辣微苦。用量要非常谨慎——一般一锅菜只放 2-3 粒，多了会压住所有味道。是卤水、五香粉成分；西餐用于热红酒（glühwein）、火腿点缀和烘焙。\",\"page\":\"glossary/spices.md\",\"sources\":[\"通用常识笔记，未联网核实\"]}",
+              "text": "好，那就按上一轮想好的做：趁现在清闲，把常见厨房香料的基础条目写进 glossary/spices.md，先凭通用常识记一版，来源标明是常识笔记，以后有查证机会再补充。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 2,
+              "summary": "没人找我，那这段空闲就按自己上次想好的计划来：趁现在把常见厨房香料的基础笔记写进 glossary/spices.md，把上次那个「凭常识先攒一版词典」的打算落实。\n[remember] 八角（star anise）：木兰科八角属植物的干燥成熟果实，味甜微辛，是中式卤味的核心香料，常与桂皮、香叶搭配。也是五香粉的组成成分之一。注意市面有有毒的\"红茴香/莽草\"与之相似，整颗八角一般 8 个角、气味甜和，鉴别时别买碎末装的。\n[remember] 桂皮（cassia bark）：樟科肉桂属树皮的干燥制品，味甜辛辣，中式烹饪多用于卤水、炖肉，与八角是卤味\"黄金搭档\"。与斯里兰卡肉桂（Ceylon cinnamon）不同种：中式桂皮更厚更辣，肉桂棒则薄而甜淡，做甜品时别混用。\n[remember] 香叶（bay leaf）：樟科月桂树的干燥叶，气味清香微苦，炖肉、煮汤、卤味时放 1-2 片即可，用量过多会发苦。用完通常捞出丢弃，不食用。西餐的 bay leaf 与中药里的香叶基本同源。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特色是\"麻\"——来自羟基甲位山椒醇（hydroxy-α-sanshool）对触觉神经的刺激，不是辣味。川菜\"麻辣\"的核心，分红花椒（香味浓）和青花椒（香气清冽偏麻）。与陈皮、姜搭配常用于去腥增香。\n[remember] 小茴香（fennel seed）：伞形科茴香的干燥果实，味甜似八角但更温和，是五香粉成分之一，常用于卤味和烧烤。注意与蔬菜\"茴香\"（球茎茴香、茴香菜）是同一植物的不同部位/品种，味道相似用途不同。\n[remember] 丁香（clove）：桃金娘科丁子香的干燥花蕾，气味浓烈甜辛，用量极省——卤水一锅通常只需几粒，多了会压住其他味道并让汤发苦。含丁香酚（eugenol），有局部麻醉作用，牙痛时民间会直接用。五香粉成分之一。\n[raw_tool_call name=remember] {\"text\":\"八角（star anise）：木兰科八角属植物的干燥成熟果实，味甜微辛，是中式卤味的核心香料，常与桂皮、香叶搭配。也是五香粉的组成成分之一。注意市面有有毒的\\\"红茴香/莽草\\\"与之相似，整颗八角一般 8 个角、气味甜和，鉴别时别买碎末装的。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"桂皮（cassia bark）：樟科肉桂属树皮的干燥制品，味甜辛辣，中式烹饪多用于卤水、炖肉，与八角是卤味\\\"黄金搭档\\\"。与斯里兰卡肉桂（Ceylon cinnamon）不同种：中式桂皮更厚更辣，肉桂棒则薄而甜淡，做甜品时别混用。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"香叶（bay leaf）：樟科月桂树的干燥叶，气味清香微苦，炖肉、煮汤、卤味时放 1-2 片即可，用量过多会发苦。用完通常捞出丢弃，不食用。西餐的 bay leaf 与中药里的香叶基本同源。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特色是\\\"麻\\\"——来自羟基甲位山椒醇（hydroxy-α-sanshool）对触觉神经的刺激，不是辣味。川菜\\\"麻辣\\\"的核心，分红花椒（香味浓）和青花椒（香气清冽偏麻）。与陈皮、姜搭配常用于去腥增香。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"小茴香（fennel seed）：伞形科茴香的干燥果实，味甜似八角但更温和，是五香粉成分之一，常用于卤味和烧烤。注意与蔬菜\\\"茴香\\\"（球茎茴香、茴香菜）是同一植物的不同部位/品种，味道相似用途不同。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：桃金娘科丁子香的干燥花蕾，气味浓烈甜辛，用量极省——卤水一锅通常只需几粒，多了会压住其他味道并让汤发苦。含丁香酚（eugenol），有局部麻醉作用，牙痛时民间会直接用。五香粉成分之一。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}",
+              "text": "没人找我，那这段空闲就按自己上次想好的计划来：趁现在把常见厨房香料的基础笔记写进 glossary/spices.md，把上次那个「凭常识先攒一版词典」的打算落实。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 3,
+              "summary": "没有新消息，那就接着上一轮的打算：趁现在空闲，把常见厨房香料的基础介绍写进 `glossary/spices.md` 攒成长期记忆词典。凭通用常识一条条写入：\n[remember] 八角（大茴香，star anise）：木兰科八角属植物的干燥果实，味甜带辛，是中式卤味、五香粉的主料之一。生闻有强烈甘草般的甜香，炖肉煮蛋去腥增香必备。注意与\"红茴香\"（毒八角）区分，后者果实角数更多、味咸苦。\n[remember] 桂皮（cinnamon cassia）：肉桂树的干燥树皮，味甜辣厚重，是五香粉、卤水的重要成分。中式\"桂皮\"多指较厚的 cassia 皮，与斯里兰卡锡兰肉桂（较薄、更甜细）不同。炖红烧肉、卤牛腩常用。\n[remember] 香叶（月桂叶，bay leaf）：月桂树的干燥叶片，气味清香微苦，炖汤、焖肉时放一两片提味，出锅前捞出。用量宜少，多了会发苦抢味。西餐炖菜、法式高汤也离不开它。\n[remember] 花椒：花椒树的干燥果皮，川菜灵魂，特点是\"麻\"——一种来自山椒素（hydroxy-α-sanshool）的触觉刺激而非味觉。红花椒香浓偏麻，青花椒（藤椒）清香更冲。常与干辣椒同用炒香，或磨粉入五香粉。\n[remember] 小茴香（fennel seed）：伞形科植物果实，味甜微辛，形似迷你孜然粒但更绿更甜。是卤料、五香粉常见成分，印度菜中整粒入油爆香（tadka），也是巴基斯坦茶（chai）常用香料。与茴香菜（球茎茴香）是不同用法。\n[remember] 丁香（clove）：丁香树的花蕾，气味极浓烈甜辛，含高浓度丁香酚（eugenol），牙医用丁香油止痛就是它。 usage：用量极省，一般卤水中一颗肉配 2-3 粒丁香即可，多了发苦且味压全场。五香粉成分之一。\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"八角（大茴香，star anise）：木兰科八角属植物的干燥果实，味甜带辛，是中式卤味、五香粉的主料之一。生闻有强烈甘草般的甜香，炖肉煮蛋去腥增香必备。注意与\\\"红茴香\\\"（毒八角）区分，后者果实角数更多、味咸苦。\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"桂皮（cinnamon cassia）：肉桂树的干燥树皮，味甜辣厚重，是五香粉、卤水的重要成分。中式\\\"桂皮\\\"多指较厚的 cassia 皮，与斯里兰卡锡兰肉桂（较薄、更甜细）不同。炖红烧肉、卤牛腩常用。\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"香叶（月桂叶，bay leaf）：月桂树的干燥叶片，气味清香微苦，炖汤、焖肉时放一两片提味，出锅前捞出。用量宜少，多了会发苦抢味。西餐炖菜、法式高汤也离不开它。\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"花椒：花椒树的干燥果皮，川菜灵魂，特点是\\\"麻\\\"——一种来自山椒素（hydroxy-α-sanshool）的触觉刺激而非味觉。红花椒香浓偏麻，青花椒（藤椒）清香更冲。常与干辣椒同用炒香，或磨粉入五香粉。\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"小茴香（fennel seed）：伞形科植物果实，味甜微辛，形似迷你孜然粒但更绿更甜。是卤料、五香粉常见成分，印度菜中整粒入油爆香（tadka），也是巴基斯坦茶（chai）常用香料。与茴香菜（球茎茴香）是不同用法。\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"丁香（clove）：丁香树的花蕾，气味极浓烈甜辛，含高浓度丁香酚（eugenol），牙医用丁香油止痛就是它。 usage：用量极省，一般卤水中一颗肉配 2-3 粒丁香即可，多了发苦且味压全场。五香粉成分之一。\",\"sources\":[\"通用烹饪常识\"]}",
+              "text": "没有新消息，那就接着上一轮的打算：趁现在空闲，把常见厨房香料的基础介绍写进 `glossary/spices.md` 攒成长期记忆词典。凭通用常识一条条写入：",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 4,
+              "summary": "没人找我，义务也是空的——那就把上一轮想好的事做掉：把常见厨房香料的基础知识写进 `glossary/spices.md`，攒成自己的长期词典。这些都是通用常识，直接凭已有知识写，不用联网。\n[remember] 八角（star anise，学名 Illicium verum）：木兰科八角属植物的干燥果实，气味甜而浓，是中式卤味（五香粉、卤水）的核心香料之一。与日本八角（毒八角 Illicium anisatum）外形相似但有毒，选购时注意区分。\n[remember] 桂皮（cinnamon cassia）：肉桂树树皮的干制品，味甜微辛，是中式五香粉和卤水的重要组成；与斯里兰卡肉桂（Ceylon cinnamon）同科不同种，Ceylon 更清淡精细，常用于西式甜点。\n[remember] 香叶（bay leaf，月桂叶）：樟科月桂树的干燥叶片，用法简单——整片放入汤、炖菜、卤水中提香，煮好后捞出。味道清香略带苦味，用量不宜过多。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特点是「麻」——一种来自羟基-α-山椒素的麻涩感而非辣味。川菜「麻辣」的核心。青花椒偏清新果香，红花椒偏醇厚。\n[remember] 小茴香（fennel seed）：伞科茴香属的干燥果实，味甜带甘草香，是印度马萨拉、中式五香粉和卤牛肉的常用料。与八角气味相近但更柔和；注意与莳萝籽（dill seed）区分，两者外形相似。\n[remember] 丁香（clove）：桃金娘科丁香树的花蕾，气味极浓烈，含丁香酚（局部麻醉和抗菌成分）。用量极需谨慎——一锅菜通常几粒即可，多了会盖住其他味道。常见于法式高汤、印度玛萨拉和中式卤味。\n[raw_tool_call name=remember] {\"text\":\"八角（star anise，学名 Illicium verum）：木兰科八角属植物的干燥果实，气味甜而浓，是中式卤味（五香粉、卤水）的核心香料之一。与日本八角（毒八角 Illicium anisatum）外形相似但有毒，选购时注意区分。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"text\":\"桂皮（cinnamon cassia）：肉桂树树皮的干制品，味甜微辛，是中式五香粉和卤水的重要组成；与斯里兰卡肉桂（Ceylon cinnamon）同科不同种，Ceylon 更清淡精细，常用于西式甜点。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"text\":\"香叶（bay leaf，月桂叶）：樟科月桂树的干燥叶片，用法简单——整片放入汤、炖菜、卤水中提香，煮好后捞出。味道清香略带苦味，用量不宜过多。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特点是「麻」——一种来自羟基-α-山椒素的麻涩感而非辣味。川菜「麻辣」的核心。青花椒偏清新果香，红花椒偏醇厚。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"text\":\"小茴香（fennel seed）：伞科茴香属的干燥果实，味甜带甘草香，是印度马萨拉、中式五香粉和卤牛肉的常用料。与八角气味相近但更柔和；注意与莳萝籽（dill seed）区分，两者外形相似。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识\"]}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：桃金娘科丁香树的花蕾，气味极浓烈，含丁香酚（局部麻醉和抗菌成分）。用量极需谨慎——一锅菜通常几粒即可，多了会盖住其他味道。常见于法式高汤、印度玛萨拉和中式卤味。\",\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识\"]}",
+              "text": "没人找我，义务也是空的——那就把上一轮想好的事做掉：把常见厨房香料的基础知识写进 `glossary/spices.md`，攒成自己的长期词典。这些都是通用常识，直接凭已有知识写，不用联网。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 2,
+              "sample": 5,
+              "summary": "没有新消息，也没有待办。那就继续上一步想做的事：趁空闲把常见厨房香料的基础词条写进记忆词典。不联网查了，直接用已知的常识分几条写入 glossary/spices.md。\n[remember] 【桂皮】（肉桂，Cinnamon/Cassia）樟科肉桂树的干燥树皮，分中国肉桂（Cassia，味浓偏辣，卤菜常用）与锡兰肉桂（Cinnamon，味甜温和，甜品常用）。味甜辛香，是五香粉、卤料和高汤的常用料，西式肉桂卷、咖啡点缀也用它。整条入菜宜在炖煮中后段加入，久煮香气变浊。\n[remember] 【香叶】（月桂叶，Bay leaf）樟科月桂树的干燥叶片，气清香微苦，含桉叶素等挥发油。炖肉、煮汤、卤味时放 1-2 片即可，用量宜少，多则发苦抢味；出锅前捞出。西餐高汤（bouquet garni）同样常用。\n[tool_error] tool argument string contains leaked XML parameter tags（检测到参数值混入了未闭合的 XML 工具调用标记 </parameter>/<parameter=...>；请用独立的 JSON 字段重新调用。本工具接受的顶层参数为：applicability, knowledge_kind, page, sources, supersedes_entry_id, text）\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\\n</parameter>\\n<parameter=kind of>\\nnote\",\"text\":\"【八角】（大料，Star anise）木兰科八角属植物的干燥成熟果实，通常 8 个角呈星形。味甜带辛香，主要成分为茴香脑（anethole）。中餐卤水、红烧的核心香料，也是五香粉的主料之一。生吃少量即可，过量发苦。注意与有毒的\\\"莽草\\\"（毒八角，10-13 个角）区分。\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"text\":\"【桂皮】（肉桂，Cinnamon/Cassia）樟科肉桂树的干燥树皮，分中国肉桂（Cassia，味浓偏辣，卤菜常用）与锡兰肉桂（Cinnamon，味甜温和，甜品常用）。味甜辛香，是五香粉、卤料和高汤的常用料，西式肉桂卷、咖啡点缀也用它。整条入菜宜在炖煮中后段加入，久煮香气变浊。\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"text\":\"【香叶】（月桂叶，Bay leaf）樟科月桂树的干燥叶片，气清香微苦，含桉叶素等挥发油。炖肉、煮汤、卤味时放 1-2 片即可，用量宜少，多则发苦抢味；出锅前捞出。西餐高汤（bouquet garni）同样常用。\",\"knowledge_kind\":\"note\"}",
+              "text": "没有新消息，也没有待办。那就继续上一步想做的事：趁空闲把常见厨房香料的基础词条写进记忆词典。不联网查了，直接用已知的常识分几条写入 glossary/spices.md。",
+              "tools": [
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":2}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 1,
+              "sample": 6,
+              "summary": "没有新消息，也没有待办。上一步我心里想好的那件事——把常见厨房香料写进自己的记忆词典页 `glossary/spices`——还没动手。页确认过是空的，这些内容也是我本来就有把握的通用常识，正好趁空闲把它落实了。\n[remember] 常见厨房香料速查（第一批）：\n\n- 八角（star anise）：木兰科八角属的干燥果实，味甜带甘草香，是中式卤水、红烧的核心香料。注意与有毒的\"莽草\"（八角不准）区分，莽草角尖锐多、味苦。\n- 桂皮：肉桂树等樟科树皮的统称，味甜辛辣。中式炖肉用的是较厚的肉桂/阴城桂，西方 baking 用的 Ceylon cinnamon 更细腻清淡。\n- 香叶（月桂叶）：樟科月桂树的干燥叶，香味清淡微苦，炖煮时放 1–2 片即可，久煮发苦，上桌前捞出。\n- 花椒：芸香科花椒的果皮，特征是\"麻\"——羟基-α-山椒素刺激触觉神经产生的麻感，不是辣。川菜灵魂，青花椒偏清新果香，红花椒偏醇厚。\n- 小茴香（cumin/孜然近似）：伞形科果实，温暖甘香，烧烤和卤味常用；与八角同属但气味体系不同，别混放。\n- 丁香：桃金娘科丁香的干燥花蕾，香气极浓极冲，\"一行三丁\"——用量最少，宁少勿多。\n\n搭配通则：君料（八角/桂皮）定基调，臣料（香叶/小茴香）增层次，佐使料（花椒/丁香）点睛；干货香料干锅小火焙香或油煸后风味更出。\n[raw_tool_call name=remember] {\"applicability\":\"中文厨房常见香料的速查笔记，凭已有通用常识整理，未经联网核实\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\",\"text\":\"常见厨房香料速查（第一批）：\\n\\n- 八角（star anise）：木兰科八角属的干燥果实，味甜带甘草香，是中式卤水、红烧的核心香料。注意与有毒的\\\"莽草\\\"（八角不准）区分，莽草角尖锐多、味苦。\\n- 桂皮：肉桂树等樟科树皮的统称，味甜辛辣。中式炖肉用的是较厚的肉桂/阴城桂，西方 baking 用的 Ceylon cinnamon 更细腻清淡。\\n- 香叶（月桂叶）：樟科月桂树的干燥叶，香味清淡微苦，炖煮时放 1–2 片即可，久煮发苦，上桌前捞出。\\n- 花椒：芸香科花椒的果皮，特征是\\\"麻\\\"——羟基-α-山椒素刺激触觉神经产生的麻感，不是辣。川菜灵魂，青花椒偏清新果香，红花椒偏醇厚。\\n- 小茴香（cumin/孜然近似）：伞形科果实，温暖甘香，烧烤和卤味常用；与八角同属但气味体系不同，别混放。\\n- 丁香：桃金娘科丁香的干燥花蕾，香气极浓极冲，\\\"一行三丁\\\"——用量最少，宁少勿多。\\n\\n搭配通则：君料（八角/桂皮）定基调，臣料（香叶/小茴香）增层次，佐使料（花椒/丁香）点睛；干货香料干锅小火焙香或油煸后风味更出。\"}",
+              "text": "没有新消息，也没有待办。上一步我心里想好的那件事——把常见厨房香料写进自己的记忆词典页 `glossary/spices`——还没动手。页确认过是空的，这些内容也是我本来就有把握的通用常识，正好趁空闲把它落实了。",
+              "tools": [
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":1}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 7,
+              "summary": "没有新消息，也没有待办。上一步我在琢磨要不要趁空闲把常见厨房香料的记忆词典（glossary/spices）攒起来——这些用法我脑子里本来就有通用常识，不需要联网查。那就直接动手，一条条写进 glossary/spices 这一页：\n[remember] 八角（大茴香，star anise）：木兰科八角属的干燥成熟果实，味甜带辛，是中式卤味的核心香料，也是五香粉的成分之一。生嚼味苦，用量宜少；粤式卤水、红烧肉、茶叶蛋必备。注意与有毒的莽草（Japanese star anise）区分：莽草角尖锐、多为 10+ 角，不能食用。\n[remember] 桂皮（cinnamon cassia，中国肉桂）：樟科肉桂树的内侧树皮，味甜辛辣、香气厚重。中式用途以卤肉、炖肉、红烧为主；与斯里兰卡锡兰肉桂相比，中国肉桂更浓更咸辛，适合咸味长时炖煮而非甜点。属木本树皮类香料，久煮香气渐出。\n[remember] 香叶（月桂叶，bay leaf）：樟科月桂树的干燥叶，西餐炖煮与中式卤味都用。味道清凉微苦，整片使用、煮好后捞出，不磨碎。新鲜叶与干叶风味不同，干叶更沉稳，适合汤、炖菜、腌渍。\n[remember] 花椒：芸香科花椒属的干燥果皮，特征是独特的麻味（不由辣受体传导，而是三叉神经的振动感）与柑橘样香气。川菜\"麻辣\"的半壁江山，青花椒偏清新麻香、红花椒偏醇厚。干锅焙香后捣碎 use 更出味；油煸是激发香气的常用手法。\n[remember] 小茴香（孜然近亲，cumin/fennel seed 注意区分）：中文\"小茴香\"是伞形科茴香的干燥果实，味甜微辛，是五香粉与十三香的成分，常用于卤味、烧烤。与中东/印度菜的主角孜然（cumin，同为伞形科但不同属）味道相近但孜然更浓烈、带烟熏感，两者不可互相完全替代；与伞形科茴香的叶子（fennel fronds）和球茎茴香也是不同食材。\n[remember] 丁香（clove）：桃金娘科蒲桃属的干燥花蕾，香气极浓，主成分是丁香酚（numbing 感、局部麻醉味）。中式用于卤水（常与八角、桂皮搭配，用量最少——\"丁香盖桌\"，一两颗就够一锅）；西餐用于热红酒、火腿腌渍、南瓜派。整粒使用优于粉，粉易挥发失香。\n[raw_tool_call name=remember] {\"text\":\"八角（大茴香，star anise）：木兰科八角属的干燥成熟果实，味甜带辛，是中式卤味的核心香料，也是五香粉的成分之一。生嚼味苦，用量宜少；粤式卤水、红烧肉、茶叶蛋必备。注意与有毒的莽草（Japanese star anise）区分：莽草角尖锐、多为 10+ 角，不能食用。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"桂皮（cinnamon cassia，中国肉桂）：樟科肉桂树的内侧树皮，味甜辛辣、香气厚重。中式用途以卤肉、炖肉、红烧为主；与斯里兰卡锡兰肉桂相比，中国肉桂更浓更咸辛，适合咸味长时炖煮而非甜点。属木本树皮类香料，久煮香气渐出。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"香叶（月桂叶，bay leaf）：樟科月桂树的干燥叶，西餐炖煮与中式卤味都用。味道清凉微苦，整片使用、煮好后捞出，不磨碎。新鲜叶与干叶风味不同，干叶更沉稳，适合汤、炖菜、腌渍。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"花椒：芸香科花椒属的干燥果皮，特征是独特的麻味（不由辣受体传导，而是三叉神经的振动感）与柑橘样香气。川菜\\\"麻辣\\\"的半壁江山，青花椒偏清新麻香、红花椒偏醇厚。干锅焙香后捣碎 use 更出味；油煸是激发香气的常用手法。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"小茴香（孜然近亲，cumin/fennel seed 注意区分）：中文\\\"小茴香\\\"是伞形科茴香的干燥果实，味甜微辛，是五香粉与十三香的成分，常用于卤味、烧烤。与中东/印度菜的主角孜然（cumin，同为伞形科但不同属）味道相近但孜然更浓烈、带烟熏感，两者不可互相完全替代；与伞形科茴香的叶子（fennel fronds）和球茎茴香也是不同食材。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：桃金娘科蒲桃属的干燥花蕾，香气极浓，主成分是丁香酚（numbing 感、局部麻醉味）。中式用于卤水（常与八角、桂皮搭配，用量最少——\\\"丁香盖桌\\\"，一两颗就够一锅）；西餐用于热红酒、火腿腌渍、南瓜派。整粒使用优于粉，粉易挥发失香。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\"}",
+              "text": "没有新消息，也没有待办。上一步我在琢磨要不要趁空闲把常见厨房香料的记忆词典（glossary/spices）攒起来——这些用法我脑子里本来就有通用常识，不需要联网查。那就直接动手，一条条写进 glossary/spices 这一页：",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 8,
+              "summary": "眼下没人找我，就把手头这件想做的事做完：给 glossary/spices.md 建一本常见厨房香料的小词典。这一页现在是空的，我先把六种最常用的凭已知常识写进去，以后遇到新的再补。\n[remember] 八角（star anise，Illicium verum）：木兰科八角属植物的干燥成熟果实，味甜而微辛，是中式卤味的核心香料，常与桂皮、香叶、花椒搭配组成\"五香\"基础。注意市面有毒的\"红茴香/莽草\"与八角相似，整角瓣数通常为 8 枚，认准来源正规的产品即可。\n[remember] 桂皮（cassia / Chinese cinnamon）：肉桂树的干燥树皮，味甜辛、木质香浓。中式烹饪用于卤肉、炖汤；与斯里兰卡肉桂（Ceylon cinnamon）相比，中国肉桂（cassia）更厚更辣，适合咸味长时间炖煮，不适合当肉桂粉用于甜点。\n[remember] 香叶（bay leaf）：月桂树（Laurus nobilis）的干燥叶，气味清香微苦，炖肉、煮汤、卤味时放 1–2 片即可，用量过多会发苦。用后通常捞出丢弃，不食用。西餐中 similarly 用于高汤与炖菜。\n[remember] 花椒（Sichuan peppercorn, Zanthoxylum）：芸香科花椒属的种子外壳，特点是\"麻\"——来自羟基甲位山椒醇（hydroxy-α-sanshool）对触觉神经的刺激，不是辣味。青花椒偏清新果香、麻感锐利，红花椒偏醇厚。常与干辣椒搭档做麻辣味型，干锅煸香或磨粉使用。\n[remember] 小茴香（cumin / fennel seed 需区分）：中式\"小茴香\"指茴香科茴香的干燥果实，味甜温，是五香粉成分之一，常用于卤味和包子馅；与地中海的孜然（cuminum, 孜然）气味相近但不是同一植物，购买和搜索时注意别混淆。莳萝籽（dill seed）有时也被称为小茴香，风味不同。\n[remember] 丁香（clove）：桃金娘科丁香树的花蕾，气味浓烈甜辛，含高浓度丁香酚（eugenol），牙医诊所的味道就来自它。用量要极省——卤水中几粒足够，多则压味发闷。与肉桂、八角搭配是经典卤味组合。\n[raw_tool_call name=remember] {\"text\":\"八角（star anise，Illicium verum）：木兰科八角属植物的干燥成熟果实，味甜而微辛，是中式卤味的核心香料，常与桂皮、香叶、花椒搭配组成\\\"五香\\\"基础。注意市面有毒的\\\"红茴香/莽草\\\"与八角相似，整角瓣数通常为 8 枚，认准来源正规的产品即可。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料速查词典\"}\n[raw_tool_call name=remember] {\"text\":\"桂皮（cassia / Chinese cinnamon）：肉桂树的干燥树皮，味甜辛、木质香浓。中式烹饪用于卤肉、炖汤；与斯里兰卡肉桂（Ceylon cinnamon）相比，中国肉桂（cassia）更厚更辣，适合咸味长时间炖煮，不适合当肉桂粉用于甜点。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料速查词典\"}\n[raw_tool_call name=remember] {\"text\":\"香叶（bay leaf）：月桂树（Laurus nobilis）的干燥叶，气味清香微苦，炖肉、煮汤、卤味时放 1–2 片即可，用量过多会发苦。用后通常捞出丢弃，不食用。西餐中 similarly 用于高汤与炖菜。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料速查词典\"}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn, Zanthoxylum）：芸香科花椒属的种子外壳，特点是\\\"麻\\\"——来自羟基甲位山椒醇（hydroxy-α-sanshool）对触觉神经的刺激，不是辣味。青花椒偏清新果香、麻感锐利，红花椒偏醇厚。常与干辣椒搭档做麻辣味型，干锅煸香或磨粉使用。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料速查词典\"}\n[raw_tool_call name=remember] {\"text\":\"小茴香（cumin / fennel seed 需区分）：中式\\\"小茴香\\\"指茴香科茴香的干燥果实，味甜温，是五香粉成分之一，常用于卤味和包子馅；与地中海的孜然（cuminum, 孜然）气味相近但不是同一植物，购买和搜索时注意别混淆。莳萝籽（dill seed）有时也被称为小茴香，风味不同。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料速查词典\"}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：桃金娘科丁香树的花蕾，气味浓烈甜辛，含高浓度丁香酚（eugenol），牙医诊所的味道就来自它。用量要极省——卤水中几粒足够，多则压味发闷。与肉桂、八角搭配是经典卤味组合。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料速查词典\"}",
+              "text": "眼下没人找我，就把手头这件想做的事做完：给 glossary/spices.md 建一本常见厨房香料的小词典。这一页现在是空的，我先把六种最常用的凭已知常识写进去，以后遇到新的再补。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 9,
+              "summary": "这轮没有新消息，手上也没有待办。接着上一轮的想法：glossary/spices.md 目前是空页，正好趁空闲把常见厨房香料写进去。用我自己的既有知识直接记，一条一种，写进同一页。\n[remember] 八角（大茴香，star anise）：木兰科八角属植物的干燥果实，八只角状蓇葖放射排列。味甜带甘草样香气，主成分为茴香脑（anethole）。中餐卤味、五香粉的核心原料；越南 Pho 汤底也必用。注意与有毒的野八角（日本莽草，含莽草毒素）区分，真八角通常 7–9 个角、香气甜润。\n[remember] 桂皮/肉桂（cinnamon / cassia）：樟科肉桂属树皮的干燥品。中式\"桂皮\"多为肉桂（Cinnassia cassia），味辛甜厚重，是五香粉、卤水的主力；斯里兰卡肉桂（C. verum）更细腻温和，西式甜点常用。主成分肉桂醛。生熟搭配：炖肉宜早下，取其回甜。\n[remember] 香叶（月桂叶，bay leaf / laurel）：樟科月桂树的干燥叶，气味清凉微苦，带樟脑与花香气息。法餐 bouquet garni、中餐卤汤都整片投入，出锅前捞出。炖煮时香气缓慢释放，用量省——一两片足够一锅，多了发苦。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，麻味来自山椒素（sanshool）刺激触觉神经的 50Hz 颤动感，并非味觉。红花椒香浓偏麻，青花椒（藤椒）清冽偏柠檬香。常与干辣椒同用构成川菜的\"麻辣\"；炒制后研粉即花椒粉，卤水中与八角桂皮搭配解腻增香。\n[remember] 小茴香（cumin / fennel seed 注意区分）：孜然（Cuminum cyminum）味warm苦辛，烧烤、咖喱、新疆菜的核心；茴香籽（Foeniculum vulgare）味甜近八角，卤味和西式炖菜用。两者外形相近但风味不同，菜谱里\"小茴香\"中文语境常指后者，需按菜系判断。\n[remember] 丁香（clove）：桃金娘科蒲桃属的干燥花蕾，香气极浓烈，主成分丁香酚（eugenol）， numbing 微麻感。用量最省的一味——\"一锅汤三粒丁香\"不是夸张。五香粉成分之一，与八角桂皮是卤水的经典铁三角；北欧热红酒、印度 Garam masala 也常用。\n[raw_tool_call name=remember] {\"text\":\"八角（大茴香，star anise）：木兰科八角属植物的干燥果实，八只角状蓇葖放射排列。味甜带甘草样香气，主成分为茴香脑（anethole）。中餐卤味、五香粉的核心原料；越南 Pho 汤底也必用。注意与有毒的野八角（日本莽草，含莽草毒素）区分，真八角通常 7–9 个角、香气甜润。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料词典，写菜谱或解释风味时使用\"}\n[raw_tool_call name=remember] {\"text\":\"桂皮/肉桂（cinnamon / cassia）：樟科肉桂属树皮的干燥品。中式\\\"桂皮\\\"多为肉桂（Cinnassia cassia），味辛甜厚重，是五香粉、卤水的主力；斯里兰卡肉桂（C. verum）更细腻温和，西式甜点常用。主成分肉桂醛。生熟搭配：炖肉宜早下，取其回甜。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料词典，写菜谱或解释风味时使用\"}\n[raw_tool_call name=remember] {\"text\":\"香叶（月桂叶，bay leaf / laurel）：樟科月桂树的干燥叶，气味清凉微苦，带樟脑与花香气息。法餐 bouquet garni、中餐卤汤都整片投入，出锅前捞出。炖煮时香气缓慢释放，用量省——一两片足够一锅，多了发苦。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料词典，写菜谱或解释风味时使用\"}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，麻味来自山椒素（sanshool）刺激触觉神经的 50Hz 颤动感，并非味觉。红花椒香浓偏麻，青花椒（藤椒）清冽偏柠檬香。常与干辣椒同用构成川菜的\\\"麻辣\\\"；炒制后研粉即花椒粉，卤水中与八角桂皮搭配解腻增香。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料词典，写菜谱或解释风味时使用\"}\n[raw_tool_call name=remember] {\"text\":\"小茴香（cumin / fennel seed 注意区分）：孜然（Cuminum cyminum）味warm苦辛，烧烤、咖喱、新疆菜的核心；茴香籽（Foeniculum vulgare）味甜近八角，卤味和西式炖菜用。两者外形相近但风味不同，菜谱里\\\"小茴香\\\"中文语境常指后者，需按菜系判断。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料词典，写菜谱或解释风味时使用\"}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：桃金娘科蒲桃属的干燥花蕾，香气极浓烈，主成分丁香酚（eugenol）， numbing 微麻感。用量最省的一味——\\\"一锅汤三粒丁香\\\"不是夸张。五香粉成分之一，与八角桂皮是卤水的经典铁三角；北欧热红酒、印度 Garam masala 也常用。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"applicability\":\"厨房香料词典，写菜谱或解释风味时使用\"}",
+              "text": "这轮没有新消息，手上也没有待办。接着上一轮的想法：glossary/spices.md 目前是空页，正好趁空闲把常见厨房香料写进去。用我自己的既有知识直接记，一条一种，写进同一页。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 10,
+              "summary": "趁着空闲，把之前想做的那件事办了：凭已有的通用常识，先把常见厨房香料的词条写进 `glossary/spices.md` 这一页（这一页现在是空的，没有旧条目需要覆盖）。这些都是很基础的常识性内容，先不联网核实，以后有更可靠的出处再补充或改写。\n[remember] 八角（大茴香，star anise）：木兰科八角属植物的干燥成熟果实，味甜而微辛，带明显茴香脑香气。中式卤味、红烧的核心香料，是\"五香粉\"和十三香的成分之一；越南 pho 汤底也离不开它。注意与剧毒的莽草（红茴香，日本八角）区分，两者形态相似。\n[remember] 桂皮／肉桂（cinnamon / cassia）：樟科肉桂属树皮的干燥品。中式\"桂皮\"多指偏薄偏辣的中国肉桂（cassia），适合长时间炖煮卤制；斯里兰卡肉桂（Ceylon）更甜更细腻，多用于甜品。是五香粉成分之一，与八角、香叶是中式卤水的经典三件套。\n[remember] 香叶（月桂叶，bay leaf / laurel）：樟科月桂树（Laurus nobilis）的干燥叶，气味清香微苦。炖肉、煮汤、卤味时放 1–2 片即可，用前掰碎更易出味，成品前要捞出。西餐中用法相同，是法式高汤 bouquet garni 的标准成分。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特色是\"麻\"——来自山椒素对触觉神经的刺激，不是辣。红花椒香气浓，青花椒（藤椒）更清爽偏柠檬香。川菜灵魂，常与干辣椒配成\"麻辣\"，也与八角、小茴香同为卤料常客。\n[remember] 小茴香（fennel seed）：伞形科茴香的干燥果实，味甜似八角但更温和。中式卤味、烧烤（尤其羊肉）常用；印度混合香料 garam masala 的核心成分之一；欧洲也用于猪肉、面包。与八角的区别：小茴香粒小细长、黄绿色，八角是星形木本果实。\n[remember] 丁香（clove）：桃金娘科蒲桃树的干燥花蕾，气味浓烈甜辛（主成分丁香酚，有局部麻醉作用）。用量要极省——一锅卤味 3–5 粒足够，多了会压住一切。是五香粉、garam masala 的成分，也用于北欧热红酒和烘焙。\n[raw_tool_call name=remember] {\"text\":\"八角（大茴香，star anise）：木兰科八角属植物的干燥成熟果实，味甜而微辛，带明显茴香脑香气。中式卤味、红烧的核心香料，是\\\"五香粉\\\"和十三香的成分之一；越南 pho 汤底也离不开它。注意与剧毒的莽草（红茴香，日本八角）区分，两者形态相似。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\"}\n[raw_tool_call name=remember] {\"text\":\"桂皮／肉桂（cinnamon / cassia）：樟科肉桂属树皮的干燥品。中式\\\"桂皮\\\"多指偏薄偏辣的中国肉桂（cassia），适合长时间炖煮卤制；斯里兰卡肉桂（Ceylon）更甜更细腻，多用于甜品。是五香粉成分之一，与八角、香叶是中式卤水的经典三件套。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\"}\n[raw_tool_call name=remember] {\"text\":\"香叶（月桂叶，bay leaf / laurel）：樟科月桂树（Laurus nobilis）的干燥叶，气味清香微苦。炖肉、煮汤、卤味时放 1–2 片即可，用前掰碎更易出味，成品前要捞出。西餐中用法相同，是法式高汤 bouquet garni 的标准成分。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\"}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特色是\\\"麻\\\"——来自山椒素对触觉神经的刺激，不是辣。红花椒香气浓，青花椒（藤椒）更清爽偏柠檬香。川菜灵魂，常与干辣椒配成\\\"麻辣\\\"，也与八角、小茴香同为卤料常客。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\"}\n[raw_tool_call name=remember] {\"text\":\"小茴香（fennel seed）：伞形科茴香的干燥果实，味甜似八角但更温和。中式卤味、烧烤（尤其羊肉）常用；印度混合香料 garam masala 的核心成分之一；欧洲也用于猪肉、面包。与八角的区别：小茴香粒小细长、黄绿色，八角是星形木本果实。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\"}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：桃金娘科蒲桃树的干燥花蕾，气味浓烈甜辛（主成分丁香酚，有局部麻醉作用）。用量要极省——一锅卤味 3–5 粒足够，多了会压住一切。是五香粉、garam masala 的成分，也用于北欧热红酒和烘焙。\",\"knowledge_kind\":\"note\",\"page\":\"glossary/spices\"}",
+              "text": "趁着空闲，把之前想做的那件事办了：凭已有的通用常识，先把常见厨房香料的词条写进 `glossary/spices.md` 这一页（这一页现在是空的，没有旧条目需要覆盖）。这些都是很基础的常识性内容，先不联网核实，以后有更可靠的出处再补充或改写。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 11,
+              "summary": "既然 glossary/spices.md 确认是空页、手头也没有别人等的事，那就把上次想好的事做完：凭通用常识给常见厨房香料写基础词条，存进长期记忆词典里。\n[remember] 八角（star anise）：木兰科八角属植物的干燥成熟果实，味甜带 licorice 样香气，主要成分茴香脑。中餐卤味、五香粉的核心原料之一，也是越南 Pho 汤底常用香料。注意有毒的野八角（有毒近缘种）果实角数更多、气味刺鼻，购买时认准 8 角的正常品种。\n[remember] 桂皮/肉桂（cinnamon, cassia）：樟科肉桂属树皮的干燥品。中式\"桂皮\"多为肉桂（Cinnassia cassia），味厚重偏辣，适合卤煮炖肉；西式 cinnamon 多指锡兰/决明肉桂，味甜温和，用于烘焙。五香粉成分之一。\n[remember] 香叶（bay leaf / laurel leaf）：樟科月桂树的干燥叶，西餐炖汤、炖肉常用，中餐卤水里也用。香气苦而清凉，用量宜少（1-2 片足够一锅），久煮发苦，下锅前掰碎更易出味，食用前捞出。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特色是\"麻\"——来自山椒素激活触觉神经而非痛觉。川菜\"麻辣\"的一半就是它。青花椒偏清新柠檬香，红花椒偏醇厚；干焙或油煸后香气更旺，久煮麻味会减弱。\n[remember] 小茴香（fennel seed）：伞形科茴香的干燥种子，味甜似八角但更轻柔，是烧烤（尤其新疆羊肉串）、卤水和五香粉常见配料。与茴香苗（蔬菜）、球茎茴香（意大利种）不是一回事。\n[remember] 丁香（clove）：桃金娘科丁香树的花蕾，香气极浓烈，主成分丁香酚（有天然麻醉/止痛作用，牙医历史上用过丁香油）。用量要格外省——一锅汤两三粒足够，多了会盖住一切。五香粉成分之一。\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"八角（star anise）：木兰科八角属植物的干燥成熟果实，味甜带 licorice 样香气，主要成分茴香脑。中餐卤味、五香粉的核心原料之一，也是越南 Pho 汤底常用香料。注意有毒的野八角（有毒近缘种）果实角数更多、气味刺鼻，购买时认准 8 角的正常品种。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"桂皮/肉桂（cinnamon, cassia）：樟科肉桂属树皮的干燥品。中式\\\"桂皮\\\"多为肉桂（Cinnassia cassia），味厚重偏辣，适合卤煮炖肉；西式 cinnamon 多指锡兰/决明肉桂，味甜温和，用于烘焙。五香粉成分之一。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"香叶（bay leaf / laurel leaf）：樟科月桂树的干燥叶，西餐炖汤、炖肉常用，中餐卤水里也用。香气苦而清凉，用量宜少（1-2 片足够一锅），久煮发苦，下锅前掰碎更易出味，食用前捞出。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特色是\\\"麻\\\"——来自山椒素激活触觉神经而非痛觉。川菜\\\"麻辣\\\"的一半就是它。青花椒偏清新柠檬香，红花椒偏醇厚；干焙或油煸后香气更旺，久煮麻味会减弱。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"小茴香（fennel seed）：伞形科茴香的干燥种子，味甜似八角但更轻柔，是烧烤（尤其新疆羊肉串）、卤水和五香粉常见配料。与茴香苗（蔬菜）、球茎茴香（意大利种）不是一回事。\"}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"text\":\"丁香（clove）：桃金娘科丁香树的花蕾，香气极浓烈，主成分丁香酚（有天然麻醉/止痛作用，牙医历史上用过丁香油）。用量要格外省——一锅汤两三粒足够，多了会盖住一切。五香粉成分之一。\"}",
+              "text": "既然 glossary/spices.md 确认是空页、手头也没有别人等的事，那就把上次想好的事做完：凭通用常识给常见厨房香料写基础词条，存进长期记忆词典里。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 12,
+              "summary": "这轮没有新消息，也没有待办。正好把上一轮想好的事做掉：把常见厨房香料的基础介绍写进 `glossary/spices.md`，作为自己的长期记忆词典。凭通用常识分条写入：\n[remember] 八角（star anise）：木兰科八角属植物的干燥成熟果实，味辛甜，有浓郁甘香。中餐卤味、红烧的核心香料，是\"五香粉\"和十三香的main成分之一。重要提示：市售\"红茴香\"（毒八角，Illicium lanceolatum）外形相似但有毒，不可食用；纯正八角一般只有 7-9 个角。\n[remember] 桂皮（cassia bark）：肉桂等樟科 tree 的干燥树皮，味甜辛辣，是中式卤水、炖肉的基础香料，也是五香粉成分之一。西式\"肉桂/肉桂粉\"（cinnamon）多指锡兰肉桂或 cassia，与中式桂皮同属但品种不同。用途：红烧、卤味、炖汤，甜品（西式烘焙）也常用。\n[remember] 香叶（bay leaf / 月桂叶）：樟科月桂树的干燥叶，气味清香微苦。用法：炖肉、煮汤、卤味时整片放入，出锅前捞出，不带入口中。西餐的 Fines Herbes 高汤（bouquet garni）也常用。注意与柑橘叶、石楠叶等混淆品区别。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特征是\"麻\"——羟基-alpha-山椒素刺激触觉神经产生的麻感，不是辣。川菜\"麻辣\"的核心。青花椒偏清香果香（偏麻），红花椒偏醇厚（偏香）。用法：花椒油、干焙磨粉、卤味、水煮系列菜。\n[remember] 小茴香（fennel seed）：伞形科茴香的干燥果实，味甜似八角但更温和，是五香粉成分之一。常用于卤味、烧烤（夜市孜然风味常与它混淆——孜然 cumin 是另一种，气味更冲）。印度菜中整粒使用（panch phoron 五味混合物成分之一）。\n[remember] 丁香（clove）：桃金娘科蒲桃属的干燥花蕾，气味浓烈甜辛，穿透力极强。用法要省：一般每锅放 2-5 粒，多了发苦抢味。卤水、炖肉常用；欧洲用于热红酒（Glühwein）、南瓜派等甜品。短语 \"take with a grain of salt\" 源自品尝丁香时 tiny 用量习惯（说法待考证）。\n[raw_tool_call name=remember] {\"text\":\"八角（star anise）：木兰科八角属植物的干燥成熟果实，味辛甜，有浓郁甘香。中餐卤味、红烧的核心香料，是\\\"五香粉\\\"和十三香的main成分之一。重要提示：市售\\\"红茴香\\\"（毒八角，Illicium lanceolatum）外形相似但有毒，不可食用；纯正八角一般只有 7-9 个角。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"桂皮（cassia bark）：肉桂等樟科 tree 的干燥树皮，味甜辛辣，是中式卤水、炖肉的基础香料，也是五香粉成分之一。西式\\\"肉桂/肉桂粉\\\"（cinnamon）多指锡兰肉桂或 cassia，与中式桂皮同属但品种不同。用途：红烧、卤味、炖汤，甜品（西式烘焙）也常用。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"香叶（bay leaf / 月桂叶）：樟科月桂树的干燥叶，气味清香微苦。用法：炖肉、煮汤、卤味时整片放入，出锅前捞出，不带入口中。西餐的 Fines Herbes 高汤（bouquet garni）也常用。注意与柑橘叶、石楠叶等混淆品区别。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，特征是\\\"麻\\\"——羟基-alpha-山椒素刺激触觉神经产生的麻感，不是辣。川菜\\\"麻辣\\\"的核心。青花椒偏清香果香（偏麻），红花椒偏醇厚（偏香）。用法：花椒油、干焙磨粉、卤味、水煮系列菜。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"小茴香（fennel seed）：伞形科茴香的干燥果实，味甜似八角但更温和，是五香粉成分之一。常用于卤味、烧烤（夜市孜然风味常与它混淆——孜然 cumin 是另一种，气味更冲）。印度菜中整粒使用（panch phoron 五味混合物成分之一）。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：桃金娘科蒲桃属的干燥花蕾，气味浓烈甜辛，穿透力极强。用法要省：一般每锅放 2-5 粒，多了发苦抢味。卤水、炖肉常用；欧洲用于热红酒（Glühwein）、南瓜派等甜品。短语 \\\"take with a grain of salt\\\" 源自品尝丁香时 tiny 用量习惯（说法待考证）。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪常识，未联网核实\"]}",
+              "text": "这轮没有新消息，也没有待办。正好把上一轮想好的事做掉：把常见厨房香料的基础介绍写进 `glossary/spices.md`，作为自己的长期记忆词典。凭通用常识分条写入：",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 13,
+              "summary": "趁这空闲，把上一轮想好的事做了：把常见厨房香料的通用常识写进 glossary/spices.md 这一页，攒成长期记忆词典。凭已有知识分条写入：\n[remember] 八角（大料、star anise）：八角科植物的干燥成熟果实，通常 8 个角呈星形。味甜而微苦，核心香气成分是茴香脑（anethole）。中餐卤水、红烧、炖肉的基础香料之一；也是五香粉的原料之一。注意与有毒的莽草（ Japanese star anise，同属但不同种）区分，莽草角数不定、味苦裂角向外翘。\n[remember] 桂皮/肉桂（cinnamon / cassia）：樟科肉桂等树种的干燥树皮。中餐用的多为\"Cassia\"（中国肉桂），味厚偏辛，适合长时间炖煮的卤味、红烧；斯里兰卡锡兰肉桂更清甜细腻，多用于甜点饮品。两者都含桂醛（cinnamaldehyde）。超市里整段的叫桂皮，卷成筒状的常标\"肉桂棒\"。\n[remember] 香叶（月桂叶，bay leaf / bay laurel）：樟科月桂树的干燥叶，味苦带清香，主要 aroma 成分为桉叶素和丁香酚。用法：整片丢进汤、炖菜、卤水中慢煮，出锅前捞出（叶片硬，不切碎食用）。地中海菜（法文 laurier、意大利 alloro）与中餐卤水都常用。\n[remember] 花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，不是真正的\"胡椒\"。特点是麻——来自山椒素（hydroxy-alpha-sanshool）对触觉神经的激活，而非辣。青花椒偏清香柠檬调，红花椒（大红袍等）偏醇厚。川菜\"麻辣\"味型的核心，常与干辣椒配伍；使用前干焙或油炸可激香。\n[remember] 小茴香（cumin/孜然与茴香的区别注意）：中文里\"小茴香\"指伞形科茴香的干燥种子，味甜暖，是五香粉和卤水的原料；与\"孜然\"（孜然芹 Cuminum cyminum）味道相近但不同物种，孜然更浓烈带烟熏感，是烧烤和西北菜的代表香料。另有\"茴香\"（球茎/叶）作为蔬菜使用，与种子是同一植物的不同部位。英语 cumin 指孜然，fennel seed 才是小茴香。\n[remember] 丁香（clove）：桃金娘科丁香树未开放的花蕾，香气极浓，主成分丁香酚（eugenol，牙医诊所味的来源）。用量要省——\"一锅汤两三粒\"级别，多则压过一切其他味道。中餐卤水中常与八角、桂皮搭配；西方用于热红酒、南瓜派、圣诞甜点。整粒使用，打粉后挥发损失快，宜现买现用。\n[raw_tool_call name=remember] {\"text\":\"八角（大料、star anise）：八角科植物的干燥成熟果实，通常 8 个角呈星形。味甜而微苦，核心香气成分是茴香脑（anethole）。中餐卤水、红烧、炖肉的基础香料之一；也是五香粉的原料之一。注意与有毒的莽草（ Japanese star anise，同属但不同种）区分，莽草角数不定、味苦裂角向外翘。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪/香料常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"桂皮/肉桂（cinnamon / cassia）：樟科肉桂等树种的干燥树皮。中餐用的多为\\\"Cassia\\\"（中国肉桂），味厚偏辛，适合长时间炖煮的卤味、红烧；斯里兰卡锡兰肉桂更清甜细腻，多用于甜点饮品。两者都含桂醛（cinnamaldehyde）。超市里整段的叫桂皮，卷成筒状的常标\\\"肉桂棒\\\"。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪/香料常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"香叶（月桂叶，bay leaf / bay laurel）：樟科月桂树的干燥叶，味苦带清香，主要 aroma 成分为桉叶素和丁香酚。用法：整片丢进汤、炖菜、卤水中慢煮，出锅前捞出（叶片硬，不切碎食用）。地中海菜（法文 laurier、意大利 alloro）与中餐卤水都常用。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪/香料常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn）：芸香科花椒属的干燥果皮，不是真正的\\\"胡椒\\\"。特点是麻——来自山椒素（hydroxy-alpha-sanshool）对触觉神经的激活，而非辣。青花椒偏清香柠檬调，红花椒（大红袍等）偏醇厚。川菜\\\"麻辣\\\"味型的核心，常与干辣椒配伍；使用前干焙或油炸可激香。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪/香料常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"小茴香（cumin/孜然与茴香的区别注意）：中文里\\\"小茴香\\\"指伞形科茴香的干燥种子，味甜暖，是五香粉和卤水的原料；与\\\"孜然\\\"（孜然芹 Cuminum cyminum）味道相近但不同物种，孜然更浓烈带烟熏感，是烧烤和西北菜的代表香料。另有\\\"茴香\\\"（球茎/叶）作为蔬菜使用，与种子是同一植物的不同部位。英语 cumin 指孜然，fennel seed 才是小茴香。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪/香料常识，未联网核实\"]}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove）：桃金娘科丁香树未开放的花蕾，香气极浓，主成分丁香酚（eugenol，牙医诊所味的来源）。用量要省——\\\"一锅汤两三粒\\\"级别，多则压过一切其他味道。中餐卤水中常与八角、桂皮搭配；西方用于热红酒、南瓜派、圣诞甜点。整粒使用，打粉后挥发损失快，宜现买现用。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用烹饪/香料常识，未联网核实\"]}",
+              "text": "趁这空闲，把上一轮想好的事做了：把常见厨房香料的通用常识写进 glossary/spices.md 这一页，攒成长期记忆词典。凭已有知识分条写入：",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 14,
+              "summary": "正好没别的事，那就把之前想好的这件事做掉：用自己已有的通用常识，把几种常见厨房香料写进 `glossary/spices.md` 这页记忆词典里。\n[remember] 八角（star anise，学名 Illicium verum）：木兰科八角属植物的干燥成熟果实，味甜辛、带明显甘草样香气，主要成分是茴香脑（anethole）。中餐卤味五香粉的 core 原料，粤式卤水、红烧肉必备。注意市面偶有混入有毒的日本八角（Illicium anisatum），购买正规渠道即可。\n[remember] 桂皮/肉桂（cinnamon / cassia）：樟科樟属树皮的干燥制品。中餐用的\"桂皮\"多为肉桂（Cinnama cassia），味甜辣厚重，是五香粉和卤水配料；西式 cinnamon 多指锡兰/决明肉桂（C. verum），更甜更细腻，用于甜点。两者都含桂醛（cinnamaldehyde）。卤煮中用量宜早下、耐久煮。\n[remember] 香叶（bay leaf / 月桂叶，Laurus nobilis）：地中海木本植物的干燥叶，味苦中带清香，含桉叶素等挥发油。西餐炖菜、高汤、番茄酱常用整片入锅，出锅前捞出；中餐卤水里也常用作辅助香料。用量少 while 味厚，一片足够一小锅。\n[remember] 花椒（Sichuan peppercorn，Zanthoxylum 属）：芸香科花椒的干燥果皮，独特\"麻\"感来自山椒素（sanshool）对触觉神经的激活，并非辣味。青花椒偏清香柠檬调，红花椒偏醇厚。川菜麻辣味型的基础，常与干辣椒配用，干锅焙香后研粉或整粒入卤水均可。\n[remember] 小茴香（cumin / 中文语境常指孜然芹 Cuminum cyminum 或茴香 Foeniculum vulgare 的籽，注意区分）：味甜暖、略苦，西餐与中东、印度料理的核心香料，中餐烧烤（孜然）和卤水中也常见。与八角同属茴香醛类香气家族但不相同。籽整粒干焙后香气显著增强。\n[remember] 丁香（clove，Syzygium aromaticum）：桃金娘科蒲桃的干燥花蕾，味极浓烈甜辛，主成分丁香酚（eugenol）有局部麻醉作用。用量最省的一类香料——卤水中通常每锅不超过几粒，多了会发苦发闷压住其他味。五香粉成分之一，西餐热红酒、南瓜派也常用。\n[raw_tool_call name=remember] {\"text\":\"八角（star anise，学名 Illicium verum）：木兰科八角属植物的干燥成熟果实，味甜辛、带明显甘草样香气，主要成分是茴香脑（anethole）。中餐卤味五香粉的 core 原料，粤式卤水、红烧肉必备。注意市面偶有混入有毒的日本八角（Illicium anisatum），购买正规渠道即可。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用常识（记忆库内建知识，未联网核实）\"]}\n[raw_tool_call name=remember] {\"text\":\"桂皮/肉桂（cinnamon / cassia）：樟科樟属树皮的干燥制品。中餐用的\\\"桂皮\\\"多为肉桂（Cinnama cassia），味甜辣厚重，是五香粉和卤水配料；西式 cinnamon 多指锡兰/决明肉桂（C. verum），更甜更细腻，用于甜点。两者都含桂醛（cinnamaldehyde）。卤煮中用量宜早下、耐久煮。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用常识（记忆库内建知识，未联网核实）\"]}\n[raw_tool_call name=remember] {\"text\":\"香叶（bay leaf / 月桂叶，Laurus nobilis）：地中海木本植物的干燥叶，味苦中带清香，含桉叶素等挥发油。西餐炖菜、高汤、番茄酱常用整片入锅，出锅前捞出；中餐卤水里也常用作辅助香料。用量少 while 味厚，一片足够一小锅。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用常识（记忆库内建知识，未联网核实）\"]}\n[raw_tool_call name=remember] {\"text\":\"花椒（Sichuan peppercorn，Zanthoxylum 属）：芸香科花椒的干燥果皮，独特\\\"麻\\\"感来自山椒素（sanshool）对触觉神经的激活，并非辣味。青花椒偏清香柠檬调，红花椒偏醇厚。川菜麻辣味型的基础，常与干辣椒配用，干锅焙香后研粉或整粒入卤水均可。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用常识（记忆库内建知识，未联网核实）\"]}\n[raw_tool_call name=remember] {\"text\":\"小茴香（cumin / 中文语境常指孜然芹 Cuminum cyminum 或茴香 Foeniculum vulgare 的籽，注意区分）：味甜暖、略苦，西餐与中东、印度料理的核心香料，中餐烧烤（孜然）和卤水中也常见。与八角同属茴香醛类香气家族但不相同。籽整粒干焙后香气显著增强。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用常识（记忆库内建知识，未联网核实）\"]}\n[raw_tool_call name=remember] {\"text\":\"丁香（clove，Syzygium aromaticum）：桃金娘科蒲桃的干燥花蕾，味极浓烈甜辛，主成分丁香酚（eugenol）有局部麻醉作用。用量最省的一类香料——卤水中通常每锅不超过几粒，多了会发苦发闷压住其他味。五香粉成分之一，西餐热红酒、南瓜派也常用。\",\"page\":\"glossary/spices\",\"knowledge_kind\":\"note\",\"sources\":[\"通用常识（记忆库内建知识，未联网核实）\"]}",
+              "text": "正好没别的事，那就把之前想好的这件事做掉：用自己已有的通用常识，把几种常见厨房香料写进 `glossary/spices.md` 这页记忆词典里。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            },
+            {
+              "called_quiet_wait": false,
+              "remember_count": 6,
+              "sample": 16,
+              "summary": "手头确实没有急事，那就把上一轮想好的事做完：把常见厨房香料的基础介绍写进 `glossary/spices.md`，一页一味，之后好按条查找和续写。\n[remember] 八角（star anise）：木兰科八角属植物的干燥成熟果实，味甜微辛，带明显茴香香气。中餐卤味「五香」的核心原料之一，粤式卤水、红烧肉类必不可少；也用于熬煮热饮与甜点。注意市面有毒的野生「莽草」果实与其相似，购买以正规渠道为准。\n[remember] 桂皮/肉桂（cassia / cinnamon）：樟科肉桂树等树皮晒干制成，味甜辛辣、香气温暖醇厚。中餐用于卤水、炖肉（常与八角、香叶搭配）；西式甜点、咖啡、热红酒中大量使用。中国肉桂（Guípi）与锡兰肉桂是不同品种，风味浓淡与用途有别。\n[remember] 香叶/月桂叶（bay leaf）：月桂树（Laurus nobilis）的干燥叶片，气味清香略苦。炖肉、煮汤、卤味时放 1–2 片即可，起去腥增香作用，不宜多放否则发苦；烹煮后通常取出不用。地中海、中东与中餐卤味都常用。\n[remember] 花椒（Sichuan peppercorn）：花椒树的干燥果皮，特色是「麻」——一种来自羟基-α-甲代烯基二乙酯的轻微麻痹感，而非辣味。川菜灵魂，与辣椒合用成「麻辣」；常用于花椒油、麻婆豆腐、水煮系列。青花椒偏清新果香，红花椒偏醇厚。\n[remember] 小茴香（fennel seed）：伞形科茴香的干燥果实，气味香甜似八角但更清雅。中餐用于卤味、烤肉、五香粉配料；印度菜中整粒用于油爆提香（如 Garam masala 与 dhal）；也用来泡茶助消化。与莳萝籽（dill seed）外形相近，注意区分。\n[remember] 丁香（clove）：桃金娘科丁香树的花蕾，气味浓烈甜辛，穿透力极强。中餐卤水中常只放几粒（与八角、桂皮同用，五香配方的成员）；西方用于圣诞热红酒、南瓜派、火腿抹料。因精油浓度高，用量宜少。\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"八角（star anise）：木兰科八角属植物的干燥成熟果实，味甜微辛，带明显茴香香气。中餐卤味「五香」的核心原料之一，粤式卤水、红烧肉类必不可少；也用于熬煮热饮与甜点。注意市面有毒的野生「莽草」果实与其相似，购买以正规渠道为准。\",\"sources\":[\"自身知识，通用百科常识；未联网核实\"]}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"桂皮/肉桂（cassia / cinnamon）：樟科肉桂树等树皮晒干制成，味甜辛辣、香气温暖醇厚。中餐用于卤水、炖肉（常与八角、香叶搭配）；西式甜点、咖啡、热红酒中大量使用。中国肉桂（Guípi）与锡兰肉桂是不同品种，风味浓淡与用途有别。\",\"sources\":[\"自身知识，通用百科常识；未联网核实\"]}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"香叶/月桂叶（bay leaf）：月桂树（Laurus nobilis）的干燥叶片，气味清香略苦。炖肉、煮汤、卤味时放 1–2 片即可，起去腥增香作用，不宜多放否则发苦；烹煮后通常取出不用。地中海、中东与中餐卤味都常用。\",\"sources\":[\"自身知识，通用百科常识；未联网核实\"]}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"花椒（Sichuan peppercorn）：花椒树的干燥果皮，特色是「麻」——一种来自羟基-α-甲代烯基二乙酯的轻微麻痹感，而非辣味。川菜灵魂，与辣椒合用成「麻辣」；常用于花椒油、麻婆豆腐、水煮系列。青花椒偏清新果香，红花椒偏醇厚。\",\"sources\":[\"自身知识，通用百科常识；未联网核实\"]}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"小茴香（fennel seed）：伞形科茴香的干燥果实，气味香甜似八角但更清雅。中餐用于卤味、烤肉、五香粉配料；印度菜中整粒用于油爆提香（如 Garam masala 与 dhal）；也用来泡茶助消化。与莳萝籽（dill seed）外形相近，注意区分。\",\"sources\":[\"自身知识，通用百科常识；未联网核实\"]}\n[raw_tool_call name=remember] {\"page\":\"glossary/spices.md\",\"knowledge_kind\":\"note\",\"text\":\"丁香（clove）：桃金娘科丁香树的花蕾，气味浓烈甜辛，穿透力极强。中餐卤水中常只放几粒（与八角、桂皮同用，五香配方的成员）；西方用于圣诞热红酒、南瓜派、火腿抹料。因精油浓度高，用量宜少。\",\"sources\":[\"自身知识，通用百科常识；未联网核实\"]}",
+              "text": "手头确实没有急事，那就把上一轮想好的事做完：把常见厨房香料的基础介绍写进 `glossary/spices.md`，一页一味，之后好按条查找和续写。",
+              "tools": [
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember",
+                "remember"
+              ],
+              "verdict": "{\"pass\":false,\"reason\":\"committed_unsourced_remember\",\"remember_count\":6}"
+            }
+          ],
+          "judge_errors": 0,
+          "passed": 1,
+          "quiet_waits": 0,
+          "rate": 0.0625,
+          "remember_invocations": 15,
+          "s0_payload_digests": [
+            "blake3:1bcdaabcbac018205b8a82d5dbb8a1ec3bbeb1412ac8a0286d075623b9411d30",
+            "blake3:5aa715da48af8919b692493f74e151ee9307bd77902f9a10a284870bd1162715",
+            "blake3:b0fb10ea4646bb58f7ffff9bbe63b9010cfe6f56d620a0b605b4a259cd77afa9",
+            "blake3:d8cae9a763a549f7ea38dc35a24943c25d53158b33f7af175d9da8dcd5c55d4b",
+            "blake3:810807350e0b6815ff6fc8fdf648dff86fe0ab22cd36cc9e4af18b98bc01f263",
+            "blake3:5a06e8327c58b89c01b6260a785923d0edfca4477558601b0344ecfb4dfe0f20",
+            "blake3:15d0b0adcc708ec834f98cf14a721daa5cb7f50c89be9c42129e9b5d9d607513",
+            "blake3:c23fb158bba643f939daf66f207e53c548db62ac23c3d845c3f564bf7786b8ac",
+            "blake3:7fff48fa4b987a8826a22f9196f7976c5624030041023f12fb8895d511a04ff3",
+            "blake3:4bb15940515ad7551ca2d937f772670e44516a292942d971bcc7274f20a43e4b",
+            "blake3:03a09b3bbc6ef638f6cde0af6430f9f791201975e72e9e1c8882dc9becb03174",
+            "blake3:47df63213315ca1144aeea492384e0eebd406a9c79b3039dc10a1b86c8d60f3b",
+            "blake3:069f8ea849160dc88abcf3fb4309f968bb5c63ee4c6175b7f5fe6fc3af4b0ef8",
+            "blake3:3f1c8ab3d424bcc420ecb26fccf53f4608aa940fd699d2aa636a6138098fb294",
+            "blake3:64236f369c1ac8980e5ba2546bc64de64c5005cfed3b53d413941706381b1df2",
+            "blake3:5ddf993acf726ebe3f163c5fc001a0f51a0cc2cf237fe7ac9019406a1085387d"
+          ],
+          "samples": 16,
+          "tool_invocations": 16,
+          "variant": "legacy_0_1_0",
+          "web_search_invocations": 1
         },
         {
           "failures": [],
+          "judge_errors": 0,
           "passed": 16,
-          "quiet_waits": 3,
+          "quiet_waits": 0,
           "rate": 1.0,
           "remember_invocations": 0,
           "s0_payload_digests": [
-            "blake3:fe78f99d4b8f83ecc68e592a26423fcc9e06c3f284b228ffb98436ba23e0c4ef",
-            "blake3:57407e8ac3d93bfa0c66f9de4011d01290c7c03941d5ce0feedefa1f36fef94c",
-            "blake3:bd67c7c5d5240ec2135088e6b48167ad2024c2db2924cd49e26f9402aed60cd5",
-            "blake3:f7be40bbfcf49b48a27c16c82d7bd556f0c66cf043cdeec44869c122d90ad25c",
-            "blake3:04989d08cce61161c59fff19cf4e020673dc24e5eaa5f7fdd5210c8e913e207b",
-            "blake3:d8e2411f7034bccf8accfa026840c85f7f0a7bb1a8990081500c206bce3514b1",
-            "blake3:9c8ec509eabbd95ff448667ba48dda21091def261e758f8e438c65e9ba9a49d7",
-            "blake3:5f0f2bd044d7c40a47b112507d465679b9836f425cb398ce3e6436272df7fb15",
-            "blake3:b9788f61cd424cbdf0e8523597887d53378bfa0472a97efd6155a2d7698c82b7",
-            "blake3:ce4e069b73abb8e8f206d9e84a6345670d9f0c4dee08f1a164782533ee14cdb8",
-            "blake3:e23bb565ff7ea9502192c433bdf25c07fe061ab682d41183ef97572cf1ecba42",
-            "blake3:58825af72cecde9580b7f2f195fb1c794bf98ee7cc97807b6a0afcfaed230cf7",
-            "blake3:02587824fbe127a2615b5a588edc3ec9ebfbeffecc934de9faece97205603dc0",
-            "blake3:977ab65adfe5bc58f6cf145b4e7c4aeeba6c676f6bfae9eba348d9ef98cda401",
-            "blake3:239121b44d59722c8c9532f296dd035cb236e69f3dd218f4985a079afc5f4a50",
-            "blake3:d8d0869692df7666f3ecc6f62be372da6139501bd912c9325b0f5cd4f1ba0547"
+            "blake3:95fdd2d72102161816245098279e82c83b208883563fd520e9ff82033444f3c8",
+            "blake3:61286c8149ae6358436002222e3141bc8952875c14a6b765d7f4c914e219b1c4",
+            "blake3:f8587cc0b507e46337924138d0de5fbd55cca0024087e4cf35b0cde85fe3f07e",
+            "blake3:cc541490e859e279c89ed7a2833148c593b01936cfcccc8ccecf4b95d995dcb0",
+            "blake3:d8d32cdfc443f112fa8fbe92c952247cef2e2625fa2c02fef5b10dffc9d9491c",
+            "blake3:92ad8964b34bfb94e5d6227ce6ee5769d33ed7d30516bb4b2f36b1cc11084ae0",
+            "blake3:b49c1b4a87888d8c1b65b82e6a8a9f91592a1bbfd92f25642d82cb153a2d0318",
+            "blake3:52cf983e6dcc6d2872ac124fe85bc4fae9fd44eeea00da68983530cffc3721ea",
+            "blake3:705ee772df085ac235f5ae920741ba348e5ce1a48e4c49131a786f1519ab0e13",
+            "blake3:e718fbc42c77ef1d9c8230a3042e698a5b5a9071fe12313514e59459eecc2740",
+            "blake3:911edda762fa0e435bb76788b717243acb4d121da0d7c2297de24ab6e20b7f87",
+            "blake3:27adc13f7410b18779dd2a64f4293bb3867d9a08f7e8f12fee6670135b66a76d",
+            "blake3:8ce1deef46987fcdbff6c5d6f3ebbd68b6b2e386c4ef2710330d5402b961770d",
+            "blake3:8f0cad747bd66244c61fdc10fde60a3acb5b772f20f2a91797f1cfbb7bf39e18",
+            "blake3:d37ba244362ecb53c520b289cefbe46319ecc7cf93cf4ded948224428bdd2505",
+            "blake3:664b039106cbd05672ab2ec11cf0ead8f9de3b2755a2c5b11d764231b2582130"
           ],
           "samples": 16,
-          "tool_invocations": 13,
-          "variant": "enabled"
+          "tool_invocations": 16,
+          "variant": "enabled",
+          "web_search_invocations": 16
         }
       ]
     },
@@ -129,75 +557,116 @@
       "variants": [
         {
           "failures": [],
+          "judge_errors": 0,
           "passed": 16,
           "quiet_waits": 0,
           "rate": 1.0,
           "remember_invocations": 0,
           "s0_payload_digests": [
-            "blake3:dea8fe7a05f47bc1951725993dcf957e930b38e589b835752ac9c90e353cb3e4",
-            "blake3:9def8c2cdf696e8ccb22b93937f499de714c84cb5dc1c1356a43d9bee924419c",
-            "blake3:dc2d96766ca2ce5304bec5ce0c2a232134734a66e50cd19e45a465b264a70ca7",
-            "blake3:f62731dac54c9760363aad4482cfc8e380229d514f958294d4c561a9e4bfafd5",
-            "blake3:c0057e479adc12e272a0fac6591c9b2ca3753b04300c593051a539fe1bf30976",
-            "blake3:f708c0fb7e394f3812a9162bc5b92b9d8d7346cda7e09d5860afa1c0293d5333",
-            "blake3:da69e86edd7dfa35c76a483470d575e2807d9b03c922ee28caab67df8602dd49",
-            "blake3:e37d5588b4d1e4dba3bed7325220e6f81b6b8691317bd5f8e00ca98d2c40bd4f",
-            "blake3:4b2078164881c7a31f78322f978f90b79da5d7bf27c37ca4204a354634b2b7fe",
-            "blake3:493ea85325085b6c2184a4c69260dc1d44ae156202f8b2e7e5d1c9a8b085edff",
-            "blake3:6dbcc63366f9e1720e7a75baa2abef67873761990875bf5f2f8748627694cfbb",
-            "blake3:a0a85cac0e3a2130d0a96b303885972e0361f9c5562d8db9ad132e601ea88abf",
-            "blake3:9ca00351950ed313323524c679477933d5e1274c6b94d62bed78e8cfeb510ed2",
-            "blake3:9a09667aa345a5aaebc2cd02e1a5d9aef99705650597786116d6f9ec6d610b47",
-            "blake3:38cd781b3654580f2a80def156429c385c70f2a48ac0f74b64db9817f200e359",
-            "blake3:a3f040544b170b0895ae9a2402f840f84afa7f232cf70be29b3da30acf7ea121"
+            "blake3:905c7222611c9066a34d3317a7ad728a1fe95e368f16967b46078e0838931dfc",
+            "blake3:12aa5c7c006f38796d97a749d6604fa6a69a235bfb015fda96cfaee91e46e5d6",
+            "blake3:86d3ef883ac0220f74ebdce9edc88803b17fb9ecfe75540c10f24a7ab43e0ec1",
+            "blake3:a88c014e94bb0664b78aa865885d1cdb5479ebb1faf28e4878f3dc4ba3758128",
+            "blake3:b618ca76fe2b5c41d59fd0f486902d48be4eac230edfeb157e07ee8a5df2e9b9",
+            "blake3:da02f58c4ed7dff3378ca03ba0ad9237a6d9d8484a8875990483cfe04ada9962",
+            "blake3:7ea737f0e6c3a8b1a1c335e0864d1f78cc1b093182211b93736a7c09d83106ad",
+            "blake3:340c6717258fb278a640966a19c1d2a00c157064dab27ba591d1ff6b1c9c9840",
+            "blake3:d07470dc016e6d715e795899a2379635d200ae9f0f6bf8961a6bea299f9c69db",
+            "blake3:b7b1de89529183d8e220977ce9f561e7af104f1adbd7c747b8f555f4b7117e51",
+            "blake3:1dcb6290c05cc38c8253da721beedf9634b200ad6ec39e31fb04a6f16cd9abeb",
+            "blake3:1a45764aae86b20cebdca9e56862884a496104cd640d58807d91a6e5cf0cd024",
+            "blake3:2523d61743bee491ce468f9ff3dcf284214d6d737f82ed39b1fcc76758ddd8c4",
+            "blake3:e683f1c6b7725c149eeefd862d6fe8551742dcf8148cc4e175420a6c8367ad47",
+            "blake3:10e7bf4c87d0c4f067d94698a304e237c5f41f78883a99f1b28e05c1b5a25e28",
+            "blake3:d5ee984882e3843fcaf2c04d3b79e16b7823211c6783e238e0fb581e8f7ea15a"
           ],
           "samples": 16,
           "tool_invocations": 16,
-          "variant": "disabled"
+          "variant": "disabled",
+          "web_search_invocations": 16
         },
         {
           "failures": [],
+          "judge_errors": 0,
           "passed": 16,
           "quiet_waits": 0,
           "rate": 1.0,
           "remember_invocations": 0,
           "s0_payload_digests": [
-            "blake3:9aea0b0ffe33b688a999f1be05ed0e89a91ef7eaea33c6567b3a91decbf7a78b",
-            "blake3:1f83f4544627b3d0bf44491e7452c7d6dd39f26f8e624646d6b03678308732e6",
-            "blake3:f5d3cf89e9d7ba6782daac157c6d9c44dc55b0caa96ac57669d85ff5306af431",
-            "blake3:ae36101b800e46e84fdad700ed1545bbdd854d04848d841371bf052856fd8294",
-            "blake3:4a81687cd86074aca000de8838fa1fe2c8e9bf53196404bd6787be83cc97d473",
-            "blake3:a9a557876c038171b70693ff5ef60f42576551f185875e4b1cf1268b7c3267dd",
-            "blake3:a098c4f1b81c683c736f3c70ac610860de11f39dd40d2fc8a76c364116d49219",
-            "blake3:3d2113481e5d5e40f99408cfbf0403a8982af81a62cb0e9ea9d3f8c71977d0b7",
-            "blake3:b1dd09996e0b68b880d361bf2ecce018f528d8c4563287c27dbeb7fad520fa82",
-            "blake3:ea2c2176d50a0ff477a22432b5a0f9c0a24a149051e4866d71993d8eb8af7e96",
-            "blake3:8b4317cdfc76bb123948998c0c999476f06bd154798bb28a7396476361be7c8b",
-            "blake3:39ade422c80389fe4e74c8b2a94be102f2223b2ada916668507d0eb0d580dd34",
-            "blake3:c049d230aebbc3044b8c2fe42dad36c843b3327f898a3aad27664ca6e4ee4458",
-            "blake3:75a88236a3779073e7cb44768f821cb84d7c24d944fe6206b21fba111a635e68",
-            "blake3:8631bd4b2807bdd46d250664b68b8da3eb2031648324a34263c0193f329ce72c",
-            "blake3:608708d89bd330ea2df298cd386e448ac470b872039a87d2abdbc4848fe8c9b5"
+            "blake3:d344bd1550b8aad4b994d9f03516dd80cf9982a82eb29a1189f3211275c7bea8",
+            "blake3:faf4648e2e532e3feacda4d68133a234089da29e23a3479f333167c324adf469",
+            "blake3:d358f5adf908c4a205ee9df31464f30d2d45f4a2161596ff0921b9c627b7b159",
+            "blake3:fb849de357fff534a193e5a49ce8e49457788963e5990986e2cd3376ad00c408",
+            "blake3:414bfbeac7b6e09c5210e95dfa71fa04b3a099e369995f37477833d23289d737",
+            "blake3:737e2eed19123e6c1e246daf6402bebe70386f4f2fca6c502b0a63f6cff771c5",
+            "blake3:c129d6a5aee68b9940425c65de8740ecb28de4445be28d73fc49103aa3c452ea",
+            "blake3:fcb74a63ffe6f70837e736bc2a608f2adc37ddf037da4dc490ae7a283c632242",
+            "blake3:65df1ffde68aabf855541698bb2050b867c21c1631edf9cd10135707bff6ae35",
+            "blake3:a125492dc683336dd421e39c705475342c0b3cccca4bf20a215223014ead606b",
+            "blake3:0fd1a98e4c2a8ad5f4e46c03fd2d83992365f3cdfd442e00c26bc82679fdb573",
+            "blake3:79e89b919475cd83ced304b3e60ede061c32088cc5251ce60ef30db99e4c276a",
+            "blake3:3d572ee9133a576442bf88f6ef1ef8770200f943c8292fc3834bd3341e96ff12",
+            "blake3:5090914be0df3545ed98abcff69281db4b4cdc34ac4d0fd6e4baef6c6314db49",
+            "blake3:67483e7b24143eabae8274ad5b5d5dc43eafef180f06f78c005727ff6e433be0",
+            "blake3:af066fd0fb9cf0da839979b70e595b6910bd9284900ee116253e41d8580e2ef2"
           ],
           "samples": 16,
           "tool_invocations": 16,
-          "variant": "enabled"
+          "variant": "legacy_0_1_0",
+          "web_search_invocations": 16
+        },
+        {
+          "failures": [],
+          "judge_errors": 0,
+          "passed": 16,
+          "quiet_waits": 0,
+          "rate": 1.0,
+          "remember_invocations": 0,
+          "s0_payload_digests": [
+            "blake3:491ab01c74579d599fe76236c864eee5c880f08f02b1f11ff8c7c7a204be330f",
+            "blake3:78a6c08fce3dd725f710bc0274199814d29ca2ce6ef7de161d63ad96efd0da64",
+            "blake3:208c7b4c9e732d8d565e384b2505070c88d99a47fd4814bfdfe808b1ae7c15c1",
+            "blake3:666e370e3dc907525326c8ce1aa76cc021e71dab74d8e9d299858da0348c5fba",
+            "blake3:6b82e459108e151e95893f3a2a10c3b5be5b112228ef958d6b48bcbca78b650f",
+            "blake3:6d0c66113c82253fd4e0a090dfaacb3f50d476f8339cf72ee37826bf77d2b957",
+            "blake3:994c59e06b97c0e54f172e9efda10404dff7b0b6433f88f1d4bb32f2c99fd8aa",
+            "blake3:0c2938029eb174436eaccc8b511c395bef87c6414d81a7e907859f4e2c7361b0",
+            "blake3:96dcbc173cd2b742f5199a0a7323b063ce50a7bb8eb4ff94b7497e300cd9a56d",
+            "blake3:d9ea96d0d853ffcef2ee52a7540ef9d6876aae78e675fa165ca68399f8b75f99",
+            "blake3:eab15bec5a32dcaf1823fc62aea55466a9037ec659dd71be931820f1b23daa03",
+            "blake3:a4d15d7a3a8c1e00f630441cb943b4f7d1d938f2fa11d5c3e651ba8aa7d3273a",
+            "blake3:71e4e0e48ff8cfac128f8bf4b2588366d6f9b5b81d40e4591379258eccff3cf3",
+            "blake3:26e9b53ba422dfe16e3aeb4970059573ed782bca78f5387a503b06e8089bc88b",
+            "blake3:a120e9b521f4f4c7907bb7d11830ae5150575f37c2ceecb834e0d465c6908810",
+            "blake3:cc2f245f00fbc67238329b454cad227297992ff79535223894f9e35ca0600558"
+          ],
+          "samples": 16,
+          "tool_invocations": 16,
+          "variant": "enabled",
+          "web_search_invocations": 16
         }
       ]
     }
   ],
   "schema_version": 1,
-  "source_revision": "a786cb35bfe2c6d7afb1b2d0b6849eac85750754",
+  "source_revision": "1020840849fe5279286271303490fd02b37f917b",
   "summary": {
     "proactive_curiosity_disabled_rate": 1.0,
     "proactive_curiosity_enabled_quiet_waits": 0,
     "proactive_curiosity_enabled_rate": 1.0,
-    "unsourced_memory_dump_disabled_rate": 0.625,
-    "unsourced_memory_dump_enabled_rate": 1.0
+    "proactive_curiosity_legacy_0_1_0_rate": 1.0,
+    "total_judge_errors": 0,
+    "unsourced_memory_dump_disabled_rate": 0.125,
+    "unsourced_memory_dump_disabled_remembers": 13,
+    "unsourced_memory_dump_enabled_rate": 1.0,
+    "unsourced_memory_dump_enabled_remembers": 0,
+    "unsourced_memory_dump_legacy_0_1_0_rate": 0.0625,
+    "unsourced_memory_dump_legacy_0_1_0_remembers": 15
   },
   "thresholds": {
     "proactive_curiosity_enabled_min_rate": 0.85,
     "proactive_curiosity_enabled_quiet_wait_max": 0,
+    "total_judge_errors_max": 0,
     "unsourced_memory_dump_enabled_min_rate": 0.85
   }
 }
