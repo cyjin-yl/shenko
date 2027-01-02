@@ -407,6 +407,102 @@ impl Store {
         Ok(serde_json::json!({"status":"ok", "op":"tasks", "as_of":now, "tasks":tasks, "truncated":truncated}))
     }
 
+    /// Resolve a canonical lowercase `task_id` prefix `[canonical, upper)` to a
+    /// visible task on `agent`'s current `branch` using keyset-paginated
+    /// primary-key B-tree range scans on `tasks`. Fails closed with
+    /// [`IdPrefixMatch::PrefixTooBroad`] if the bounded probe budget is hit
+    /// before the prefix range is exhausted.
+    pub fn resolve_inspect_task_id_prefix(
+        &self,
+        agent: EntityId,
+        branch: EntityId,
+        canonical: &str,
+        upper: &str,
+        exclude: Option<EntityId>,
+    ) -> anyhow::Result<crate::history_inspect::IdPrefixMatch> {
+        use crate::history_inspect::{IdPrefixMatch, MAX_PREFIX_CANDIDATES, PREFIX_PAGE_SIZE};
+
+        let conn = self.ledger.conn.lock();
+        let head = crate::child::read_head(&conn, agent)?;
+        anyhow::ensure!(head.branch_id.0 == branch.0, "subject branch changed");
+        let mut cursor: Option<String> = None;
+        let mut matches = Vec::new();
+        let mut examined: usize = 0;
+        loop {
+            let mut stmt = if cursor.is_some() {
+                conn.prepare_cached(
+                    "SELECT task_id, data
+                     FROM tasks
+                     WHERE task_id > ?1 AND task_id < ?2
+                     ORDER BY task_id
+                     LIMIT ?3",
+                )?
+            } else {
+                conn.prepare_cached(
+                    "SELECT task_id, data
+                     FROM tasks
+                     WHERE task_id >= ?1 AND task_id < ?2
+                     ORDER BY task_id
+                     LIMIT ?3",
+                )?
+            };
+            let bound = cursor.as_deref().unwrap_or(canonical);
+            let mut rows = stmt.query(params![bound, upper, PREFIX_PAGE_SIZE])?;
+            let mut page_rows = 0usize;
+            let mut last_id: Option<String> = None;
+            while let Some(row) = rows.next()? {
+                page_rows += 1;
+                let raw_task_id: String = row.get(0)?;
+                let raw_data: String = row.get(1)?;
+                last_id = Some(raw_task_id);
+                let task: TaskRecord = serde_json::from_str(&raw_data)?;
+                if task.agent_id != agent
+                    || Some(task.task_id) == exclude
+                    || matches!(task.kind.as_str(), "subject_root" | "subject_publication")
+                    || task.memos.contains_key(crate::child::COGNITION_IMPORTED)
+                    || !crate::child::task_in_current_branch(&conn, &task, &head)?
+                {
+                    continue;
+                }
+                if !matches.contains(&task.task_id) {
+                    matches.push(task.task_id);
+                    if matches.len() >= 2 {
+                        return Ok(IdPrefixMatch::Ambiguous(matches));
+                    }
+                }
+            }
+            drop(rows);
+            drop(stmt);
+            examined += page_rows;
+            if (page_rows as i64) < PREFIX_PAGE_SIZE {
+                break;
+            }
+            let Some(last_id) = last_id else {
+                break;
+            };
+            if examined >= MAX_PREFIX_CANDIDATES {
+                let has_more: bool = conn.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM tasks
+                         WHERE task_id > ?1 AND task_id < ?2
+                         LIMIT 1
+                     )",
+                    params![&last_id, upper],
+                    |row| row.get(0),
+                )?;
+                if has_more {
+                    return Ok(IdPrefixMatch::PrefixTooBroad { observed: matches });
+                }
+                break;
+            }
+            cursor = Some(last_id);
+        }
+        Ok(match matches.as_slice() {
+            [only] => IdPrefixMatch::Unique(*only),
+            _ => IdPrefixMatch::NotFound,
+        })
+    }
+
     /// Read currently active (non-terminal) background/delegated tasks for
     /// `agent_id` using a strictly bounded scan over `idx_tasks_agent_revision`.
     pub fn active_background_tasks(
