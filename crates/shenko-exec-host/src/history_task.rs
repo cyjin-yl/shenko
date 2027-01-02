@@ -3722,7 +3722,7 @@ mod tests {
         )?;
         assert!(first_seq < second_seq);
         let nav_before = crate::history_inspect_task::InspectInput::Step {
-            step_id: Some(child_step.step_id), event_id: None, seq: None, reasoning_offset: 0,
+            step_id: Some(child_step.step_id.to_string()), event_id: None, seq: None, reasoning_offset: 0,
         };
         let (before_detail, _) = nav_before.query(&store, agent, child_session, second_seq - 1, None, &[])?;
         assert_eq!(before_detail["status"], "ok");
@@ -5478,6 +5478,276 @@ mod tests {
         );
 
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn history_inspect_short_prefix_resolution_branch_isolation_and_query_plans() -> Result<()> {
+        use shenko_types::task::{RunMode, TaskOwner, TaskRecord, TaskState};
+
+        let (dir, store, agent, _, _) =
+            crate::test_fixture::store_with_subject("inspect-short-prefix")?;
+        let db = dir.join("shenko.db");
+        let (mut head, _) = store.load_subject(agent)?;
+        let branch = EntityId(head.branch_id.0);
+
+        // Seed 3 real steps on the current branch and reassign deterministic UUIDs
+        // to test unique 8-char prefix, ambiguous >=2 prefix, and foreign-branch isolation.
+        let seeded = causal::past(&store, &db, &mut head, 3, "步骤输入", "步骤思考")?;
+        let step_unique: EntityId = "12345678-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse()?;
+        let step_amb_a: EntityId = "abcdef12-1111-4111-8111-111111111111".parse()?;
+        let step_amb_b: EntityId = "abcdef12-2222-4222-8222-222222222222".parse()?;
+        let step_foreign: EntityId = "98765432-ffff-4fff-8fff-ffffffffffff".parse()?;
+        let foreign_branch = EntityId::new();
+
+        {
+            let conn = rusqlite::Connection::open(&db)?;
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            let mut template_step: Option<serde_json::Value> = None;
+            for (old, new) in [
+                (seeded[0], step_unique),
+                (seeded[1], step_amb_a),
+                (seeded[2], step_amb_b),
+            ] {
+                let old_s = old.to_string();
+                let new_s = new.to_string();
+                let raw_data: String = conn.query_row(
+                    "SELECT data FROM subject_steps WHERE step_id=?1",
+                    [&old_s],
+                    |r| r.get(0),
+                )?;
+                let mut step_val: serde_json::Value = serde_json::from_str(&raw_data)?;
+                step_val["step_id"] = json!(new_s);
+                if template_step.is_none() {
+                    template_step = Some(step_val.clone());
+                }
+                conn.execute(
+                    "UPDATE subject_steps SET step_id=?1, data=?2 WHERE step_id=?3",
+                    rusqlite::params![&new_s, step_val.to_string(), &old_s],
+                )?;
+                conn.execute(
+                    "UPDATE subject_raw_inputs SET step_id=?1 WHERE step_id=?2",
+                    rusqlite::params![&new_s, &old_s],
+                )?;
+                let ev_rows: Vec<(String, String)> = conn
+                    .prepare("SELECT event_id, data FROM session_events WHERE data LIKE '%' || ?1 || '%'")?
+                    .query_map([&old_s], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (eid, edata) in ev_rows {
+                    conn.execute(
+                        "UPDATE session_events SET data=?1 WHERE event_id=?2",
+                        rusqlite::params![edata.replace(&old_s, &new_s), &eid],
+                    )?;
+                }
+            }
+            // Insert a valid foreign-branch SubjectStep whose prefix must never leak.
+            let mut foreign_step_val = template_step.expect("template step");
+            foreign_step_val["step_id"] = json!(step_foreign);
+            foreign_step_val["branch_id"] = json!(foreign_branch);
+            conn.execute(
+                "INSERT INTO subject_steps(step_id,branch_id,step_no,state,data,updated_commit_seq)
+                 VALUES(?1,?2,1,'committed',?3,1)",
+                rusqlite::params![
+                    step_foreign.to_string(),
+                    foreign_branch.to_string(),
+                    foreign_step_val.to_string()
+                ],
+            )?;
+            // Seed deterministic events (unique + colliding pair + foreign branch).
+            let evt_unique: EntityId = "22334455-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse()?;
+            let evt_amb_a: EntityId = "ccddee11-1111-4111-8111-111111111111".parse()?;
+            let evt_amb_b: EntityId = "ccddee11-2222-4222-8222-222222222222".parse()?;
+            let evt_foreign: EntityId = "778899aa-ffff-4fff-8fff-ffffffffffff".parse()?;
+            let branch_s = branch.to_string();
+            let max_seq: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id=?1",
+                [&branch_s],
+                |r| r.get(0),
+            )?;
+            for (offset, (eid, sid)) in [
+                (1i64, (evt_unique, step_unique)),
+                (2i64, (evt_amb_a, step_amb_a)),
+                (3i64, (evt_amb_b, step_amb_b)),
+            ] {
+                conn.execute(
+                    "INSERT INTO session_events(event_id,session_id,seq,event_type,role,data,created_at)
+                     VALUES(?1,?2,?3,'assistant','assistant',?4,datetime('now'))",
+                    rusqlite::params![
+                        eid.to_string(),
+                        &branch_s,
+                        max_seq + offset,
+                        json!({"v":1,"text":"事件测试","step_id":sid}).to_string()
+                    ],
+                )?;
+            }
+            let foreign_session = foreign_branch.to_string();
+            conn.execute(
+                "INSERT INTO raw_sessions(session_id,agent_id,started_at,data) VALUES(?1,?2,datetime('now'),'{}')",
+                rusqlite::params![&foreign_session, agent.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO session_events(event_id,session_id,seq,event_type,role,data,created_at)
+                 VALUES(?1,?2,1,'assistant','assistant',?3,datetime('now'))",
+                rusqlite::params![
+                    evt_foreign.to_string(),
+                    &foreign_session,
+                    json!({"v":1,"text":"外部分支","step_id":step_foreign}).to_string()
+                ],
+            )?;
+
+            // Seed deterministic tasks (unique + colliding pair + foreign-branch task).
+            let task_unique: EntityId = "33445566-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse()?;
+            let task_amb_a: EntityId = "ddeeff22-1111-4111-8111-111111111111".parse()?;
+            let task_amb_b: EntityId = "ddeeff22-2222-4222-8222-222222222222".parse()?;
+            let task_foreign: EntityId = "66778899-ffff-4fff-8fff-ffffffffffff".parse()?;
+            let make_task = |tid: EntityId, creator_step: EntityId| -> TaskRecord {
+                let mut t = TaskRecord::subject_root(
+                    tid,
+                    agent,
+                    shenko_types::object::ObjectRef {
+                        digest: Digest::blake3(b"task-input"),
+                        bytes: 2,
+                        media_type: "application/json".into(),
+                        store_namespace: "tasks".into(),
+                        locator: "memory://task".into(),
+                        codec: shenko_types::object::SchemaRef {
+                            name: "task".into(),
+                            major: 1,
+                            digest: Digest::blake3(b"task"),
+                        },
+                    },
+                    shenko_types::commit::CommitRef::new(
+                        EntityId::new(),
+                        shenko_types::ids::LedgerSeq(10),
+                    ),
+                );
+                t.kind = "model.child".into();
+                t.owner = TaskOwner::Task { id: head.subject_root_task_id };
+                t.conversation_id = branch;
+                t.created_by_step_id = Some(creator_step);
+                t.state = TaskState::Running {
+                    checkpoint_ref: None,
+                    invocation_id: EntityId::new(),
+                    mode: RunMode::Run,
+                    epoch: shenko_types::ids::ControllerEpoch(1),
+                };
+                t
+            };
+            for (tid, creator) in [
+                (task_unique, step_unique),
+                (task_amb_a, step_amb_a),
+                (task_amb_b, step_amb_b),
+                (task_foreign, step_foreign),
+            ] {
+                let rec = make_task(tid, creator);
+                conn.execute(
+                    "INSERT INTO tasks(task_id,record_revision,data,updated_commit_seq,created_at)
+                     VALUES(?1,1,?2,10,datetime('now'))",
+                    rusqlite::params![tid.to_string(), serde_json::to_string(&rec)?],
+                )?;
+            }
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        }
+
+        let handler = HistoryHandler::inspect(store);
+        let run = |input: serde_json::Value| -> Result<(serde_json::Value, OperationOutcome)> {
+            handler.query(&handler.freeze(input, branch, agent)?)
+        };
+
+        // Schema advertises string (accepting 8-char prefixes) for task_id, step_id, event_id.
+        let offered = shenko_types::tool::OfferedTool {
+            name: "history.inspect".into(),
+            description: crate::history_inspect_task::DESCRIPTION.into(),
+            parameters: handler.input_schema(),
+            executor: shenko_types::tool::ToolExecutor::Subject {
+                artifact: Digest::blake3(b"inspect"),
+            },
+        };
+        assert!(offered.arguments(&json!({"op":"tasks","task_id":"33445566"}).to_string()).is_ok());
+        assert!(offered.arguments(&json!({"op":"step","step_id":"12345678"}).to_string()).is_ok());
+        assert!(offered.arguments(&json!({"op":"step","event_id":"22334455"}).to_string()).is_ok());
+        assert!(offered.description.contains("8 位以上无歧义短前缀"));
+
+        // 1. op=tasks: full UUID, 8-char unique prefix, ambiguous >=2, foreign-branch isolated, not_found.
+        let (res, out) = run(json!({"op":"tasks","task_id":"33445566"}))?;
+        assert_eq!(out, OperationOutcome::Succeeded, "{res}");
+        assert_eq!(res["tasks"][0]["task_id"], json!("33445566-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
+        let (res_full, out_full) =
+            run(json!({"op":"tasks","task_id":"33445566-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}))?;
+        assert_eq!(out_full, OperationOutcome::Succeeded);
+        assert_eq!(res_full["tasks"][0]["task_id"], res["tasks"][0]["task_id"]);
+        let (res_amb, out_amb) = run(json!({"op":"tasks","task_id":"ddeeff22"}))?;
+        assert_eq!(out_amb, OperationOutcome::Failed, "{res_amb}");
+        assert_eq!(res_amb["status"], "ambiguous");
+        assert_eq!(res_amb["error"]["candidates"].as_array().unwrap().len(), 2);
+        let (res_long, out_long) = run(json!({"op":"tasks","task_id":"ddeeff22-1111"}))?;
+        assert_eq!(out_long, OperationOutcome::Succeeded, "{res_long}");
+        assert_eq!(res_long["tasks"][0]["task_id"], json!("ddeeff22-1111-4111-8111-111111111111"));
+        let (res_foreign, out_foreign) = run(json!({"op":"tasks","task_id":"66778899"}))?;
+        assert_eq!(out_foreign, OperationOutcome::Failed, "{res_foreign}");
+        assert_eq!(res_foreign["status"], "not_found");
+
+        // 2. op=step with step_id: 8-char unique, full UUID, ambiguous >=2, extended disambiguation, foreign isolated.
+        let (s_res, s_out) = run(json!({"op":"step","step_id":"12345678"}))?;
+        assert_eq!(s_out, OperationOutcome::Succeeded, "{s_res}");
+        assert_eq!(s_res["step_id"], json!(step_unique));
+        let (s_amb, s_amb_out) = run(json!({"op":"step","step_id":"abcdef12"}))?;
+        assert_eq!(s_amb_out, OperationOutcome::Failed, "{s_amb}");
+        assert_eq!(s_amb["status"], "ambiguous");
+        let (s_ext, s_ext_out) = run(json!({"op":"step","step_id":"abcdef12-2222"}))?;
+        assert_eq!(s_ext_out, OperationOutcome::Succeeded, "{s_ext}");
+        assert_eq!(s_ext["step_id"], json!(step_amb_b));
+        let (s_foreign, s_foreign_out) = run(json!({"op":"step","step_id":"98765432"}))?;
+        assert_eq!(s_foreign_out, OperationOutcome::Failed, "{s_foreign}");
+        assert_eq!(s_foreign["status"], "not_found");
+
+        // 3. op=step with event_id: 8-char unique, ambiguous >=2, extended disambiguation, foreign isolated.
+        let (e_res, e_out) = run(json!({"op":"step","event_id":"22334455"}))?;
+        assert_eq!(e_out, OperationOutcome::Succeeded, "{e_res}");
+        assert_eq!(e_res["step_id"], json!(step_unique));
+        let (e_amb, e_amb_out) = run(json!({"op":"step","event_id":"ccddee11"}))?;
+        assert_eq!(e_amb_out, OperationOutcome::Failed, "{e_amb}");
+        assert_eq!(e_amb["status"], "ambiguous");
+        let (e_ext, e_ext_out) = run(json!({"op":"step","event_id":"ccddee11-1111"}))?;
+        assert_eq!(e_ext_out, OperationOutcome::Succeeded, "{e_ext}");
+        assert_eq!(e_ext["step_id"], json!(step_amb_a));
+        let (e_foreign, e_foreign_out) = run(json!({"op":"step","event_id":"778899aa"}))?;
+        assert_eq!(e_foreign_out, OperationOutcome::Failed, "{e_foreign}");
+        assert_eq!(e_foreign["status"], "not_found");
+
+        // 4. SQLite EXPLAIN QUERY PLAN asserts index/PK SEARCH with zero full-table SCAN on all 4 prefix queries.
+        let conn = rusqlite::Connection::open(&db)?;
+        for (name, sql) in [
+            (
+                "tasks_prefix",
+                "EXPLAIN QUERY PLAN SELECT data FROM tasks WHERE task_id >= '33445566' AND task_id < '33445567' ORDER BY task_id LIMIT 256",
+            ),
+            (
+                "subject_steps_prefix",
+                "EXPLAIN QUERY PLAN SELECT step_id, branch_id, step_no FROM subject_steps WHERE step_id >= '12345678' AND step_id < '12345679' ORDER BY step_id LIMIT 256",
+            ),
+            (
+                "session_events_prefix",
+                "EXPLAIN QUERY PLAN SELECT event_id, session_id, seq FROM session_events WHERE event_id >= '22334455' AND event_id < '22334456' ORDER BY event_id LIMIT 256",
+            ),
+            (
+                "subject_raw_inputs_prefix",
+                "EXPLAIN QUERY PLAN SELECT i.source_event_id, i.session_id, i.seq, e.session_id, e.seq FROM subject_raw_inputs i JOIN session_events e ON e.event_id = i.raw_event_id WHERE i.source_event_id >= '22334455' AND i.source_event_id < '22334456' ORDER BY i.source_event_id LIMIT 256",
+            ),
+        ] {
+            let plans: Vec<String> = conn
+                .prepare(sql)?
+                .query_map([], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(
+                plans.iter().all(|p| !p.contains("SCAN")) && plans.iter().any(|p| p.contains("SEARCH")),
+                "{name} query plan must use index SEARCH with no full-table SCAN: {plans:?}"
+            );
+        }
+
+        drop(conn);
+        drop(handler);
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }

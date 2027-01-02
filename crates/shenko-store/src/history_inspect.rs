@@ -45,6 +45,19 @@ pub struct StepNeighbors {
     pub assistant_seq: Option<i64>,
 }
 
+/// Bounded lookup cap for index-range UUID prefix scans; loops still return
+/// immediately as soon as two distinct visible matches establish ambiguity.
+pub(crate) const PREFIX_SCAN_CAP: i64 = 256;
+
+/// Result of resolving an 8–35 character canonical UUID prefix within a
+/// branch-scoped, index-backed range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdPrefixMatch {
+    Unique(EntityId),
+    NotFound,
+    Ambiguous(Vec<EntityId>),
+}
+
 impl Store {
     /// 原始消息可被多次选入，事件链接指向可见历史中首次处理它的步骤。
     pub fn history_coordinates(
@@ -359,5 +372,66 @@ impl Store {
             hi = lower - 1;
         }
         Ok(None)
+    }
+
+    /// Resolve a canonical lowercase `step_id` prefix `[canonical, upper)` on
+    /// `branch` (visible through `through`) using the primary-key B-tree range
+    /// scan on `subject_steps`.
+    pub fn resolve_branch_step_id_prefix(
+        &self,
+        branch: EntityId,
+        through: i64,
+        canonical: &str,
+        upper: &str,
+    ) -> Result<IdPrefixMatch> {
+        if through < 0 {
+            return Ok(IdPrefixMatch::NotFound);
+        }
+        let candidates = {
+            let conn = self.ledger.conn.lock();
+            let lineage = branch_lineage(&conn, branch)?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT step_id, branch_id, step_no
+                 FROM subject_steps
+                 WHERE step_id >= ?1 AND step_id < ?2
+                 ORDER BY step_id
+                 LIMIT ?3",
+            )?;
+            let mut rows = stmt.query(params![canonical, upper, PREFIX_SCAN_CAP])?;
+            let mut in_lineage = Vec::new();
+            while let Some(row) = rows.next()? {
+                let raw_step: String = row.get(0)?;
+                let raw_branch: String = row.get(1)?;
+                let step_no: u64 = row.get(2)?;
+                let (Ok(step_id), Ok(scope)) =
+                    (raw_step.parse::<EntityId>(), raw_branch.parse::<EntityId>())
+                else {
+                    continue;
+                };
+                if lineage
+                    .iter()
+                    .any(|s| s.branch_id == scope && s.max_step_no.is_none_or(|max| step_no <= max))
+                {
+                    in_lineage.push(step_id);
+                }
+            }
+            in_lineage
+        };
+        let mut matches = Vec::new();
+        for candidate in candidates {
+            if matches.contains(&candidate) {
+                continue;
+            }
+            if self.history_step_neighbors(branch, candidate, through)?.is_some() {
+                matches.push(candidate);
+                if matches.len() >= 2 {
+                    return Ok(IdPrefixMatch::Ambiguous(matches));
+                }
+            }
+        }
+        Ok(match matches.as_slice() {
+            [only] => IdPrefixMatch::Unique(*only),
+            _ => IdPrefixMatch::NotFound,
+        })
     }
 }

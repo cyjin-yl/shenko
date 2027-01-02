@@ -15297,3 +15297,183 @@ async fn semantic_wait_schema_and_parse_enforce_per_action_matrix_and_600s_no_re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn obligation_origin_event_id_short_prefix_resolution_and_replay_compat() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let now = chrono::Utc::now();
+
+    // Seed two colliding historical events on current branch and one event on a foreign branch.
+    let hist_unique: EntityId = "11223344-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse()?;
+    let hist_amb_a: EntityId = "aabbccdd-1111-4111-8111-111111111111".parse()?;
+    let hist_amb_b: EntityId = "aabbccdd-2222-4222-8222-222222222222".parse()?;
+    let foreign_evt: EntityId = "55667788-ffff-4fff-8fff-ffffffffffff".parse()?;
+    for (id, text) in [
+        (hist_unique, "历史待办来源一"),
+        (hist_amb_a, "历史冲突来源甲"),
+        (hist_amb_b, "历史冲突来源乙"),
+    ] {
+        store.append_subject_raw_fact(&subject.head, id, "user", &serde_json::json!({"v":1,"text":text}))?;
+    }
+    let foreign_branch = EntityId::new();
+    {
+        let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+        conn.execute(
+            "INSERT INTO raw_sessions(session_id,agent_id,started_at,data) VALUES(?1,?2,datetime('now'),'{}')",
+            rusqlite::params![foreign_branch.to_string(), agent.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO session_events(event_id,session_id,seq,event_type,role,data,created_at)
+             VALUES(?1,?2,1,'user','user',?3,datetime('now'))",
+            rusqlite::params![
+                foreign_evt.to_string(),
+                foreign_branch.to_string(),
+                serde_json::json!({"v":1,"text":"外部分支事件"}).to_string(),
+            ],
+        )?;
+    }
+
+    // Current turn visible event with unique 8-char prefix.
+    let cur_evt = shenko_types::inbox::InboxEvent {
+        event_id: "99aabbcc-3333-4333-8333-333333333333".parse()?,
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        source: "web_ui".into(),
+        payload: serde_json::json!({"text":"当前轮消息"}),
+        created_at: now,
+    };
+    store.retain_inbox_event(agent, &cur_evt)?;
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    execute_step(1, std::slice::from_ref(&cur_evt), &mut subject, &cancel).await?;
+
+    // 1. Current-turn 8-char prefix + historical 8-char prefix + full UUID all resolve and commit at S1;
+    //    ambiguous prefix, missing prefix, and foreign-branch prefix turn into clear ToolErrors.
+    let calls = [
+        ("obligation", serde_json::json!({"description":"跟进本轮短前缀","origin_event_id":"99aabbcc"})),
+        ("obligation", serde_json::json!({"description":"跟进历史短前缀","origin_event_id":"11223344"})),
+        ("obligation", serde_json::json!({"description":"跟进完整 UUID","origin_event_id":hist_amb_a.to_string()})),
+        ("obligation", serde_json::json!({"description":"冲突前缀应拒收","origin_event_id":"aabbccdd"})),
+        ("obligation", serde_json::json!({"description":"不存在前缀应拒收","origin_event_id":"deadbeef"})),
+        ("obligation", serde_json::json!({"description":"外部分支前缀应隔离","origin_event_id":"55667788"})),
+    ];
+    let committed_step_id = subject.step.step_id;
+    let raw_body = chat_body("已登记待办。", &calls);
+    record_result_with_response(&store, &mut subject, "已登记待办。", &raw_body);
+    let open = tokio_util::sync::CancellationToken::new();
+    execute_step(1, &[], &mut subject, &open)
+        .await?
+        .context("step with valid and invalid obligation prefixes must commit")?;
+
+    let committed_step = store
+        .get_step(&subject.head.branch_id, committed_step_id)?
+        .context("committed step")?;
+    let decision_ref = committed_step.decision_ref.as_ref().context("decision_ref")?;
+    let decision: StepDecision =
+        serde_json::from_slice(&store.cas.read_object(&decision_ref.digest)?)?;
+
+    let resolved_origins: Vec<Option<EntityId>> = decision
+        .pending_obligations
+        .iter()
+        .map(|o| o.origin_event_id)
+        .collect();
+    assert_eq!(resolved_origins, vec![Some(cur_evt.event_id), Some(hist_unique), Some(hist_amb_a)]);
+
+    let tool_errors: Vec<&str> = decision
+        .output
+        .controls
+        .iter()
+        .filter_map(|c| match &c.action {
+            shenko_types::output::OutputAction::ToolError { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_errors.len(), 3, "{tool_errors:?}");
+    assert!(
+        tool_errors[0].contains("歧义")
+            && tool_errors[0].contains(&hist_amb_a.to_string())
+            && tool_errors[0].contains(&hist_amb_b.to_string()),
+        "{}",
+        tool_errors[0]
+    );
+    assert!(tool_errors[1].contains("未匹配"), "{}", tool_errors[1]);
+    assert!(tool_errors[2].contains("未匹配"), "{}", tool_errors[2]);
+
+    // 2. Legacy sealed ObligationSpec & StepDecision JSON with full UUID still deserialize cleanly.
+    let legacy_spec: shenko_types::output::ObligationSpec = serde_json::from_value(serde_json::json!({
+        "description": "旧封存待办",
+        "origin_event_id": hist_unique.to_string()
+    }))?;
+    assert_eq!(legacy_spec.origin_event_id, Some(hist_unique));
+    let roundtrip_decision: StepDecision =
+        serde_json::from_slice(&serde_json::to_vec(&decision)?)?;
+    assert_eq!(roundtrip_decision.pending_obligations.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_visible_text_strips_residual_end_and_keeps_require_end_strict() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    // 1. Default native mode (require_output_end=false): strips trailing \n\n[end] and leading [end]  residual,
+    //    while preserving fenced code blocks and prose mentions, and passes S1 validate_native_controls.
+    let mut subject = state(store.clone(), agent)?;
+    let input = message("请回复并附上代码示例");
+    admit_web_event(&store, agent, "native-end-strip", &input);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    execute_step(1, &[input], &mut subject, &cancel).await?;
+
+    let committed_step_id = subject.step.step_id;
+    let raw = "[end]  代码里的 [end] 标记保留。\n```text\n[end]\n```\n\n[end]   ";
+    let body = chat_body(raw, &[]);
+    record_result_with_response(&store, &mut subject, raw, &body);
+    let open = tokio_util::sync::CancellationToken::new();
+    execute_step(1, &[], &mut subject, &open)
+        .await?
+        .context("native response with residual [end] must commit cleanly")?;
+    let committed_step = store
+        .get_step(&subject.head.branch_id, committed_step_id)?
+        .context("committed step")?;
+    let decision_ref = committed_step.decision_ref.as_ref().context("decision_ref")?;
+    let decision: StepDecision =
+        serde_json::from_slice(&store.cas.read_object(&decision_ref.digest)?)?;
+    assert_eq!(
+        decision.output.text,
+        "代码里的 [end] 标记保留。\n```text\n[end]\n```\n\n"
+    );
+
+    // 2. When require_output_end=true, truncated output without standalone [end] is still rejected.
+    let (_dir2, store2, agent2) = fixture();
+    let mut strict = state(store2.clone(), agent2)?.with_output_end_required(true);
+    let input2 = message("严格截断测试");
+    admit_web_event(&store2, agent2, "strict-end-check", &input2);
+    execute_step(1, &[input2], &mut strict, &cancel).await?;
+    let truncated = "[end]  只写了一半";
+    let truncated_body = chat_body(truncated, &[]);
+    record_result_with_response(&store2, &mut strict, truncated, &truncated_body);
+    let frozen2 = super::frozen_input(&store2, &strict.step)?;
+    let outcome2 = store2.recorded_model_outcome(&strict.step)?;
+    let err = crate::native_output::parse(
+        strict.step.step_id,
+        outcome2.result_ref.clone(),
+        truncated,
+        &outcome2,
+        frozen2.offered_tools.as_deref().unwrap(),
+        &crate::native_output::DecisionContext {
+            channels: &strict.channels,
+            events: &frozen2.events,
+            store: &store2,
+            child_only: &[],
+            source: &frozen2.context.source,
+            wait: frozen2.semantic_wait.as_ref(),
+        },
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, ShenkoError::Protocol(p) if p.code == "MODEL_RESULT_INCOMPLETE"),
+        "require_output_end=true must still reject truncated turn: {err:?}"
+    );
+    Ok(())
+}

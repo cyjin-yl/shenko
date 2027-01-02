@@ -1117,6 +1117,197 @@ impl Store {
         Ok(false)
     }
 
+    /// Resolve a canonical lowercase event ID prefix `[canonical, upper)` within
+    /// `branch`'s visible history through `through` using only primary-key and
+    /// `idx_subject_raw_inputs_source_session` range scans.
+    pub fn resolve_branch_event_id_prefix(
+        &self,
+        branch: EntityId,
+        through: i64,
+        canonical: &str,
+        upper: &str,
+    ) -> Result<crate::history_inspect::IdPrefixMatch, ShenkoError> {
+        Self::resolve_branch_event_id_prefix_on(
+            &self.ledger.conn.lock(),
+            branch,
+            through,
+            canonical,
+            upper,
+        )
+    }
+
+    pub(crate) fn resolve_branch_event_id_prefix_on(
+        conn: &rusqlite::Connection,
+        branch: EntityId,
+        through: i64,
+        canonical: &str,
+        upper: &str,
+    ) -> Result<crate::history_inspect::IdPrefixMatch, ShenkoError> {
+        use crate::history_inspect::{IdPrefixMatch, PREFIX_SCAN_CAP};
+
+        if through < 0 {
+            return Ok(IdPrefixMatch::NotFound);
+        }
+        let segments = crate::subject_branches::history_segments(conn, branch, 0, through)?;
+        if segments.is_empty() {
+            return Ok(IdPrefixMatch::NotFound);
+        }
+        let in_segments = |raw_session: &str, seq: i64| -> bool {
+            raw_session.parse::<EntityId>().is_ok_and(|session| {
+                segments
+                    .iter()
+                    .any(|(scope, lo, hi)| *scope == session && seq >= *lo && seq <= *hi)
+            })
+        };
+        let mut matches: Vec<EntityId> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT event_id, session_id, seq
+                     FROM session_events
+                     WHERE event_id >= ?1 AND event_id < ?2
+                     ORDER BY event_id
+                     LIMIT ?3",
+                )
+                .map_err(storage_error)?;
+            let mut rows = stmt
+                .query(params![canonical, upper, PREFIX_SCAN_CAP])
+                .map_err(storage_error)?;
+            while let Some(row) = rows.next().map_err(storage_error)? {
+                let raw_id: String = row.get(0).map_err(storage_error)?;
+                let raw_session: String = row.get(1).map_err(storage_error)?;
+                let seq: i64 = row.get(2).map_err(storage_error)?;
+                if !in_segments(&raw_session, seq) {
+                    continue;
+                }
+                let Ok(id) = raw_id.parse::<EntityId>() else {
+                    continue;
+                };
+                if !matches.contains(&id) {
+                    matches.push(id);
+                    if matches.len() >= 2 {
+                        return Ok(IdPrefixMatch::Ambiguous(matches));
+                    }
+                }
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT i.source_event_id, i.session_id, i.seq, e.session_id, e.seq
+                     FROM subject_raw_inputs i
+                     JOIN session_events e ON e.event_id = i.raw_event_id
+                     WHERE i.source_event_id >= ?1 AND i.source_event_id < ?2
+                     ORDER BY i.source_event_id
+                     LIMIT ?3",
+                )
+                .map_err(storage_error)?;
+            let mut rows = stmt
+                .query(params![canonical, upper, PREFIX_SCAN_CAP])
+                .map_err(storage_error)?;
+            while let Some(row) = rows.next().map_err(storage_error)? {
+                let raw_source_id: String = row.get(0).map_err(storage_error)?;
+                let i_session: String = row.get(1).map_err(storage_error)?;
+                let i_seq: i64 = row.get(2).map_err(storage_error)?;
+                let e_session: String = row.get(3).map_err(storage_error)?;
+                let e_seq: i64 = row.get(4).map_err(storage_error)?;
+                if i_session != e_session || i_seq != e_seq || !in_segments(&i_session, i_seq) {
+                    continue;
+                }
+                let Ok(id) = raw_source_id.parse::<EntityId>() else {
+                    continue;
+                };
+                if !matches.contains(&id) {
+                    matches.push(id);
+                    if matches.len() >= 2 {
+                        return Ok(IdPrefixMatch::Ambiguous(matches));
+                    }
+                }
+            }
+        }
+        Ok(match matches.as_slice() {
+            [only] => IdPrefixMatch::Unique(*only),
+            _ => IdPrefixMatch::NotFound,
+        })
+    }
+
+    /// Resolve an `obligation.origin_event_id` string (full UUID or 8–35 char
+    /// unambiguous hex/hyphen prefix). Visible current-turn events take
+    /// priority; if none match, falls back to the branch's sealed history.
+    pub fn resolve_obligation_origin_ref(
+        &self,
+        candidates: &[EntityId],
+        source: &SubjectContextRef,
+        raw: &str,
+    ) -> Result<EntityId, String> {
+        Self::resolve_obligation_origin_ref_on(&self.ledger.conn.lock(), candidates, source, raw)
+    }
+
+    pub(crate) fn resolve_obligation_origin_ref_on(
+        conn: &rusqlite::Connection,
+        candidates: &[EntityId],
+        source: &SubjectContextRef,
+        raw: &str,
+    ) -> Result<EntityId, String> {
+        use crate::history_inspect::IdPrefixMatch;
+        use shenko_types::output::{
+            EntityIdRef, format_ambiguous_id_candidates, parse_entity_id_ref,
+        };
+
+        let (trimmed, canonical, upper) = match parse_entity_id_ref(raw, "origin_event_id")? {
+            EntityIdRef::Exact(full) => return Ok(full),
+            EntityIdRef::Prefix {
+                raw,
+                canonical,
+                upper,
+            } => (raw, canonical, upper),
+        };
+        let mut turn_matches: Vec<EntityId> = Vec::new();
+        for candidate in candidates {
+            if !turn_matches.contains(candidate) && candidate.to_string().starts_with(&canonical) {
+                turn_matches.push(*candidate);
+            }
+        }
+        match turn_matches.as_slice() {
+            [only] => return Ok(*only),
+            many if many.len() >= 2 => {
+                let conflicts = format_ambiguous_id_candidates(many);
+                return Err(format!(
+                    "origin_event_id 前缀 {trimmed:?} 存在歧义，匹配到多个本轮事件（{}），请提供更长前缀或完整 UUID。",
+                    conflicts.join("、")
+                ));
+            }
+            _ => {}
+        }
+        let Some(leaf) = source.leaf_seq else {
+            return Err(format!(
+                "origin_event_id 前缀 {trimmed:?} 未匹配本轮或本分支已封存历史中的任何事件。请核对前缀、提供完整 UUID 或省略此字段。"
+            ));
+        };
+        let through = i64::try_from(leaf).map_err(|error| error.to_string())?;
+        match Self::resolve_branch_event_id_prefix_on(
+            conn,
+            source.scope_id,
+            through,
+            &canonical,
+            &upper,
+        )
+        .map_err(|error| error.to_string())?
+        {
+            IdPrefixMatch::Unique(id) => Ok(id),
+            IdPrefixMatch::Ambiguous(conflicts) => {
+                let listed = format_ambiguous_id_candidates(&conflicts);
+                Err(format!(
+                    "origin_event_id 前缀 {trimmed:?} 存在歧义，在本分支已封存历史中匹配到多个事件（{}），请提供更长前缀或完整 UUID。",
+                    listed.join("、")
+                ))
+            }
+            IdPrefixMatch::NotFound => Err(format!(
+                "origin_event_id 前缀 {trimmed:?} 未匹配本轮或本分支已封存历史中的任何事件。请核对前缀、提供完整 UUID 或省略此字段。"
+            )),
+        }
+    }
+
     /// 只读取这次 S0 之前在该分支实际呈现过的原件。读历史不会重新投递它。
     pub fn input_in_frozen_history(&self, source: &SubjectContextRef, id: EntityId)
         -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError>

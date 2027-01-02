@@ -60,12 +60,12 @@ impl Store {
             || output.direct_input_ids != plan.direct_input_ids || output.controls.len() != outcome.tool_calls.len()
             || catalog.len() != plan.offered_tools.len()
             || !plan.offered_tools.iter().map(OfferedTool::declaration).eq(plan.payload.tools) { return Err(invalid()); }
-        // 原始引用指向 provider 的完整响应；可见正文是该响应去掉 S0 要求的结束行。
+        // 原始引用指向 provider 的完整响应；可见正文按本轮是否要求结束行剥离独立 [end]。
         let raw = self.obligation_object_bytes(&output.raw_ref).map_err(|error| ShenkoError::storage(error.to_string()))?;
         let raw = String::from_utf8(raw).map_err(|_| invalid())?;
-        let visible = if plan.context.payload_layout.as_ref().is_some_and(|layout| layout.require_output_end) {
-            shenko_types::output::require_turn_end(&raw, !outcome.tool_calls.is_empty()).map_err(|_| invalid())?
-        } else { raw };
+        let require_end = plan.context.payload_layout.as_ref().is_some_and(|layout| layout.require_output_end);
+        let visible = shenko_types::output::extract_native_visible_text(&raw, !outcome.tool_calls.is_empty(), require_end)
+            .map_err(|_| invalid())?;
         if output.text != visible { return Err(invalid()); }
         let mut seen = HashSet::new();
         let mut delegates = HashSet::new();
@@ -203,6 +203,22 @@ impl Store {
                         arguments = shenko_types::output::resolve_disposition_args(
                             arguments,
                             &candidates,
+                        )
+                        .map_err(|_| invalid())?;
+                    }
+                    if call.name == "obligation" {
+                        let candidates: Vec<EntityId> =
+                            plan.events.iter().map(|event| event.event_id).collect();
+                        arguments = shenko_types::output::resolve_obligation_args_with(
+                            arguments,
+                            |raw| {
+                                Self::resolve_obligation_origin_ref_on(
+                                    tx,
+                                    &candidates,
+                                    &plan.context.source,
+                                    raw,
+                                )
+                            },
                         )
                         .map_err(|_| invalid())?;
                     }

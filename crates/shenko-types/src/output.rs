@@ -14,6 +14,96 @@ pub struct OutputSpan {
 /// Store re-derives the visible text from the sealed response at S1.
 pub const TURN_END: &str = "[end]";
 
+/// If `line` starts with an optional CommonMark paragraph indent (0–3 ASCII
+/// spaces), the literal `[end]` marker, and at least two ASCII spaces or a tab
+/// followed by non-whitespace text, return the byte offset inside `line` where
+/// the real body begins.
+///
+/// Requiring two+ spaces or a tab distinguishes leaked leading `[end]  正文`
+/// residuals from ordinary prose sentences whose subject is `[end]`.
+pub fn leading_inline_turn_end_body_offset(line: &str) -> Option<usize> {
+    let content = control_line_content(line)?;
+    let after = content.strip_prefix(TURN_END)?;
+    let bytes = after.as_bytes();
+    let mut idx = 0;
+    let mut spaces = 0usize;
+    let mut has_tab = false;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b' ' => {
+                spaces += 1;
+                idx += 1;
+            }
+            b'\t' => {
+                has_tab = true;
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    if !(spaces >= 2 || has_tab) || after[idx..].trim().is_empty() {
+        return None;
+    }
+    let content_offset = line.len() - content.len();
+    Some(content_offset + TURN_END.len() + idx)
+}
+
+/// Extract the visible body of a native `tool_calls` model response.
+///
+/// When `require_end` is true, enforces the sealed output-end contract via
+/// [`require_turn_end`] (missing standalone `[end]` without following tool
+/// calls fails with `MODEL_RESULT_INCOMPLETE`, and non-whitespace content
+/// after a standalone `[end]` line fails with `CONTROL_PROTOCOL_INVALID`).
+///
+/// When `require_end` is false, strips top-level standalone `[end]` control
+/// lines outside CommonMark literal ranges and any leading inline `[end]  ` /
+/// `[end]\t` residual before the first visible text, matching the live
+/// `ControlGate::turn_end_only` stream projection.
+pub fn extract_native_visible_text(
+    raw: &str,
+    calls_follow: bool,
+    require_end: bool,
+) -> Result<String, crate::error::ShenkoError> {
+    if require_end {
+        require_turn_end(raw, calls_follow)
+    } else {
+        Ok(strip_native_turn_end(raw))
+    }
+}
+
+/// Strip residual top-level `[end]` markers from native visible text when the
+/// strict output-end contract is not required for the turn.
+pub fn strip_native_turn_end(raw: &str) -> String {
+    let source = OutputSource::new(raw);
+    let mut out = String::with_capacity(raw.len());
+    let mut offset = 0;
+    let mut seen_visible = false;
+    for chunk in raw.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        let start = offset;
+        offset += chunk.len();
+        if control_line_content(line).is_some_and(|content| content.trim_end() == TURN_END)
+            && source.is_control_line(start, line)
+        {
+            continue;
+        }
+        if !seen_visible {
+            if let Some(body_offset) = leading_inline_turn_end_body_offset(line)
+                && source.is_control_line(start, line)
+            {
+                out.push_str(&chunk[body_offset..]);
+                seen_visible = true;
+                continue;
+            }
+            if !line.trim().is_empty() {
+                seen_visible = true;
+            }
+        }
+        out.push_str(chunk);
+    }
+    out
+}
+
 /// The sealed output-end contract. The model closes its visible content with
 /// the same standalone `[end]` control line the legacy parser requires, and a
 /// result without it stays incomplete. Content after the end line is refused
@@ -39,6 +129,8 @@ pub fn require_turn_end(raw: &str, calls_follow: bool) -> Result<String, crate::
     let source = OutputSource::new(raw);
     let mut offset = 0;
     let mut ended_at = None;
+    let mut leading_strip: Option<std::ops::Range<usize>> = None;
+    let mut seen_visible = false;
     for (index, chunk) in raw.split_inclusive('\n').enumerate() {
         let line_no = index as u64 + 1;
         let line = chunk.trim_end_matches(['\r', '\n']);
@@ -54,21 +146,38 @@ pub fn require_turn_end(raw: &str, calls_follow: bool) -> Result<String, crate::
             && source.is_control_line(start, line)
         {
             ended_at = Some(start);
+            continue;
+        }
+        if !seen_visible {
+            if let Some(body_offset) = leading_inline_turn_end_body_offset(line)
+                && source.is_control_line(start, line)
+            {
+                leading_strip = Some(start..(start + body_offset));
+                seen_visible = true;
+            } else if !line.trim().is_empty() {
+                seen_visible = true;
+            }
         }
     }
-    match ended_at {
-        Some(start) => Ok(raw[..start].to_owned()),
-        None if calls_follow => Ok(raw.to_owned()),
-        None => Err(ProtocolError::new(
-            "MODEL_RESULT_INCOMPLETE",
-            ErrorScope::Request,
-            RetryStrategy::NewRevision,
-        )
-        .with_details(serde_json::json!({
-            "reason": format!("没有收到本轮要求的结束行。同一次回复的正文总是排在工具调用之前：请写出完整可见正文，在正文最后单独一行写 {TURN_END}，然后再发起本轮的工具调用。"),
-        }))
-        .into()),
-    }
+    let prefix = match ended_at {
+        Some(start) => &raw[..start],
+        None if calls_follow => raw,
+        None => {
+            return Err(ProtocolError::new(
+                "MODEL_RESULT_INCOMPLETE",
+                ErrorScope::Request,
+                RetryStrategy::NewRevision,
+            )
+            .with_details(serde_json::json!({
+                "reason": format!("没有收到本轮要求的结束行。同一次回复的正文总是排在工具调用之前：请写出完整可见正文，在正文最后单独一行写 {TURN_END}，然后再发起本轮的工具调用。"),
+            }))
+            .into());
+        }
+    };
+    Ok(match leading_strip {
+        Some(range) => format!("{}{}", &prefix[..range.start], &prefix[range.end..]),
+        None => prefix.to_owned(),
+    })
 }
 
 /// Return a control line's content after CommonMark's optional paragraph
@@ -880,39 +989,118 @@ pub fn minimal_event_id_prefix(event_id: EntityId, universe: &[EntityId]) -> Str
     }
 }
 
+/// Parsed UUID input that accepts either a full canonical `EntityId` or an
+/// 8–35 character hex/hyphen prefix normalized to canonical lowercase
+/// hyphenated form, with an exclusive ASCII upper bound for SQLite B-tree
+/// range scans (`col >= canonical AND col < upper`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntityIdRef {
+    Exact(EntityId),
+    Prefix {
+        /// Original trimmed user/model input for diagnostics.
+        raw: String,
+        /// Canonical lowercase hyphenated prefix (e.g. `"d60fa98d"` or `"d60fa98d-1111"`).
+        canonical: String,
+        /// Exclusive ASCII upper bound such that `id >= canonical && id < upper`
+        /// iff `id.starts_with(canonical)` for canonical lowercase UUID strings.
+        upper: String,
+    },
+}
+
+/// Parse a full UUID or an 8–35 character hex/hyphen prefix.
+pub fn parse_entity_id_ref(raw: &str, label: &str) -> Result<EntityIdRef, String> {
+    let trimmed = raw.trim();
+    if let Ok(full) = trimmed.parse::<EntityId>() {
+        return Ok(EntityIdRef::Exact(full));
+    }
+    let canonical = normalize_uuid_prefix(trimmed).ok_or_else(|| {
+        format!("无效的 {label} {trimmed:?}：请提供完整 UUID 或 8 位以上十六进制前缀")
+    })?;
+    let last = canonical
+        .as_bytes()
+        .last()
+        .copied()
+        .ok_or_else(|| format!("无效的 {label} {trimmed:?}"))?;
+    let mut upper = canonical[..canonical.len() - 1].to_owned();
+    upper.push(char::from(last + 1));
+    Ok(EntityIdRef::Prefix {
+        raw: trimmed.to_owned(),
+        canonical,
+        upper,
+    })
+}
+
+fn normalize_uuid_prefix(trimmed: &str) -> Option<String> {
+    if !(8..=35).contains(&trimmed.len()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if bytes.contains(&b'-') {
+        let mut hex_count = 0usize;
+        for (idx, &byte) in bytes.iter().enumerate() {
+            if matches!(idx, 8 | 13 | 18 | 23) {
+                if byte != b'-' {
+                    return None;
+                }
+            } else if byte.is_ascii_hexdigit() {
+                hex_count += 1;
+            } else {
+                return None;
+            }
+        }
+        if hex_count < 8 {
+            return None;
+        }
+        Some(lower)
+    } else {
+        if bytes.len() > 31 || !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut out = String::with_capacity(bytes.len() + 4);
+        for (idx, &byte) in bytes.iter().enumerate() {
+            if matches!(idx, 8 | 12 | 16 | 20) {
+                out.push('-');
+            }
+            out.push(char::from(byte));
+        }
+        Some(out)
+    }
+}
+
+/// Format minimal distinguishing prefixes alongside canonical IDs for an
+/// ambiguous short-prefix diagnostic so a caller knows how much to extend.
+pub fn format_ambiguous_id_candidates(conflicts: &[EntityId]) -> Vec<String> {
+    conflicts
+        .iter()
+        .map(|id| {
+            let prefix = minimal_event_id_prefix(*id, conflicts);
+            let full = id.to_string();
+            if prefix == full {
+                full
+            } else {
+                format!("{prefix} ({full})")
+            }
+        })
+        .collect()
+}
+
 /// Resolve a full UUID or an unambiguous 8–35 character hex/hyphen prefix
 /// against the visible candidate event IDs of the current step.
 ///
 /// Full UUID strings parse directly without consulting `candidates` so later
 /// checks can still distinguish unselected or already-settled durable events.
 pub fn resolve_event_id_prefix(raw: &str, candidates: &[EntityId]) -> Result<EntityId, String> {
-    let trimmed = raw.trim();
-    if let Ok(full) = trimmed.parse::<EntityId>() {
-        return Ok(full);
-    }
-    let valid_prefix = (8..=35).contains(&trimmed.len())
-        && trimmed
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-        && trimmed.bytes().any(|byte| byte.is_ascii_hexdigit());
-    if !valid_prefix {
-        return Err(format!(
-            "无效的事件 ID {trimmed:?}：请提供完整 UUID 或 8 位以上十六进制前缀"
-        ));
-    }
-    let needle = trimmed.to_ascii_lowercase();
-    let has_hyphen = needle.contains('-');
+    let (trimmed, canonical) = match parse_entity_id_ref(raw, "事件 ID")? {
+        EntityIdRef::Exact(full) => return Ok(full),
+        EntityIdRef::Prefix { raw, canonical, .. } => (raw, canonical),
+    };
     let mut matches: Vec<EntityId> = Vec::new();
     for candidate in candidates {
         if matches.contains(candidate) {
             continue;
         }
-        let matched = if has_hyphen {
-            candidate.to_string().starts_with(&needle)
-        } else {
-            candidate.as_uuid().simple().to_string().starts_with(&needle)
-        };
-        if matched {
+        if candidate.to_string().starts_with(&canonical) {
             matches.push(*candidate);
         }
     }
@@ -923,7 +1111,7 @@ pub fn resolve_event_id_prefix(raw: &str, candidates: &[EntityId]) -> Result<Ent
             candidates.len()
         )),
         many => {
-            let conflicts: Vec<String> = many.iter().map(EntityId::to_string).collect();
+            let conflicts = format_ambiguous_id_candidates(many);
             Err(format!(
                 "事件 ID 前缀 {trimmed:?} 存在歧义，匹配到 {} 个本轮事件（{}），请提供更长前缀或完整 event_id",
                 many.len(),
@@ -931,6 +1119,28 @@ pub fn resolve_event_id_prefix(raw: &str, candidates: &[EntityId]) -> Result<Ent
             ))
         }
     }
+}
+
+/// Resolve an optional short `origin_event_id` prefix inside raw `obligation`
+/// tool arguments using `resolve_origin`, returning canonical full UUID
+/// strings while leaving all other fields untouched for typed validation.
+pub fn resolve_obligation_args_with<F>(
+    mut value: serde_json::Value,
+    mut resolve_origin: F,
+) -> Result<serde_json::Value, String>
+where
+    F: FnMut(&str) -> Result<EntityId, String>,
+{
+    let Some(obj) = value.as_object_mut() else {
+        return Ok(value);
+    };
+    if let Some(origin) = obj.get_mut("origin_event_id")
+        && let Some(raw) = origin.as_str()
+    {
+        let resolved = resolve_origin(raw)?;
+        *origin = serde_json::Value::String(resolved.to_string());
+    }
+    Ok(value)
 }
 
 /// Resolve any short `event_id` / `event_ids` prefixes inside raw `dispose`
@@ -985,9 +1195,9 @@ pub struct ObligationSpec {
     pub depends_on_task_id: Option<EntityId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_condition: Option<String>,
-    /// The durable event this obligation answers; required when the
-    /// obligation answers a specific input.
+    /// 对应的输入事件 ID（支持本轮或本分支历史里的 8 位以上无歧义短前缀，或完整 UUID）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
     pub origin_event_id: Option<EntityId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -1338,5 +1548,89 @@ mod disposition_prefix_tests {
             assert!(!prefix.ends_with('-'), "prefix must not end with hyphen: {prefix}");
             assert_eq!(resolve_event_id_prefix(&prefix, &universe).unwrap(), id);
         }
+    }
+
+    #[test]
+    fn entity_id_ref_and_native_turn_end_extraction() {
+        use super::{EntityIdRef, extract_native_visible_text, parse_entity_id_ref};
+
+        let full: EntityId = "d60fa98d-1111-4111-8111-111111111111".parse().unwrap();
+        assert_eq!(
+            parse_entity_id_ref(&full.to_string(), "task_id").unwrap(),
+            EntityIdRef::Exact(full)
+        );
+        let p8 = parse_entity_id_ref("D60FA98D", "task_id").unwrap();
+        assert_eq!(
+            p8,
+            EntityIdRef::Prefix {
+                raw: "D60FA98D".into(),
+                canonical: "d60fa98d".into(),
+                upper: "d60fa98e".into(),
+            }
+        );
+        // Hyphenless 12-char hex normalizes to canonical hyphenated range.
+        let p12 = parse_entity_id_ref("d60fa98d1111", "task_id").unwrap();
+        assert_eq!(
+            p12,
+            EntityIdRef::Prefix {
+                raw: "d60fa98d1111".into(),
+                canonical: "d60fa98d-1111".into(),
+                upper: "d60fa98d-1112".into(),
+            }
+        );
+        let full_str = full.to_string();
+        if let EntityIdRef::Prefix { canonical, upper, .. } = p12 {
+            assert!(full_str.as_str() >= canonical.as_str() && full_str.as_str() < upper.as_str());
+        }
+        assert!(parse_entity_id_ref("d60fa98", "task_id").is_err());
+        assert!(parse_entity_id_ref("d60f-a98d", "task_id").is_err());
+        assert!(parse_entity_id_ref("--------", "task_id").is_err());
+
+        // Native visible text stripping when require_end=false.
+        assert_eq!(
+            extract_native_visible_text("结论已写完。\n\n[end]", false, false).unwrap(),
+            "结论已写完。\n\n"
+        );
+        assert_eq!(
+            extract_native_visible_text("结论已写完。\r\n  [end]   \r\n", false, false).unwrap(),
+            "结论已写完。\r\n"
+        );
+        assert_eq!(
+            extract_native_visible_text("[end]\n开头正文", false, false).unwrap(),
+            "开头正文"
+        );
+        assert_eq!(
+            extract_native_visible_text("[end]  开头正文\n\n[end]", false, false).unwrap(),
+            "开头正文\n\n"
+        );
+        assert_eq!(
+            extract_native_visible_text("  [end]\t制表符开头", false, false).unwrap(),
+            "制表符开头"
+        );
+        // Prose mentions and Markdown literal blocks stay intact.
+        for literal in [
+            "代码里的 [end] 标记不要删",
+            "[end] 是用来结束本轮的标记",
+            "```text\n[end]\n[end]  示例\n```\n正文",
+            "    [end]\n",
+            "\t[end]\n",
+            "> 引用\n[end]\n",
+            "[end]  链接\n\n[end]: /spec\n",
+        ] {
+            assert_eq!(
+                extract_native_visible_text(literal, false, false).unwrap(),
+                literal,
+                "literal prose/code must not be stripped: {literal:?}"
+            );
+        }
+        // require_end=true keeps strict truncation and post-[end] refusal.
+        assert_eq!(
+            extract_native_visible_text("[end]  开头正文\n[end]\n", false, true).unwrap(),
+            "开头正文\n"
+        );
+        let incomplete = extract_native_visible_text("[end]  未写完的正文", false, true).unwrap_err();
+        assert!(matches!(incomplete, crate::error::ShenkoError::Protocol(p) if p.code == "MODEL_RESULT_INCOMPLETE"));
+        let post_end = extract_native_visible_text("[end]\ninvalid continuation", false, true).unwrap_err();
+        assert!(matches!(post_end, crate::error::ShenkoError::Protocol(p) if p.code == "CONTROL_PROTOCOL_INVALID"));
     }
 }

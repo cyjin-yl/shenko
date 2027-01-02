@@ -236,7 +236,7 @@ pub fn catalog_for(
     let mut tools = vec![
         subject_tool::<Remember>("remember", "记下一条自己的长期记忆。记忆是一本自己的笔记：同一个人、同一件事可以用 page 写在同一页，之后也按页读到。可以用 knowledge_kind、applicability、sources 标明类型、适用情境和出处；如果要替换以前记错或过时的条目，填 supersedes_entry_id。", &artifact),
         subject_tool::<DispositionSpec>("dispose", "记一下你怎么处理了这一轮的消息：单条传 event_id，批量传 event_ids；直接填本轮列表里的 8 位无歧义短前缀即可（也兼容完整 36 位 UUID）。reason 都可以省略（非 acknowledged 省略时默认记为 no action needed）。若最近刚在同一会话回复过且无新消息，或单次批量 ignored 覆盖了直聊/平台明确 @你的群消息，结果里会附带客观事实提醒（recent_reply_in_chat / ignored_coverage），仅供参考，不会拦截。", &artifact),
-        subject_tool::<ObligationSpec>("obligation", "记下一件打算持续跟进的事，可以关联到这一轮或之前某条消息。", &artifact),
+        subject_tool::<ObligationSpec>("obligation", "记下一件打算持续跟进的事，可以关联到这一轮或之前某条消息（origin_event_id 支持 8 位以上无歧义短前缀或完整 UUID）。", &artifact),
         subject_tool::<ObligationTerminalChange>("obligation_terminal", "把这轮列出来的待办标成已完成或已取消，并写明原因。", &artifact),
         subject_tool::<DialogueSpec>("dialogue", "给正在跑的子任务发一条消息。", &artifact),
         subject_tool::<ParticipationSpec>("participation", "引用真实发言的 event_id，记下这个会话的参与约定。listen 可以依据之前看过的原话，改成只听不说；speak 依据这一轮的新邀请恢复发言。约定跨轮有效，直到做出新决定。对方想让你安静时，保持安静本身就是完整的回应。", &artifact),
@@ -456,7 +456,21 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                         .map_err(diagnostic)?,
                     })
                 }
-                "obligation" => Ok(OutputAction::Obligation { spec: crate::authored_controls::parse_obligation(&arguments, call).map_err(diagnostic)? }),
+                "obligation" => {
+                    let candidates: Vec<EntityId> =
+                        ctx.events.iter().map(|event| event.event_id).collect();
+                    Ok(OutputAction::Obligation {
+                        spec: crate::authored_controls::parse_obligation_with_resolver(
+                            &arguments,
+                            call,
+                            |raw| {
+                                ctx.store
+                                    .resolve_obligation_origin_ref(&candidates, ctx.source, raw)
+                            },
+                        )
+                        .map_err(diagnostic)?,
+                    })
+                }
                 "obligation_terminal" => Ok(OutputAction::ObligationTerminal { change: crate::authored_controls::parse_obligation_terminal(&arguments, call).map_err(diagnostic)? }),
                 "dialogue" => Ok(OutputAction::Dialogue { spec: crate::authored_controls::parse_dialogue(&arguments, call).map_err(diagnostic)? }),
                 "participation" => {
@@ -643,11 +657,15 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
     if raw_ref != outcome.result_ref || raw_ref.bytes != content.len() as u64 || Digest::blake3(content.as_bytes()) != raw_ref.digest {
         return Err(ShenkoError::conflict("visible model content differs from the recorded result"));
     }
-    // The sealed output-end contract is protocol-independent: the same
-    // standalone `[end]` line closes a native-tool result, so a provider that
-    // stops mid-identifier cannot pass a truncated turn off as complete. A call
-    // that arrived after the text proves the same.
-    let visible = if require_end { shenko_types::output::require_turn_end(content, !outcome.tool_calls.is_empty())? } else { content.to_owned() };
+    // The sealed output-end contract is protocol-independent: when
+    // `require_end` is enabled the standalone `[end]` line closes the turn
+    // (or a following tool call proves completeness); when disabled, residual
+    // top-level `[end]` markers are still stripped consistently with streaming.
+    let visible = shenko_types::output::extract_native_visible_text(
+        content,
+        !outcome.tool_calls.is_empty(),
+        require_end,
+    )?;
     let mut seen = HashSet::new();
     let mut controls = Vec::new();
     let mut conversations = HashSet::new();
