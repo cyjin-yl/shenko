@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -41,9 +42,12 @@ verb = args[0]
 if verb in told.get("refused", []):
     refuse("conflict", "the node said no", 5)
 elif verb == "catalog":
+    sandboxes = told.get("sandboxes")
+    if sandboxes is None:
+        sandboxes = [] if told.get("empty") else [{"id": box, "name": "dev", "node_id": "n1", "observed": "running", "desired": "running",
+                       "readiness": "ready", "resources": {"vcpu": 2, "memory_mib": 2048, "disk_gib": 4}}]
     print(json.dumps({"nodes": [{"id": "n1", "name": "studio", "capabilities": []}], "operations": [], "storage": [],
-        "sandboxes": [] if told.get("empty") else [{"id": box, "name": "dev", "node_id": "n1", "observed": "running", "desired": "running",
-                       "readiness": "ready", "resources": {"vcpu": 2, "memory_mib": 2048, "disk_gib": 4}}]}, indent=2))
+        "sandboxes": sandboxes}, indent=2))
 elif verb == "create":
     if args[1] == "slow":
         print(json.dumps({"id": "op-1", "state": "running"}, indent=2))
@@ -74,33 +78,56 @@ elif verb == "terminal":
     print(json.dumps({"type": "output", "data": b64(out), "exit_code": 0}))
     print(json.dumps({"type": "exit", "state": "completed", "exit_code": shell.returncode}))
 elif args[:3] == ["ssh", "key", "add"]:
+    if "ssh_key_add" in told.get("refused", []):
+        refuse("conflict", "key add failed", 5)
     print("{}")
 elif args[:2] == ["ssh", "config"]:
-    if told.get("ssh_mode") == "known_hosts":
-        kh = os.path.join(home, ".ssh", "hbx", "known_hosts")
-        os.makedirs(os.path.dirname(kh), exist_ok=True)
-        port = told.get("ssh_port", 2222)
-        host_key = told.get("host_key", "AAAAC3NzaC1lZDI1NTE5AAAAITESTKEYONE")
-        entry = f"[127.0.0.1]:{port} ssh-ed25519 {host_key}\\n"
-        existing = open(kh, encoding="utf-8").read() if os.path.exists(kh) else ""
-        if told.get("kh_behavior") == "skip_if_present" and f"[127.0.0.1]:{port} " in existing:
-            pass
-        else:
-            with open(kh, "a", encoding="utf-8") as f:
-                f.write(entry)
-        strict_val = told.get("strict_val", "yes")
-        kh_directive = told.get("kh_directive", kh)
+    target_box = args[2] if len(args) > 2 else box
+    if "ssh_config" in told.get("refused", []):
+        refuse("conflict", "ssh config failed", 5)
+    box_cfg = (told.get("ssh_by_box") or {}).get(target_box, {})
+    mode = box_cfg.get("ssh_mode", told.get("ssh_mode", "default"))
+    delay_ms = box_cfg.get("delay_ms", told.get("ssh_delay_ms", 0))
+    if delay_ms:
+        import time as _time
+        _time.sleep(delay_ms / 1000.0)
+    if mode == "known_hosts":
+        kh = box_cfg.get("kh_file") or told.get("kh_file") or os.path.join(home, ".ssh", "hbx", "known_hosts")
+        port = box_cfg.get("ssh_port", told.get("ssh_port", 2222))
+        host_key = box_cfg.get("host_key", told.get("host_key", "AAAAC3NzaC1lZDI1NTE5AAAAITESTKEYONE"))
+        kh_behavior = box_cfg.get("kh_behavior", told.get("kh_behavior"))
+        if not box_cfg.get("omit_kh_write", told.get("omit_kh_write", False)):
+            os.makedirs(os.path.dirname(kh), exist_ok=True)
+            entry = f"[127.0.0.1]:{port} ssh-ed25519 {host_key}\\n"
+            existing = open(kh, encoding="utf-8").read() if os.path.exists(kh) else ""
+            if kh_behavior == "skip_if_present" and f"[127.0.0.1]:{port} " in existing:
+                pass
+            else:
+                with open(kh, "a", encoding="utf-8") as f:
+                    f.write(entry)
+        strict_val = box_cfg.get("strict_val", told.get("strict_val", "yes"))
+        kh_directive = box_cfg.get("kh_directive", told.get("kh_directive", kh))
         print(
-            f"Host hbx-{box}\\n"
+            f"Host hbx-{target_box}\\n"
             f"    HostName 127.0.0.1\\n"
             f"    Port {port}\\n"
-            f"    HostKeyAlias hbx-{box}\\n"
+            f"    HostKeyAlias hbx-{target_box}\\n"
             f"    StrictHostKeyChecking {strict_val}\\n"
             f"    UserKnownHostsFile \\"{kh_directive}\\"\\n"
-            f"    ProxyCommand \\"{sys.argv[0]}\\" --config \\"{sys.argv[2]}\\" ssh-proxy {box}"
+            f"    ProxyCommand \\"{sys.argv[0]}\\" --config \\"{sys.argv[2]}\\" ssh-proxy {target_box}"
         )
     else:
-        print("Host hbx-" + box + "\\n    ProxyCommand \\"" + sys.argv[0] + "\\" --config \\"" + sys.argv[2] + "\\" ssh-proxy " + box)
+        kh = os.path.join(home, ".ssh", "hbx", "known_hosts")
+        os.makedirs(os.path.dirname(kh), exist_ok=True)
+        with open(kh, "a", encoding="utf-8") as f:
+            f.write(f"hbx-{target_box} ssh-ed25519 AAAADEFAULTKEY{target_box}\\n")
+        print(
+            f"Host hbx-{target_box}\\n"
+            f"    HostKeyAlias hbx-{target_box}\\n"
+            f"    StrictHostKeyChecking yes\\n"
+            f"    UserKnownHostsFile \\"{kh}\\"\\n"
+            f"    ProxyCommand \\"{sys.argv[0]}\\" --config \\"{sys.argv[2]}\\" ssh-proxy {target_box}"
+        )
 elif verb == "ssh-proxy":
     pass
 else:
@@ -361,17 +388,128 @@ class MicroVmPluginTests(unittest.TestCase):
             self.assertIn("[127.0.0.1]:2222 ssh-ed25519 AAAAREBUILTNEWKEY", kh_after_rebuild)
             self.assertIn(unrelated_entry, kh_after_rebuild)
 
-            # 4. Unsafe UserKnownHostsFile (/dev/null) from hbx is rejected and confined to plugin-private known_hosts.
+            # 4. Unsafe UserKnownHostsFile (/dev/null) or missing pinned key MUST be rejected
+            #    (never publish a broken ssh_config pointing to an empty known_hosts).
             self.tell(id="sbx-2", ssh_mode="known_hosts", ssh_port=2222, host_key="AAAAREBUILTNEWKEY", kh_directive="/dev/null")
             failed, answer = self.call("microvm_manage", action="ssh", name="dev")
-            self.assertFalse(failed, answer)
-            cfg2_text = Path(self.mounts()["dev"]["network"]["ssh_config_path"]).read_text(encoding="utf-8")
-            self.assertIn("StrictHostKeyChecking yes", cfg2_text)
-            self.assertNotIn("/dev/null", cfg2_text)
-            self.assertIn(str(self.data.resolve()), cfg2_text)
+            self.assertTrue(failed, answer)
+            self.assertIn("UserKnownHostsFile", answer["error"])
+            # Existing working ssh_config and known_hosts must remain intact after refusal.
+            cfg_kept = Path(self.mounts()["dev"]["network"]["ssh_config_path"]).read_text(encoding="utf-8")
+            self.assertIn("StrictHostKeyChecking yes", cfg_kept)
+            self.assertNotIn("/dev/null", cfg_kept)
+            self.assertIn("AAAAREBUILTNEWKEY", kh.read_text(encoding="utf-8"))
+
+            # Missing pinned host key on a fresh VM refuses instead of writing empty known_hosts.
+            self.tell(id="sbx-3", ssh_mode="known_hosts", ssh_port=2299, omit_kh_write=True)
+            failed, answer = self.call("microvm_manage", action="ssh", name="dev")
+            self.assertTrue(failed, answer)
+            self.assertIn("pinned host key missing", answer["error"])
+            self.assertNotIn("ssh_config_path", self.mounts()["dev"]["network"])
 
         # Host user's ~/.ssh/known_hosts stayed byte-for-byte untouched.
         self.assertEqual(host_kh.read_text(encoding="utf-8"), host_kh_original)
+
+    def test_known_hosts_rollback_active_port_protection_concurrency_delete_and_custom_path(self) -> None:
+        kh = self.machines.hbx.home / ".ssh" / "hbx" / "known_hosts"
+
+        # 1. Non-destructive refresh: ssh key add / ssh config failure preserves working config & key.
+        self.tell(id="sbx-1", ssh_mode="known_hosts", ssh_port=2222, host_key="AAAAWORKINGKEY")
+        failed, answer = self.call("microvm_manage", action="create", name="dev")
+        self.assertFalse(failed, answer)
+        working_cfg_path = Path(self.mounts()["dev"]["network"]["ssh_config_path"])
+        working_cfg_text = working_cfg_path.read_text(encoding="utf-8")
+        for refused in ("ssh_key_add", "ssh_config"):
+            self.tell(id="sbx-1", ssh_mode="known_hosts", ssh_port=2222, host_key="AAAAWORKINGKEY", refused=[refused])
+            failed, _ = self.call("microvm_manage", action="ssh", name="dev")
+            self.assertTrue(failed, refused)
+            self.assertEqual(working_cfg_path.read_text(encoding="utf-8"), working_cfg_text)
+            self.assertIn("AAAAWORKINGKEY", kh.read_text(encoding="utf-8"))
+
+        # 2. Port reuse across VMs: old dev used 2222, now active `build` uses 2222 and new `dev` uses 3333.
+        #    Refreshing new `dev` must NOT delete `build`'s 2222 key and must clean old dev's obsolete dir.
+        sandboxes = [
+            {"id": "sbx-build", "name": "build", "node_id": "n1", "observed": "running", "desired": "running",
+             "readiness": "ready", "resources": {"vcpu": 2, "memory_mib": 2048, "disk_gib": 4}},
+            {"id": "sbx-dev2", "name": "dev", "node_id": "n1", "observed": "running", "desired": "running",
+             "readiness": "ready", "resources": {"vcpu": 2, "memory_mib": 2048, "disk_gib": 4}},
+        ]
+        self.tell(
+            sandboxes=sandboxes,
+            ssh_by_box={
+                "sbx-build": {"ssh_mode": "known_hosts", "ssh_port": 2222, "host_key": "AAAABUILDKEY2222"},
+                "sbx-dev2": {"ssh_mode": "known_hosts", "ssh_port": 3333, "host_key": "AAAADEVNEWKEY3333"},
+            },
+        )
+        failed, answer = self.call("microvm_manage", action="ssh", name="build")
+        self.assertFalse(failed, answer)
+        failed, answer = self.call("microvm_manage", action="ssh", name="dev")
+        self.assertFalse(failed, answer)
+        kh_text = kh.read_text(encoding="utf-8")
+        self.assertIn("[127.0.0.1]:2222 ssh-ed25519 AAAABUILDKEY2222", kh_text)
+        self.assertIn("[127.0.0.1]:3333 ssh-ed25519 AAAADEVNEWKEY3333", kh_text)
+        self.assertFalse(working_cfg_path.parent.exists(), "obsolete old dev box dir should be cleaned up")
+
+        # 3. Concurrent ssh_config calls for two VMs sharing known_hosts must not drop either key.
+        self.tell(
+            sandboxes=sandboxes,
+            ssh_by_box={
+                "sbx-build": {"ssh_mode": "known_hosts", "ssh_port": 2222, "host_key": "AAAABUILDCONCUR", "delay_ms": 80},
+                "sbx-dev2": {"ssh_mode": "known_hosts", "ssh_port": 3333, "host_key": "AAAADEVCONCUR", "delay_ms": 80},
+            },
+        )
+        results: dict[str, tuple[bool, dict]] = {}
+        threads = [
+            threading.Thread(target=lambda n=vm_name: results.__setitem__(n, self.call("microvm_manage", action="ssh", name=n)))
+            for vm_name in ("build", "dev")
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+        self.assertFalse(results["build"][0], results["build"])
+        self.assertFalse(results["dev"][0], results["dev"])
+        kh_concur = kh.read_text(encoding="utf-8")
+        self.assertIn("AAAABUILDCONCUR", kh_concur)
+        self.assertIn("AAAADEVCONCUR", kh_concur)
+
+        # 4. First-seen non-default confined known_hosts path (keys/known_hosts) with skip_if_present refreshes stale key.
+        custom_kh = self.machines.hbx.home / "keys" / "known_hosts"
+        custom_kh.parent.mkdir(parents=True, exist_ok=True)
+        custom_kh.write_text(
+            "[127.0.0.1]:4444 ssh-ed25519 AAAASTALECUSTOM\n"
+            "[127.0.0.1]:5555 ssh-ed25519 AAAAOTHERCUSTOM\n",
+            encoding="utf-8",
+        )
+        self.tell(
+            sandboxes=sandboxes,
+            ssh_by_box={
+                "sbx-dev2": {
+                    "ssh_mode": "known_hosts",
+                    "ssh_port": 4444,
+                    "host_key": "AAAANEWCUSTOMKEY",
+                    "kh_file": str(custom_kh),
+                    "kh_behavior": "skip_if_present",
+                },
+            },
+        )
+        failed, answer = self.call("microvm_manage", action="ssh", name="dev")
+        self.assertFalse(failed, answer)
+        custom_text = custom_kh.read_text(encoding="utf-8")
+        self.assertNotIn("AAAASTALECUSTOM", custom_text)
+        self.assertIn("[127.0.0.1]:4444 ssh-ed25519 AAAANEWCUSTOMKEY", custom_text)
+        self.assertIn("[127.0.0.1]:5555 ssh-ed25519 AAAAOTHERCUSTOM", custom_text)
+
+        # 5. do_delete local cleanup OSError keeps confirmed delete ok and still closes port forwards.
+        failed, answer = self.call("microvm_manage", action="forward", name="dev", port=8000)
+        self.assertFalse(failed, answer)
+        open_fwd = self.machines.forwards[0].process
+        with mock.patch.object(self.machines, "clear_vm_known_hosts", side_effect=OSError("disk readonly")):
+            failed, answer = self.call("microvm_manage", action="delete", name="dev")
+        self.assertFalse(failed, answer)
+        self.assertNotEqual(answer.get("outcome"), "unknown")
+        self.assertIn("disk readonly", answer.get("cleanup_note", ""))
+        self.assertIsNotNone(open_fwd.poll(), "forward must still be closed even if local cleanup failed")
 
 
 if __name__ == "__main__":

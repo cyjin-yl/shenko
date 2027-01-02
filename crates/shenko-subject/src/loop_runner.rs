@@ -3992,26 +3992,50 @@ async fn execute_step_with_hooks(
                         }
                         _ => false,
                     };
-                    let prepared = input.provider_binding.as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("model child requires a sealed provider transport"))
-                        .and_then(|binding| crate::model_child::prepare_model_delegation(
-                            &store,
-                            crate::model_child::ModelDelegationRequest {
-                                agent_id: state.agent_id,
-                                task_id: control.action_id,
-                                step: &step,
-                                spec: spec.as_ref(),
-                                transport: binding,
-                                child_provider_bindings: input.child_provider_bindings.as_deref(),
-                                allow_missing_answer,
-                            },
-                        ));
-                    Some(prepared.map_err(|error| ShenkoError::Protocol(
-                        shenko_types::error::ProtocolError::new(
-                            "CONTROL_PROTOCOL_INVALID", shenko_types::error::ErrorScope::Request,
-                            shenko_types::error::RetryStrategy::NewRevision,
-                        ).with_details(serde_json::json!({"line":control.spans.first().map(|span|span.line),"reason":error.to_string()}))
-                    ))?)
+                    let binding = input.provider_binding.as_ref().ok_or_else(|| {
+                        ShenkoError::Protocol(
+                            shenko_types::error::ProtocolError::new(
+                                "CONTROL_PROTOCOL_INVALID",
+                                shenko_types::error::ErrorScope::Request,
+                                shenko_types::error::RetryStrategy::NewRevision,
+                            )
+                            .with_details(serde_json::json!({
+                                "line": control.spans.first().map(|span| span.line),
+                                "reason": "model child requires a sealed provider transport",
+                            })),
+                        )
+                    })?;
+                    let prepared = crate::model_child::prepare_model_delegation(
+                        &store,
+                        crate::model_child::ModelDelegationRequest {
+                            agent_id: state.agent_id,
+                            task_id: control.action_id,
+                            step: &step,
+                            spec: spec.as_ref(),
+                            transport: binding,
+                            child_provider_bindings: input.child_provider_bindings.as_deref(),
+                            allow_missing_answer,
+                        },
+                    )
+                    .map_err(|error| match error {
+                        crate::model_child::ModelDelegationError::Protocol(reason) => {
+                            ShenkoError::Protocol(
+                                shenko_types::error::ProtocolError::new(
+                                    "CONTROL_PROTOCOL_INVALID",
+                                    shenko_types::error::ErrorScope::Request,
+                                    shenko_types::error::RetryStrategy::NewRevision,
+                                )
+                                .with_details(serde_json::json!({
+                                    "line": control.spans.first().map(|span| span.line),
+                                    "reason": reason,
+                                })),
+                            )
+                        }
+                        crate::model_child::ModelDelegationError::Storage(detail) => {
+                            ShenkoError::storage(detail)
+                        }
+                    })?;
+                    Some(prepared)
                 }
                 _ => None,
             };

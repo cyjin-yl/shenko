@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -204,6 +205,29 @@ def _known_host_line_matches(line: str, targets: set[str]) -> bool:
     return any(_known_host_token_matches(tok, targets, lower_targets) for tok in host_field.split(","))
 
 
+def _known_host_line_pins_target(line: str, targets: set[str]) -> bool:
+    split = _split_known_hosts_line(line)
+    if split is None:
+        return False
+    marker, host_field, rest = split
+    if marker == "@revoked":
+        return False
+    if len(rest.split()) < 2:
+        return False
+    lower_targets = {target.lower() for target in targets}
+    return any(_known_host_token_matches(tok, targets, lower_targets) for tok in host_field.split(","))
+
+
+def _known_hosts_has_key_for_targets(path: Path, targets: set[str]) -> bool:
+    if not targets or not path.is_file() or path.is_symlink():
+        return False
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    return any(_known_host_line_pins_target(line, targets) for line in lines)
+
+
 def _filter_known_hosts_line(line: str, targets: set[str], lower_targets: set[str]) -> tuple[str | None, bool]:
     split = _split_known_hosts_line(line)
     if split is None:
@@ -274,6 +298,7 @@ class Machines:
         self.forwards: list[Forward] = []
         self.recent: deque[tuple[float, str, str, str]] = deque(maxlen=30)
         self.lock = threading.RLock()
+        self.ssh_lock = threading.RLock()
         # The VMs last seen, by name, and the control plane they are on. No
         # forward outlives the program that opened it.
         try:
@@ -470,11 +495,29 @@ class Machines:
     def do_delete(self, name: str, _asked: dict[str, Any]) -> dict[str, Any]:
         box = self.box(name)
         answer = self.lifecycle("delete", box, "--yes")
-        with self.lock:
-            self.clear_vm_known_hosts(name, box)
-            self.ssh_path(name, box).unlink(missing_ok=True)
-        self.publish()
+        warnings: list[str] = []
+        with self.ssh_lock:
+            try:
+                self.clear_vm_known_hosts(name, box)
+            except OSError as exc:
+                warnings.append(f"known_hosts cleanup failed: {exc}")
+            try:
+                cfg = self.ssh_path(name, box)
+                cfg.unlink(missing_ok=True)
+                if cfg.parent.is_dir() and not cfg.parent.is_symlink():
+                    try:
+                        cfg.parent.rmdir()
+                    except OSError:
+                        pass
+            except OSError as exc:
+                warnings.append(f"ssh_config cleanup failed: {exc}")
+        try:
+            self.publish()
+        except OSError as exc:
+            warnings.append(f"mounts publish failed: {exc}")
         self.close_forwards(lambda one: one.box == box)
+        if warnings:
+            answer = {**answer, "cleanup_note": "; ".join(warnings)}
         return answer
 
     def do_snapshot(self, name: str, asked: dict[str, Any]) -> dict[str, Any]:
@@ -672,6 +715,33 @@ class Machines:
         _write_private_file_atomic(confined, "".join(kept))
         return True
 
+    def _other_active_vm_targets(self, exclude_name: str, exclude_box: str | None = None) -> set[str]:
+        """Targets currently claimed by other active VMs; never prune these."""
+        with self.lock:
+            others = [
+                (other_name, other_box)
+                for other_name, other_box in self.boxes.items()
+                if other_name != exclude_name and other_box != exclude_box
+            ]
+        protected: set[str] = set()
+        for other_name, other_box in others:
+            for tok in (other_name, other_box, f"hbx-{other_box}"):
+                if _is_literal_host_token(tok):
+                    protected.add(tok)
+            cfg = self.ssh_path(other_name, other_box)
+            if cfg.is_file() and not cfg.is_symlink():
+                try:
+                    protected.update(_ssh_targets_from_config(cfg.read_text(encoding="utf-8", errors="replace")))
+                except OSError:
+                    continue
+        return protected
+
+    def _subtract_protected(self, targets: set[str], protected: set[str]) -> set[str]:
+        if not protected:
+            return set(targets)
+        protected_lower = {tok.lower() for tok in protected}
+        return {tok for tok in targets if tok.lower() not in protected_lower}
+
     def clear_vm_known_hosts(self, name: str, box: str | None = None) -> None:
         """Remove stale known_hosts entries for this VM only, strictly inside self.data."""
         home = self.hbx.home
@@ -689,55 +759,147 @@ class Machines:
                 if confined and confined not in seen:
                     seen.add(confined)
                     files.append(confined)
+        prunable = self._subtract_protected(targets, self._other_active_vm_targets(name, box))
         for path in files:
-            self._prune_known_hosts(path, targets, home)
+            self._prune_known_hosts(path, prunable, home)
+
+    def _cleanup_obsolete_vm_configs(
+        self,
+        name: str,
+        current_box: str,
+        keep_targets: set[str],
+        home: Path,
+    ) -> None:
+        """Prune obsolete old-box configs for `name` without harming active VMs."""
+        vm_root = self.data / "ssh" / name
+        if not vm_root.is_dir() or vm_root.is_symlink():
+            return
+        prefix = f"{self.plane}-" if self.plane else ""
+        keep_dir = f"{self.plane}-{current_box}"
+        protected = self._other_active_vm_targets(name, current_box) | set(keep_targets)
+        for child in list(vm_root.iterdir()):
+            if not child.is_dir() or child.is_symlink():
+                continue
+            if (prefix and not child.name.startswith(prefix)) or child.name == keep_dir:
+                continue
+            old_box = child.name[len(prefix) :] if prefix else child.name
+            old_targets: set[str] = {
+                tok for tok in (old_box, f"hbx-{old_box}") if tok and _is_literal_host_token(tok)
+            }
+            files = list(self._default_known_hosts_files(home, name))
+            seen = set(files)
+            cfg = child / "ssh_config"
+            if cfg.is_file() and not cfg.is_symlink():
+                try:
+                    text = cfg.read_text(encoding="utf-8", errors="replace")
+                    old_targets.update(_ssh_targets_from_config(text))
+                    for raw_kh in _parse_ssh_config(text)["user_known_hosts_files"]:
+                        confined = self._confined_known_hosts(raw_kh, home)
+                        if confined and confined not in seen:
+                            seen.add(confined)
+                            files.append(confined)
+                except OSError:
+                    pass
+            prunable = self._subtract_protected(old_targets, protected)
+            for path in files:
+                try:
+                    self._prune_known_hosts(path, prunable, home)
+                except OSError:
+                    pass
+            try:
+                shutil.rmtree(child)
+            except OSError:
+                pass
 
     def _snapshot_known_hosts(self, home: Path, name: str) -> dict[Path, list[str]]:
         snapshot: dict[Path, list[str]] = {}
-        for path in self._default_known_hosts_files(home, name):
+        candidates = list(self._default_known_hosts_files(home, name))
+        seen = set(candidates)
+        for cfg in self._vm_ssh_configs(name):
+            try:
+                text = cfg.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for raw_kh in _parse_ssh_config(text)["user_known_hosts_files"]:
+                confined = self._confined_known_hosts(raw_kh, home)
+                if confined and confined not in seen:
+                    seen.add(confined)
+                    candidates.append(confined)
+        # Also snapshot any existing confined known_hosts-like files under home
+        # so custom paths (e.g. keys/known_hosts) are tracked on first encounter.
+        if home.is_dir() and not home.is_symlink():
+            for walk_root, dirs, filenames in os.walk(home, followlinks=False):
+                walk_path = Path(walk_root)
+                dirs[:] = [d for d in dirs if not (walk_path / d).is_symlink()]
+                for filename in filenames:
+                    if filename.startswith("id_") or filename == "client.json":
+                        continue
+                    candidate = walk_path / filename
+                    confined = self._confined_known_hosts(candidate, home)
+                    if confined and confined not in seen:
+                        try:
+                            if confined.stat().st_size <= 2 * 1024 * 1024:
+                                seen.add(confined)
+                                candidates.append(confined)
+                        except OSError:
+                            continue
+        for path in candidates:
             if path.is_file() and not path.is_symlink():
-                snapshot[path] = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                try:
+                    snapshot[path] = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                except OSError:
+                    continue
         return snapshot
 
     def _reconcile_known_hosts_after_config(
         self,
         kh_path: Path,
-        new_targets: set[str],
+        prunable_targets: set[str],
         before: dict[Path, list[str]],
         home: Path,
     ) -> bool:
-        """Ensure kh_path has no stale pre-existing entry for new_targets.
+        """Ensure kh_path has no stale pre-existing entry for prunable_targets.
 
-        Returns True when a stale entry remained untouched and hbx ssh config
+        Returns True when a stale entry remained untouched (or an un-snapshotted
+        pre-existing confined file may hold a stale entry) and hbx ssh config
         should be invoked once more after pruning to pin the fresh host key.
         """
         confined = self._confined_known_hosts(kh_path, home)
-        if not confined or not new_targets:
+        if not confined or not prunable_targets or not confined.is_file():
             return False
         prev_lines = before.get(confined)
+        after_lines = confined.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
         if prev_lines is None:
-            return False
-        prev_matching = [line for line in prev_lines if _known_host_line_matches(line, new_targets)]
+            # Every pre-existing file under `home` was captured in `before`, so
+            # a new file under `home` was freshly created by this call.
+            if home.resolve() in confined.parents:
+                return False
+            # First-seen confined path outside `home`: prune and refresh once
+            # (caller retains rollback backup).
+            matching = [line for line in after_lines if _known_host_line_matches(line, prunable_targets)]
+            if not matching:
+                return False
+            self._prune_known_hosts(confined, prunable_targets, home)
+            return True
+        prev_matching = [line for line in prev_lines if _known_host_line_matches(line, prunable_targets)]
         if not prev_matching:
             return False
-        if not confined.is_file():
-            return False
-        after_lines = confined.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
         if after_lines == prev_lines:
-            self._prune_known_hosts(confined, new_targets, home)
+            self._prune_known_hosts(confined, prunable_targets, home)
             return True
         prev_matching_set = set(prev_matching)
         fresh_matching = [
-            line for line in after_lines if _known_host_line_matches(line, new_targets) and line not in prev_matching_set
+            line for line in after_lines if _known_host_line_matches(line, prunable_targets) and line not in prev_matching_set
         ]
         if not fresh_matching:
-            return False
-        lower_targets = {target.lower() for target in new_targets}
+            self._prune_known_hosts(confined, prunable_targets, home)
+            return True
+        lower_targets = {target.lower() for target in prunable_targets}
         rebuilt: list[str] = []
         changed = False
         for line in after_lines:
             if line in prev_matching_set:
-                updated, line_changed = _filter_known_hosts_line(line, new_targets, lower_targets)
+                updated, line_changed = _filter_known_hosts_line(line, prunable_targets, lower_targets)
                 if line_changed:
                     changed = True
                 if updated is not None:
@@ -748,12 +910,31 @@ class Machines:
             _write_private_file_atomic(confined, "".join(rebuilt))
         return False
 
+    def _select_confined_known_hosts(
+        self,
+        parsed: dict[str, Any],
+        new_targets: set[str],
+        home: Path,
+    ) -> Path:
+        raw_files = parsed["user_known_hosts_files"]
+        if raw_files:
+            for raw in raw_files:
+                confined = self._confined_known_hosts(raw, home)
+                if confined is not None:
+                    return confined
+            raise HbxError("hbx emitted an unsafe or unconfined UserKnownHostsFile; refusing to publish SSH config")
+        for candidate in (home / ".ssh" / "hbx" / "known_hosts", home / ".ssh" / "known_hosts"):
+            confined = self._confined_known_hosts(candidate, home)
+            if confined is not None and _known_hosts_has_key_for_targets(confined, new_targets):
+                return confined
+        raise HbxError("hbx did not pin a host key for this VM in a confined known_hosts file")
+
     def ssh_config(self, name: str) -> Path:
         """Allow this plugin's key into the VM and write its pinned configuration."""
         box = self.box(name)
         home, config = self.hbx.home, self.ssh_path(name, box)
         key = home / ".ssh" / "id_ed25519"
-        with self.lock:
+        with self.ssh_lock:
             if not key.is_file():
                 try:
                     subprocess.run(
@@ -762,37 +943,48 @@ class Machines:
                     )
                 except (OSError, subprocess.SubprocessError) as exc:
                     raise HbxError(f"no SSH key could be made: {exc}") from exc
-            self.clear_vm_known_hosts(name, box)
+            # Never clear working keys before control-plane calls succeed.
+            self.hbx.ask("ssh", "key", "add", box, "--key", f"{key}.pub")
             before_kh = self._snapshot_known_hosts(home, name)
-        self.hbx.ask("ssh", "key", "add", box, "--key", f"{key}.pub")
-        code, out, err = self.hbx.run("ssh", "config", box, "--identity", str(key), "--write")
-        if code or not out.startswith("Host "):
-            raise self.hbx.refusal(code, "", err)
-        parsed = _parse_ssh_config(out)
-        kh_path = next(
-            (p for raw in parsed["user_known_hosts_files"] if (p := self._confined_known_hosts(raw, home))),
-            self._confined_known_hosts(home / ".ssh" / "known_hosts", home),
-        )
-        if kh_path is None:
-            raise HbxError("plugin-private known_hosts path could not be confined")
-        new_targets = _ssh_targets_from_config(out, (name, box, f"hbx-{box}"))
-        with self.lock:
-            needs_refresh = self._reconcile_known_hosts_after_config(kh_path, new_targets, before_kh, home)
-        if needs_refresh:
             code, out, err = self.hbx.run("ssh", "config", box, "--identity", str(key), "--write")
             if code or not out.startswith("Host "):
                 raise self.hbx.refusal(code, "", err)
-        if not kh_path.exists():
-            _write_private_file_atomic(kh_path, "")
-        for folder in (config.parent.parent, config.parent):
-            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # Shenko addresses the VM by its name. `hbx ssh-proxy` looks for the
-        # pinned host key below its HOME, which whoever runs ssh does not share.
-        hardened = _harden_ssh_config(out, name, home, kh_path)
-        config.write_text(hardened, encoding="utf-8")
-        config.chmod(0o600)
-        self.publish()
-        return config
+            parsed = _parse_ssh_config(out)
+            new_targets = _ssh_targets_from_config(out, (name, box, f"hbx-{box}"))
+            kh_path = self._select_confined_known_hosts(parsed, new_targets, home)
+            protected = self._other_active_vm_targets(name, box)
+            prunable = self._subtract_protected(new_targets, protected)
+            backup_text: str | None = None
+            if kh_path in before_kh:
+                backup_text = "".join(before_kh[kh_path])
+            elif kh_path.is_file() and not kh_path.is_symlink():
+                backup_text = kh_path.read_text(encoding="utf-8", errors="replace")
+            try:
+                needs_refresh = self._reconcile_known_hosts_after_config(kh_path, prunable, before_kh, home)
+                if needs_refresh:
+                    code, out, err = self.hbx.run("ssh", "config", box, "--identity", str(key), "--write")
+                    if code or not out.startswith("Host "):
+                        raise self.hbx.refusal(code, "", err)
+                    parsed = _parse_ssh_config(out)
+                    new_targets = _ssh_targets_from_config(out, (name, box, f"hbx-{box}"))
+                    kh_path = self._select_confined_known_hosts(parsed, new_targets, home)
+                if not _known_hosts_has_key_for_targets(kh_path, new_targets):
+                    raise HbxError("pinned host key missing for this VM in confined known_hosts")
+            except BaseException:
+                if backup_text is not None:
+                    try:
+                        _write_private_file_atomic(kh_path, backup_text)
+                    except OSError:
+                        pass
+                raise
+            hardened = _harden_ssh_config(out, name, home, kh_path)
+            for folder in (config.parent.parent, config.parent):
+                folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # Write ssh_config atomically only after host key & directives are verified.
+            _write_private_file_atomic(config, hardened)
+            self._cleanup_obsolete_vm_configs(name, box, new_targets, home)
+            self.publish()
+            return config
 
     def shared(self, path: str) -> Path:
         """A path below /home/vm-shared, as this machine sees it."""

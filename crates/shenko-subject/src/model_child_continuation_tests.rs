@@ -350,6 +350,7 @@ async fn continuation_omitting_system_prompt_inherits_frozen_prompt_and_runs() -
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let initial_reasoning = "Thinking through the first step before asking the owner.";
     let server = tokio::spawn(async move {
         let mut turn = 0usize;
         loop {
@@ -358,12 +359,36 @@ async fn continuation_omitting_system_prompt_inherits_frozen_prompt_and_runs() -
             turn += 1;
             match turn {
                 1 => {
-                    reply_calls(
-                        &mut socket,
-                        "",
-                        &[("ask".into(), serde_json::json!({"question": "need owner confirmation"}))],
-                    )
-                    .await;
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "reasoning_content": initial_reasoning,
+                                "tool_calls": [{
+                                    "id": "call_0",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "ask",
+                                        "arguments": "{\"question\":\"need owner confirmation\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    })
+                    .to_string();
+                    socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    socket.shutdown().await.unwrap();
                 }
                 _ => {
                     reply_text(&mut socket, "continued with inherited prompt").await;
@@ -451,6 +476,16 @@ async fn continuation_omitting_system_prompt_inherits_frozen_prompt_and_runs() -
         second_result.result.as_ref().unwrap()["answer"],
         "continued with inherited prompt"
     );
+    // Inherited step preserves its recorded reasoning_bytes even though transcript strips reasoning text.
+    let first_result = store.native_task_result(first_id)?.unwrap();
+    assert_eq!(
+        first_result.result.as_ref().unwrap()["step_records"][0]["reasoning_bytes"],
+        serde_json::json!(initial_reasoning.len())
+    );
+    assert_eq!(
+        second_result.result.as_ref().unwrap()["step_records"][0]["reasoning_bytes"],
+        serde_json::json!(initial_reasoning.len())
+    );
 
     // Reopen Store and verify both the explicit-prompt original and inherited-prompt continuation stay readable.
     native.close_and_join(0).await;
@@ -518,5 +553,39 @@ async fn fresh_child_without_system_prompt_is_rejected() -> anyhow::Result<()> {
             },
         )?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn storage_error_during_continuation_lookup_preserves_step_not_protocol_error() -> anyhow::Result<()> {
+    let (dir, mut subject, previous) = recorded_continuation(false, |args| {
+        args.as_object_mut().unwrap().remove("system_prompt");
+        args["owner_answer"] = "继续核对".into();
+    })
+    .await?;
+    let original = subject.step.step_id;
+    // Corrupt the previous task's sealed CAS object so inheriting system_prompt hits a storage error.
+    let hex = previous
+        .input_ref
+        .digest
+        .canonical_blake3_hex()
+        .expect("canonical blake3 hex");
+    let object_path = dir.join("cas").join(&hex[..2]).join(&hex[2..4]).join(hex);
+    std::fs::remove_file(&object_path)?;
+    let outcome = execute_step(2, &[], &mut subject, &CancellationToken::new()).await;
+    assert!(
+        matches!(outcome, Err(ShenkoError::Storage(_))),
+        "storage read failure during continuation lookup must surface ShenkoError::Storage, not CONTROL_PROTOCOL_INVALID: {outcome:?}"
+    );
+    let kept = subject
+        .store
+        .get_step(&subject.head.branch_id, original)?
+        .unwrap();
+    assert_eq!(
+        kept.state,
+        SubjectStepState::ResultRecorded,
+        "recorded step must stay resumable instead of being retired on storage failure"
+    );
+    assert!(kept.retry_reason_ref.is_none());
     Ok(())
 }
