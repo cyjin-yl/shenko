@@ -86,6 +86,13 @@ Every unit stays discoverable because the index is paged, not truncated:
   displayed card**, wrapping at the catalogue end. It is not a page number.
   The separate discovery API retains canonical key positions and revision
   checks; a rotated presentation never changes installation order.
+- Enabled units that declare the generic `cap.cognition.disclosure.pinned`
+  contract (`CAP_COGNITION_DISCLOSURE_PINNED`) are stably projected at the front
+  of `render_index_at` ahead of the cyclic rotation window, capped to at most
+  half of the card budget whenever non-pinned units exist so the rotating pool
+  never starves. Disabling a unit or removing `cap.cognition.disclosure.pinned`
+  immediately withdraws its pinned slot; no unit ID is hardcoded in the kernel
+  or catalog.
 
 Only short cards of units in state `enabled`, `candidate` or `adopted` are
 offered; the card names the unit, its revision, when it tends to apply, and
@@ -1229,8 +1236,8 @@ ClockProvider 与 EnvironmentProvider 是拟议职责名，不宣称当前已有
 
 **Why。** 群聊里的梗、谐音、双关、暗话与特色第一人称自称往往披着最平常的日常中文词外衣（食物名、药名、流行词、角色口癖等）。若主体在中文聊天里习惯先转成英文再译回，中文同音梗、组合典故与「本XX」类第一人称自称的原味与分寸便会被碾平；若直接跳进字面轨道，或者只背“某个群不许说哪个字”的禁词表而丢失语义，换个群、换张配图或换一个变体便会再次误读；反过来，若靠内核写死敏感词表或机械拦截，又会违背 [内核零业务](../development/awareness-first-plugins.md) 并误伤正常日常交流。
 
-- `awareness.reading-the-room`：作为普通内置 awareness 种子随发行版提供，采用纯视角表达，不包含硬编码词表、固定工具名步骤或内核硬拦截。它提醒主体在中文聊天中顺着中文原词、读音与人称去琢磨，分清第一人称自称（如「本大小姐」「本座」）与第三人称名字，在遇到上下文/配图违和、异常组合词、刚聊过敏感话题后冒出古怪谐音、或改群名片/贴截图容易串行时先停半秒核实过往记忆、对话记录或外部出处，在未看懂且未被点名时不必抢着接茬；同时也明确写出负例边界，平常语境连贯的日常聊天（做饭、吃药、美食等）照常自然交流，不草木皆兵。
-- 可插拔与升级边界：该单元走同一套内置种子安装路径（`install_seed_packages`）。新安装与此前未安装过此 `unit_id` 的老数据目录在启动时会自动装入并默认启用；若所有者或主体手动停用或自行修订了该单元，后续重启保留其本地启停选择与定制版本，不覆盖、不强行重新启用。
+- `awareness.reading-the-room`：作为普通内置 awareness 种子随发行版提供，采用纯视角表达，不包含硬编码词表、固定工具名步骤或内核硬拦截。它提醒主体在中文聊天中顺着中文原词、读音与人称去琢磨，分清第一人称自称（如「本大小姐」「本座」）与第三人称名字，在遇到上下文/配图违和、异常组合词、刚聊过敏感话题后冒出古怪谐音、拼音缩写、外语混写、反讽吐槽或改群名片/贴截图容易串行时先停半秒核实过往记忆、对话记录或外部出处、不盲目原样复读，在未看懂且未被点名时不必抢着接茬；同时也明确写出跨房间避坑边界（主人在私聊或网页直聊私下拆解、纠偏群里的敏感梗或避坑词是为了让主体听懂避雷，绝不把解密出的敏感原词反手发回公开群聊更正或复述）与负例边界（平常语境连贯的日常聊天如做饭、吃药、美食、普通问答照常自然交流，不草木皆兵）。自 `0.2.0` 起该单元通过通用契约 `cap.cognition.disclosure.pinned` 常驻在有界目录前沿以避免被多单元轮转埋没，同时保留 `0.1.0` 原版摘要在 `RETIRED_SEEDS` 中以安全升级未改写实例。
+- 可插拔与升级边界：该单元走同一套内置种子安装路径（`install_seed_packages`）。新安装与此前未安装过此 `unit_id` 的老数据目录在启动时会自动装入并默认启用；未修改的原版 `0.1.0` 会自动升级到 `0.2.0` 并沿用本地启停状态；若所有者或主体手动停用、自行修订或移除了常驻声明，后续重启保留其本地选择与定制版本，不覆盖、不强行重新启用。与之配套的 `constitution.05-principals-and-rooms`（`0.2.1`）也在多房间隔离章节中补强了私聊避坑解密不回流群聊的边界。
 
 <a id="spec-51"></a>
 <!-- migrated-contract: SPEC:51 -->
