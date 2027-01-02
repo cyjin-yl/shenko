@@ -13,7 +13,7 @@ use crate::{MemoryEntry, MemoryQueryFilter, Store};
 /// A longer passage without a heading of its own is cut at a blank line.
 const SECTION_CHARS: usize = 2_000;
 /// Distinct word pairs of a query that count; a pasted article has more.
-const QUERY_GRAMS: usize = 96;
+const QUERY_GRAMS: usize = 256;
 /// A word in the page name or the heading says more than one in the text.
 const NAME_WEIGHT: f32 = 2.0;
 
@@ -382,7 +382,36 @@ pub fn note_text(entry: &MemoryEntry) -> String {
 }
 
 fn note_section(entry: &MemoryEntry) -> Indexed {
-    Indexed::new(MemorySection { page: None, heading: String::new(), text: note_text(entry), entry_id: Some(entry.entry_id) })
+    Indexed::new(MemorySection {
+        page: entry.git_path.clone(),
+        heading: String::new(),
+        text: note_text(entry),
+        entry_id: Some(entry.entry_id),
+    })
+}
+
+/// Rank candidate `MemoryEntry` rows in memory using the same CJK bigram and
+/// case-insensitive Latin word BM25 scoring as `search_memory_sections`,
+/// requiring no schema or FTS tokenizer migration.
+pub(crate) fn rank_memory_entries(
+    entries: Vec<MemoryEntry>,
+    query: &str,
+    limit: usize,
+) -> Vec<MemoryEntry> {
+    if entries.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let indexed: Vec<Indexed> = entries.iter().map(note_section).collect();
+    let refs: Vec<&Indexed> = indexed.iter().collect();
+    let mut ranked = rank(&refs, query);
+    // Candidates arrive newest-first; break exact BM25 score ties deterministically
+    // in favor of the newer entry (smaller index).
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, at, _)| entries[at].clone())
+        .collect()
 }
 
 #[cfg(test)]

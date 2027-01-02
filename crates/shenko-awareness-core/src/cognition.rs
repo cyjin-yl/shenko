@@ -449,6 +449,7 @@ pub const RETIRED_SEEDS: &[(&str, &str)] = &[
     ("subject.idle", "0.1.0"),
     ("subject.idle", "0.2.0"),
     ("subject.idle", "0.3.0"),
+    ("awareness.own-time", "0.1.0"),
     ("awareness.rest", "0.1.0"),
     ("awareness.participation", "0.1.0"),
     ("awareness.reading-the-room", "0.1.0"),
@@ -469,6 +470,9 @@ pub fn is_retired_seed(unit: &CognitionUnit) -> bool {
             || matches(include_bytes!("../retired-seeds/idle-0.1.0.txt")),
         ("subject.idle", "0.2.0") => matches(include_bytes!("../retired-seeds/idle-0.2.0.txt")),
         ("subject.idle", "0.3.0") => matches(include_bytes!("../retired-seeds/idle-0.3.0.txt")),
+        ("awareness.own-time", "0.1.0") => {
+            matches(include_bytes!("../retired-seeds/own-time-0.1.0.txt"))
+        }
         ("awareness.rest", "0.1.0") => matches(include_bytes!("../retired-seeds/rest-0.1.0.txt")),
         ("awareness.participation", "0.1.0") => {
             matches(include_bytes!("../retired-seeds/participation-0.1.0-spec57-4.txt"))
@@ -2525,8 +2529,13 @@ mod tests {
             include_str!("../retired-seeds/idle-0.3.0.txt"),
             Path::new("seed-awareness/idle-perception/AWARENESS.md"),
         )?;
+        let old_own_time = parse_cognition_entry(
+            include_str!("../retired-seeds/own-time-0.1.0.txt"),
+            Path::new("seed-awareness/own-time/AWARENESS.md"),
+        )?;
         catalog.install(&old_child, &root)?;
         catalog.install(&old_idle, &root)?;
+        catalog.install(&old_own_time, &root)?;
 
         let installed: std::collections::HashMap<_, _> = catalog
             .units()?
@@ -2535,10 +2544,14 @@ mod tests {
             .collect();
         assert!(is_retired_seed(&installed["subject.child-frame"]));
         assert!(is_retired_seed(&installed["subject.idle"]));
+        assert!(is_retired_seed(&installed["awareness.own-time"]));
 
-        // Upgrade retired seeds to the shipped 0.3.0 / 0.4.0 revisions.
+        // Upgrade retired seeds to the shipped 0.3.0 / 0.4.0 / 0.2.0 revisions.
         for pkg in seed_packages()? {
-            if matches!(pkg.unit_id.as_str(), "subject.child-frame" | "subject.idle") {
+            if matches!(
+                pkg.unit_id.as_str(),
+                "subject.child-frame" | "subject.idle" | "awareness.own-time"
+            ) {
                 catalog.install(&pkg, &root)?;
             }
         }
@@ -2549,8 +2562,10 @@ mod tests {
             .collect();
         assert_eq!(upgraded["subject.child-frame"].revision, "0.3.0");
         assert_eq!(upgraded["subject.idle"].revision, "0.4.0");
+        assert_eq!(upgraded["awareness.own-time"].revision, "0.2.0");
         assert!(!is_retired_seed(&upgraded["subject.child-frame"]));
         assert!(!is_retired_seed(&upgraded["subject.idle"]));
+        assert!(!is_retired_seed(&upgraded["awareness.own-time"]));
 
         // Same version with custom body must NOT be treated as retired.
         let custom_child = parse_cognition_entry(
