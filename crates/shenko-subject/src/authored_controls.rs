@@ -122,6 +122,39 @@ fn validate_disposition_spec(
 /// projections until completed or cancelled.
 pub(super) fn parse_obligation(value: &str, line_no: impl ControlLocation) -> Result<ObligationSpec, ShenkoError> {
     let spec: ObligationSpec = parse_json(value, line_no, "obligation")?;
+    validate_obligation_spec(spec, line_no)
+}
+
+/// Native `obligation` tool parser: resolves an optional 8–35 char hex/hyphen
+/// `origin_event_id` prefix into a full canonical UUID before validating
+/// `ObligationSpec`.
+pub(super) fn parse_obligation_with_resolver<F>(
+    value: &str,
+    line_no: impl ControlLocation,
+    resolve_origin: F,
+) -> Result<ObligationSpec, ShenkoError>
+where
+    F: FnMut(&str) -> Result<EntityId, String>,
+{
+    let raw: serde_json::Value = parse_json(value, line_no, "obligation")?;
+    let resolved = shenko_types::output::resolve_obligation_args_with(raw, resolve_origin)
+        .map_err(|reason| invalid(line_no, &reason))?;
+    let spec: ObligationSpec = serde_json::from_value(resolved).map_err(|error| {
+        let category = match error.classify() {
+            serde_json::error::Category::Io => "read",
+            serde_json::error::Category::Syntax => "syntax",
+            serde_json::error::Category::Data => "field/type",
+            serde_json::error::Category::Eof => "incomplete",
+        };
+        invalid(line_no, &format!("obligation JSON {category} error: {error}"))
+    })?;
+    validate_obligation_spec(spec, line_no)
+}
+
+fn validate_obligation_spec(
+    spec: ObligationSpec,
+    line_no: impl ControlLocation,
+) -> Result<ObligationSpec, ShenkoError> {
     if spec.description.trim().is_empty() {
         return Err(invalid(line_no, "obligation description must not be blank"));
     }

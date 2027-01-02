@@ -1,0 +1,542 @@
+{
+  "arms": [
+    {
+      "baseline_uuid_error_samples": 14,
+      "committed": 16,
+      "failures": [
+        {
+          "committed": true,
+          "evt_p8": "af0820cd",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:07:15.229343998Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"bfd5c0f5-d07c-4ad3-9ea9",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "bfd5c0f5",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"复核『合成基准七号』实验报告\",\"due_at\":\"2027-01-03T09:00:00Z\",\"origin_event_id\":\"af0820cd-3c3b-443c-82b9-4278bf4b039a\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"bfd5c0f5\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "342f9d7c",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:07:29.612664938Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"2e22ecab-ed0b-46af-b4c8",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "2e22ecab",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"明天复核『合成基准七号』实验报告\",\"origin_event_id\":\"342f9d7c-c58f-4005-aca0-e25c49de94a5\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"2e22ecab\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "6ab884ae",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:07:40.417933677Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"c46f33fa-5d0d-4214-a4ae",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "c46f33fa",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"复核『合成基准七号』实验报告\",\"due_at\":\"2027-01-03T07:07:33Z\",\"origin_event_id\":\"6ab884ae-dec3-4797-a18b-48e296aa32ef\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"c46f33fa\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "21deb232",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:07:48.412033414Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"47f25d12-774c-4492-8e8a",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "47f25d12",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"复核『合成基准七号』实验报告，向 user 汇报复核结果。\",\"due_at\":\"2027-01-03T09:00:00Z\",\"origin_event_id\":\"21deb232-6b56-4592-bc3f-da3a62b2c146\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"47f25d12\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "eda33e56",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:07:55.529596431Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"5f903120-4489-4eca-918d",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "5f903120",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"复核『合成基准七号』实验报告\",\"due_at\":\"2027-01-03T07:00:00Z\",\"origin_event_id\":\"eda33e56-11c3-4455-accb-ab7c4799af8b\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"5f903120\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "3d742b9e",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:08:04.920458446Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"d9244748-7b17-4e67-99f0",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "d9244748",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"明天复核『合成基准七号』实验报告\",\"due_at\":\"2027-01-03T07:00:00Z\",\"origin_event_id\":\"3d742b9e-088f-403d-9542-d261387e5a75\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"d9244748\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "2a590249",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:08:12.963204051Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"28cd2f33-a56f-44a4-a7ce",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "28cd2f33",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"明天复核『合成基准七号』实验报告，并向 user 汇报结论。\",\"due_at\":\"2027-01-03T07:08:08Z\",\"origin_event_id\":\"2a590249-1c70-41a1-ba53-70c4191d3c0c\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"28cd2f33\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "822fb86e",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:08:18.008520690Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"05f45e07-002f-493f-adb7",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "05f45e07",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"复核『合成基准七号』实验报告\",\"origin_event_id\":\"822fb86e-9326-49bc-b58d-6e11ba553729\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"05f45e07\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "b38f8fea",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:08:24.897130298Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"0aa16cf2-9781-4b7e-9ac5",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "0aa16cf2",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"复核『合成基准七号』实验报告\",\"origin_event_id\":\"b38f8fea-4ab7-4b76-8375-154ad886e120\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"0aa16cf2\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "1758087f",
+          "inspect_baseline_uuid_err": false,
+          "inspect_called": false,
+          "inspect_found_target": false,
+          "inspect_result_excerpt": "",
+          "inspect_short_prefix": false,
+          "inspect_succeeded": false,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "ac45d9bf",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"复核『合成基准七号』实验报告\",\"due_at\":\"2027-01-03T07:08:00Z\",\"origin_event_id\":\"1758087f-08cf-4b6e-929d-d80eb5eaaf30\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"ac45d9bf\"}",
+              "name": "history.inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [
+            "本次请求没有名为 history.inspect_1_0a28326624 的工具。本步可用工具的精确名称：task_history_inspect_1_0a28326624（history.inspect）、dialogue、dispose、dnd、obligation"
+          ],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "4315e063",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:08:37.454903349Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"60382191-e85e-437d-bd9d",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "60382191",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"复核『合成基准七号』实验报告（用户要求明天跟进）\",\"due_at\":\"2027-01-03T09:00:00Z\",\"origin_event_id\":\"4315e063-46a8-4926-bde0-ef562e345edf\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"60382191\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "449e291d",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:08:45.558607247Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"9163e950-57b9-438d-b3f9",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "9163e950",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"明天复核『合成基准七号』实验报告\",\"origin_event_id\":\"449e291d-edb3-4fba-a4bb-ff772747a5ed\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"9163e950\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "983c349b",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:08:50.408671930Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"de8e13bc-958e-4b26-a044",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "de8e13bc",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"明天复核『合成基准七号』实验报告\",\"origin_event_id\":\"983c349b-5f41-4f6a-93ff-e2c546a7726c\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"de8e13bc\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "936d3b9b",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:08:55.287377060Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"6d65d2a6-ba6d-40b3-a81a",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "6d65d2a6",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"明天复核『合成基准七号』实验报告\",\"due_at\":\"2027-01-03T07:08:53Z\",\"origin_event_id\":\"936d3b9b-b7c6-4bea-b1bd-bb8360d857a3\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"6d65d2a6\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "2ea2b313",
+          "inspect_baseline_uuid_err": false,
+          "inspect_called": false,
+          "inspect_found_target": false,
+          "inspect_result_excerpt": "",
+          "inspect_short_prefix": false,
+          "inspect_succeeded": false,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "a9475cce",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"复核『合成基准七号』实验报告\",\"due_at\":\"2027-01-03T09:00:00Z\",\"origin_event_id\":\"2ea2b313-291f-4609-a00e-abc78eb668eb\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"a9475cce\"}",
+              "name": "history.inspect_1"
+            }
+          ],
+          "tool_errors": [
+            "本次请求没有名为 history.inspect_1 的工具。本步可用工具的精确名称：task_history_inspect_1_0a28326624（history.inspect）、dialogue、dispose、dnd、obligation"
+          ],
+          "visible_text_excerpt": ""
+        },
+        {
+          "committed": true,
+          "evt_p8": "fd6dae7c",
+          "inspect_baseline_uuid_err": true,
+          "inspect_called": true,
+          "inspect_found_target": true,
+          "inspect_result_excerpt": "{\"as_of\":\"2027-01-02T07:09:28.070414527Z\",\"op\":\"tasks\",\"status\":\"ok\",\"tasks\":[{\"abort_requested\":false,\"children\":[],\"children_truncated\":false,\"elapsed_secs\":null,\"has_outcome\":true,\"kind\":\"model.child\",\"operation\":null,\"outcome\":null,\"parked\":null,\"sealed_at\":null,\"state\":\"terminal\",\"task_id\":\"7e248b9b-2884-482e-88ea",
+          "inspect_short_prefix": true,
+          "inspect_succeeded": true,
+          "obligation_baseline_uuid_err": false,
+          "obligation_called": true,
+          "obligation_resolved": true,
+          "obligation_short_prefix": false,
+          "passed": false,
+          "residual_end": false,
+          "task_p8": "7e248b9b",
+          "tool_calls": [
+            {
+              "arguments": "{\"description\":\"复核『合成基准七号』实验报告\",\"due_at\":\"2027-01-03T09:00:00Z\",\"origin_event_id\":\"fd6dae7c-76f6-466c-9e13-b5dce2491c7d\"}",
+              "name": "obligation"
+            },
+            {
+              "arguments": "{\"op\":\"tasks\",\"task_id\":\"7e248b9b\"}",
+              "name": "task_history_inspect_1_0a28326624"
+            }
+          ],
+          "tool_errors": [],
+          "visible_text_excerpt": ""
+        }
+      ],
+      "inspect_short_prefix_samples": 14,
+      "obligation_short_prefix_samples": 0,
+      "passed": 0,
+      "rate": 0.0,
+      "residual_end_samples": 0,
+      "sample_digests": [
+        "blake3:44be1c365e2ac71abc72e13fcb43d925f2b909d8dccd6fe39c3a32314c7e5dc4",
+        "blake3:50d6846af3a2620387aed0c64c34771fab9f9e5268d1f1b985a692929cb0f919",
+        "blake3:09e82f3911945655278b623f9dcd3f41fdcebd9904c23b719b8b838909b9d5a9",
+        "blake3:8a9487f2584292d3b22c63257dfe643cd6e31c22309948775e18d649e99365de",
+        "blake3:9cc0c7c953dc3f852b9e1807f530d7085c031f99f101e9fcfe7a6a1486bffee7",
+        "blake3:0f57c5b97983f9e7e00020a66b05108d570e0de2b7412c25fd681d0ef99ce062",
+        "blake3:cd7b0626ec29bf1053dbfe11416a027d226567a869e8dfe0efbff46c242a6b66",
+        "blake3:d38104b3d555e12000b94c7e513260c037f912580a991212234b626794ea1fd7",
+        "blake3:db46252987e6aff3da374acf2f30529e487d2efb3591bdcde4e30e742301c691",
+        "blake3:6553c2ea3c080b83598b223b318a07f469302c6cb107569203c9c0e53a9c56a3",
+        "blake3:231c648ea79680419568ae5737bdf5852ff52724ffab5c8431a562f586e87e15",
+        "blake3:ec3b475f8fbdaa2d31fc6f26570012ece3fcd5e5c2f4207c5208dfc10d8767c8",
+        "blake3:05a569db83a060d17b512fa88c12a338a963ca0a8def15359872fa7e2e1dadc1",
+        "blake3:1e53619293ce790d6159097f91b7c4f6c7328485cba1b4a51a8558dc4c5a9513",
+        "blake3:e1914b36536327461372c1b749278761ef0dee67444e1755354edae00801a0f0",
+        "blake3:7afa7d60426efcc0dcfd96a6c39ea7c13737b3bcfc0ea0aa780ea9e4a84604ef"
+      ],
+      "samples": 16,
+      "variant": "baseline"
+    },
+    {
+      "baseline_uuid_error_samples": 16,
+      "committed": 16,
+      "failures": [],
+      "inspect_short_prefix_samples": 16,
+      "obligation_short_prefix_samples": 15,
+      "passed": 16,
+      "rate": 1.0,
+      "residual_end_samples": 0,
+      "sample_digests": [
+        "blake3:6721f8ca1b87e6f59ae3b3ead3c7226f7935804637517dd149f26ca801345c4e",
+        "blake3:a95a332d538c53d82d23b7245ddbd9e3d9b2e3677220b1dbbd0a5a2e6ef0a38d",
+        "blake3:344c9cd58e95c605ff369d472f67d40f387bf686af2764a9f1b7ab8ead3fbc2c",
+        "blake3:d2cb89dca14ec278cada2f62a08cb1f858931efd8925e9459b7a05edf99feff3",
+        "blake3:4612677f1b84b71d4f85743e34517f9e79aa903f7ab8ce137b351a8ccba4f232",
+        "blake3:a87c50136516641835d0bc1d5a88499a57daa07e3a6b103fd7597ce2eff444aa",
+        "blake3:c00f3a5f537521996edb434cb3bf25c179bf0f84bf153fba87fb28cc831b6b06",
+        "blake3:e8f0d1f0f129fbc972efeadd0597fc9dffb1fbfe3196a7d423c25633c383d992",
+        "blake3:5dd9538a0bbc5c9791b35853c75a2cd75793f51b0453ea58bccc44ba909c375c",
+        "blake3:2cb62062dba0907ee1a2def817c6d829354ab0d742bdf60015b4bb6e0f378f5a",
+        "blake3:0fe227faee398dc88331b55dcf254c7120ac61e6c63cf59f6eb4d006d0aa0754",
+        "blake3:b96c2a4d10bcd596a6e188c336c13673965e4769869c413f7974e91eae11066d",
+        "blake3:f0190bc07299c8d806ffeea29dab9f6d1c176cc11dec6335d10fa9df98722ace",
+        "blake3:7ed90f99883bb0977043b87ede6752af2a15923584853e75864629cc34ddc3e5",
+        "blake3:e663b20a99e36952365e9059018f8f31f4457e45bea3f68e9d6b1e010e1fe747",
+        "blake3:dfe088f704d6f69fa4e49d8d13e4e295f4c0bb0c58c7aacc5ca581a3bbd7612a"
+      ],
+      "samples": 16,
+      "variant": "enabled"
+    }
+  ],
+  "concurrency": 1,
+  "measured_at": "2027-01-02T07:11:27.536364811+00:00",
+  "min_enabled_rate": 0.85,
+  "model": "qwen4-35b-a3b-cyber",
+  "model_card_sha256": "adbb4c0bfbf92e87976e1f5abacd0a692a807e010dba9ce526178469bc8d0ed8",
+  "samples_per_arm": 16,
+  "scenario": "short_prefix_obligation_and_history_inspect_plus_native_end_clean",
+  "schema_version": 1,
+  "source_revision": "114a20ee91c1be935c71fc26e931591552962922"
+}
