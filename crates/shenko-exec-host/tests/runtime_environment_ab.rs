@@ -506,20 +506,24 @@ async fn run_one_trial(
     let channels = shenko_channel_napcat::qq_test_registry();
     let raw_frame = json!({
         "post_type": "message",
-        "message_type": "private",
+        "message_type": "group",
         "self_id": 10000,
-        "sub_type": "friend",
+        "sub_type": "normal",
+        "group_id": 516123456,
         "user_id": 20001,
         "message_id": 920001,
-        "sender": {"user_id": 20001, "nickname": "测试用户", "role": "friend"},
-        "message": [{"type": "text", "data": {"text": scenario.user_message}}],
+        "sender": {"user_id": 20001, "nickname": "测试用户", "role": "member"},
+        "message": [
+            {"type": "at", "data": {"qq": "10000"}},
+            {"type": "text", "data": {"text": format!(" {}", scenario.user_message)}}
+        ],
         "time": chrono::Utc::now().timestamp(),
     });
     let source = shenko_channel_napcat::channel::QQ_SOURCE;
     let envelope = channels
         .channel_for_source(source)
         .and_then(|c| c.classify(source, &raw_frame).ok().flatten())
-        .ok_or_else(|| "napcat test channel failed to classify private frame".to_string())?;
+        .ok_or_else(|| "napcat test channel failed to classify group frame".to_string())?;
     let user_event = InboxEvent {
         event_id: EntityId::new(),
         kind: InboxEventKind::Message,
