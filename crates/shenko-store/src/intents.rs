@@ -937,6 +937,21 @@ impl Store {
             ModelChildContinuationError::MissingTask => "owner_answer_without_continue_task_id",
         }))?;
         let mut resolved_spec = spec.clone();
+        if resolved_spec.system_prompt.is_none() {
+            let Some(previous) = continuation.as_ref() else {
+                return Err(reject("system_prompt_required"));
+            };
+            let inherited = self
+                .model_child_system_prompt_from_task(previous)
+                .map_err(crate::store::storage_error)?;
+            resolved_spec.system_prompt = Some(inherited);
+        }
+        let Some(resolved_prompt) = resolved_spec.system_prompt.as_deref() else {
+            return Err(reject("system_prompt_required"));
+        };
+        if resolved_prompt.trim().is_empty() || resolved_prompt.len() > 64 * 1024 {
+            return Err(reject("system_prompt_invalid"));
+        }
         if resolved_spec.tools.is_none()
             && let Some(previous) = continuation.as_ref()
         {
@@ -1011,7 +1026,7 @@ impl Store {
                 != Some(&serde_json::to_value(
                     spec.reply_grant.as_ref().map(|grant| &grant.target),
                 )?)
-            || intent.goal != spec.goal || intent.system_prompt != spec.system_prompt
+            || intent.goal != spec.goal || intent.system_prompt != resolved_prompt
             || intent.model.as_deref() != Some(spec.model.as_str())
             || intent.budget_hint.as_ref().and_then(|budget| budget.max_tokens) != Some(spec.max_tokens)
             || intent.budget_hint.as_ref().and_then(|budget| budget.max_duration_secs).is_some()
