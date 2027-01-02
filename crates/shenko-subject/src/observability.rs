@@ -9,6 +9,7 @@
 //! Nothing in this module decides what the subject does. It reports; it never
 //! cancels the runtime, asks for a recovery, or seals/dispatches anything.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// The subject-path log sites a silent spin would otherwise flood. Each site
@@ -160,6 +161,125 @@ fn env_ms(name: &str) -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
+/// Default bounded sliding window for committed-step reasoning telemetry.
+pub const DEFAULT_REASONING_WINDOW: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+struct ReasoningSample {
+    has_reasoning: bool,
+    is_tool_calls: bool,
+}
+
+/// Point-in-time summary of the bounded committed-step reasoning window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReasoningWindowSnapshot {
+    pub(crate) window_steps: usize,
+    pub(crate) window_capacity: usize,
+    pub(crate) window_empty: usize,
+    pub(crate) window_tool_calls: usize,
+    pub(crate) window_tool_calls_empty: usize,
+    pub(crate) total_steps: u64,
+    pub(crate) total_empty: u64,
+}
+
+impl ReasoningWindowSnapshot {
+    pub(crate) fn window_empty_rate(&self) -> f64 {
+        if self.window_steps == 0 {
+            0.0
+        } else {
+            self.window_empty as f64 / self.window_steps as f64
+        }
+    }
+
+    pub(crate) fn window_tool_calls_empty_rate(&self) -> f64 {
+        if self.window_tool_calls == 0 {
+            0.0
+        } else {
+            self.window_tool_calls_empty as f64 / self.window_tool_calls as f64
+        }
+    }
+}
+
+/// Fixed-capacity O(1) in-memory sliding window tracking empty-reasoning rates
+/// across recently committed subject steps (zero SQLite scans, zero schema).
+#[derive(Debug)]
+pub(crate) struct ReasoningWindowTracker {
+    capacity: usize,
+    samples: VecDeque<ReasoningSample>,
+    window_empty: usize,
+    window_tool_calls: usize,
+    window_tool_calls_empty: usize,
+    total_steps: u64,
+    total_empty: u64,
+}
+
+impl Default for ReasoningWindowTracker {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_REASONING_WINDOW)
+    }
+}
+
+impl ReasoningWindowTracker {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            samples: VecDeque::with_capacity(capacity),
+            window_empty: 0,
+            window_tool_calls: 0,
+            window_tool_calls_empty: 0,
+            total_steps: 0,
+            total_empty: 0,
+        }
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        has_reasoning: bool,
+        stop_reason: &str,
+    ) -> ReasoningWindowSnapshot {
+        let is_tool_calls = matches!(stop_reason, "tool_calls" | "tool_use" | "function_call");
+        if self.samples.len() == self.capacity
+            && let Some(evicted) = self.samples.pop_front()
+        {
+            if !evicted.has_reasoning {
+                self.window_empty = self.window_empty.saturating_sub(1);
+            }
+            if evicted.is_tool_calls {
+                self.window_tool_calls = self.window_tool_calls.saturating_sub(1);
+                if !evicted.has_reasoning {
+                    self.window_tool_calls_empty =
+                        self.window_tool_calls_empty.saturating_sub(1);
+                }
+            }
+        }
+        self.samples.push_back(ReasoningSample {
+            has_reasoning,
+            is_tool_calls,
+        });
+        self.total_steps = self.total_steps.saturating_add(1);
+        if !has_reasoning {
+            self.window_empty += 1;
+            self.total_empty = self.total_empty.saturating_add(1);
+        }
+        if is_tool_calls {
+            self.window_tool_calls += 1;
+            if !has_reasoning {
+                self.window_tool_calls_empty += 1;
+            }
+        }
+        ReasoningWindowSnapshot {
+            window_steps: self.samples.len(),
+            window_capacity: self.capacity,
+            window_empty: self.window_empty,
+            window_tool_calls: self.window_tool_calls,
+            window_tool_calls_empty: self.window_tool_calls_empty,
+            total_steps: self.total_steps,
+            total_empty: self.total_empty,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,5 +341,27 @@ mod tests {
     #[test]
     fn an_unset_or_unparsable_environment_value_has_no_override() {
         assert_eq!(env_ms("SHENKO_SUBJECT_UNSET_INTERVAL"), None);
+    }
+
+    #[test]
+    fn reasoning_window_tracker_is_bounded_and_tracks_tool_call_empty_rates() {
+        let mut tracker = ReasoningWindowTracker::with_capacity(4);
+        let s1 = tracker.record(true, "tool_calls");
+        assert_eq!((s1.window_steps, s1.window_empty, s1.window_tool_calls, s1.window_tool_calls_empty), (1, 0, 1, 0));
+        let s2 = tracker.record(false, "tool_calls");
+        assert_eq!((s2.window_steps, s2.window_empty, s2.window_tool_calls, s2.window_tool_calls_empty), (2, 1, 2, 1));
+        assert!((s2.window_empty_rate() - 0.5).abs() < f64::EPSILON);
+        assert!((s2.window_tool_calls_empty_rate() - 0.5).abs() < f64::EPSILON);
+        let _ = tracker.record(true, "stop");
+        let _ = tracker.record(true, "tool_calls");
+        // 5th sample evicts s1 (present tool_calls); window stays bounded at 4.
+        let s5 = tracker.record(false, "tool_calls");
+        assert_eq!(s5.window_steps, 4);
+        assert_eq!(s5.window_capacity, 4);
+        assert_eq!(s5.window_empty, 2);
+        assert_eq!(s5.window_tool_calls, 3);
+        assert_eq!(s5.window_tool_calls_empty, 2);
+        assert_eq!(s5.total_steps, 5);
+        assert_eq!(s5.total_empty, 2);
     }
 }

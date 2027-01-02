@@ -1191,6 +1191,9 @@ pub struct SubjectLoopState {
     /// Count of consecutive committed steps containing at least one `ToolError`,
     /// used to apply bounded backoff and prevent infinite spin loops.
     pub(super) consecutive_tool_error_steps: u32,
+    /// Bounded O(1) sliding window of recent committed steps' reasoning presence
+    /// and `tool_calls` empty-reasoning rate for structured telemetry.
+    pub(super) reasoning_window: crate::observability::ReasoningWindowTracker,
 }
 
 impl SubjectLoopState {
@@ -1318,6 +1321,7 @@ impl SubjectLoopState {
             consecutive_tool_error_steps: u32::from(!last_step_tool_errors.is_empty()),
             last_step_tool_errors,
             last_step_quiet_withheld: false,
+            reasoning_window: crate::observability::ReasoningWindowTracker::default(),
         };
         state.refresh_contributions()?;
         Ok(state)
@@ -4675,7 +4679,33 @@ async fn execute_step_with_hooks(
                     warn!(%error, window=%reminder.window, "committed request could not record its notebook reminder");
                 }
             }
-            state.previous_input_tokens = observed_input_tokens(&store.recorded_model_outcome(&step)?, input.provider_binding.as_ref());
+            let committed_outcome = store.recorded_model_outcome(&step)?;
+            state.previous_input_tokens = observed_input_tokens(&committed_outcome, input.provider_binding.as_ref());
+            let reasoning_obs = committed_outcome.inspect_reasoning();
+            let reasoning_window = state.reasoning_window.record(
+                reasoning_obs.text.is_some(),
+                &committed_outcome.stop_reason,
+            );
+            info!(
+                seq,
+                step_id = %step_id,
+                stop_reason = %committed_outcome.stop_reason,
+                tool_calls = committed_outcome.tool_calls.len(),
+                reasoning_present = reasoning_obs.text.is_some(),
+                reasoning_bytes = reasoning_obs.bytes,
+                reasoning_status = reasoning_obs.status().as_str(),
+                reasoning_source = reasoning_obs.source.as_str(),
+                window_steps = reasoning_window.window_steps,
+                window_capacity = reasoning_window.window_capacity,
+                window_empty = reasoning_window.window_empty,
+                window_empty_rate = format_args!("{:.4}", reasoning_window.window_empty_rate()),
+                window_tool_calls = reasoning_window.window_tool_calls,
+                window_tool_calls_empty = reasoning_window.window_tool_calls_empty,
+                window_tool_calls_empty_rate = format_args!("{:.4}", reasoning_window.window_tool_calls_empty_rate()),
+                total_steps = reasoning_window.total_steps,
+                total_empty = reasoning_window.total_empty,
+                "subject step committed reasoning telemetry"
+            );
             state.previous_input_binding = input.provider_binding.clone();
             state.previous_estimated_input_tokens = input.context.estimated_input_tokens;
             state.previous_window_id = Some(input.context.source.window_id);

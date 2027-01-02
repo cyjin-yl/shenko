@@ -116,14 +116,15 @@ pub struct ParsedResponse {
 /// OpenAI-compatible `message` or `delta` JSON object.
 ///
 /// Mirrors `pi-ai/src/api/openai-completions.ts:159-199`: checks
-/// `reasoning_content`, `reasoning`, and `reasoning_text` in priority order and
-/// uses the FIRST non-empty string to avoid duplication on proxies (e.g.
-/// chutes.ai) that populate multiple fields with identical text. Also extracts
-/// verbatim `reasoning_details` text/summary when no scalar field was present.
+/// `reasoning_content`, `reasoning`, `reasoning_text`, and `thinking` in
+/// priority order and uses the FIRST non-empty string to avoid duplication on
+/// proxies (e.g. chutes.ai) that populate multiple fields with identical text.
+/// Also extracts verbatim `reasoning_details` text/summary when no scalar
+/// field was present.
 pub fn extract_openai_reasoning(
     container: &serde_json::Value,
 ) -> (Option<String>, Option<Vec<serde_json::Value>>) {
-    let scalar = ["reasoning_content", "reasoning", "reasoning_text"]
+    let scalar = ["reasoning_content", "reasoning", "reasoning_text", "thinking"]
         .iter()
         .find_map(|field| {
             container
@@ -193,14 +194,23 @@ pub fn parse_openai_completions_response(
         .and_then(|choices| choices.first());
     let message = choice.and_then(|c| c.get("message"));
 
-    let content = message
+    let mut content = message
         .and_then(|m| m.get("content"))
         .and_then(extract_text_or_parts)
         .unwrap_or_default();
 
-    let (reasoning, reasoning_details) = message
+    let (mut reasoning, reasoning_details) = message
         .map(extract_openai_reasoning)
         .unwrap_or((None, None));
+    if reasoning
+        .as_deref()
+        .is_none_or(|text| text.trim().is_empty())
+        && let Some((thought, remainder)) =
+            shenko_types::subject::split_leading_think_tag(&content)
+    {
+        reasoning = Some(thought);
+        content = remainder;
+    }
 
     let stop_reason = choice
         .and_then(|c| c.get("finish_reason"))
@@ -1416,6 +1426,14 @@ impl StreamAccumulator {
                 "stop".to_string()
             };
         }
+        if self.protocol == ApiProtocol::OpenAiCompletions
+            && self.reasoning.trim().is_empty()
+            && let Some((thought, remainder)) =
+                shenko_types::subject::split_leading_think_tag(&self.content)
+        {
+            self.reasoning = thought;
+            self.content = remainder;
+        }
         StreamOutcome {
             response: InferenceResponse {
                 content: self.content,
@@ -1579,6 +1597,68 @@ mod tool_call_accumulation_tests {
                 arguments: r#"{"ok":true}"#.into(),
             }]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn openai_compat_reasoning_extracts_thinking_field_and_leading_think_tag_safely() -> Result<()>
+    {
+        // 1. Non-streaming `thinking` field + untouched literal `<think>` in prose.
+        let raw_thinking = r#"{"choices":[{"message":{"content":"说明 `<think>demo</think>` 用法。","thinking":"先确认示例语法"},"finish_reason":"stop"}]}"#;
+        let parsed_thinking = parse_openai_completions_response(raw_thinking.into(), None, Vec::new())?;
+        assert_eq!(parsed_thinking.response.reasoning.as_deref(), Some("先确认示例语法"));
+        assert_eq!(parsed_thinking.response.content, "说明 `<think>demo</think>` 用法。");
+        assert_eq!(parsed_thinking.response.raw_response, raw_thinking);
+
+        // 2. Non-streaming null `reasoning_content` + leading `<think>...</think>` + `tool_calls`.
+        let raw_tag = r#"{"choices":[{"message":{"content":"<think>先核对库存再回复</think>\n","reasoning_content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"id\":1}"}}]},"finish_reason":"tool_calls"}]}"#;
+        let parsed_tag = parse_openai_completions_response(raw_tag.into(), None, Vec::new())?;
+        assert_eq!(parsed_tag.response.reasoning.as_deref(), Some("先核对库存再回复"));
+        assert_eq!(parsed_tag.response.content, "");
+        assert_eq!(parsed_tag.response.tool_calls.len(), 1);
+        assert_eq!(parsed_tag.response.raw_response, raw_tag);
+
+        // 3. Streaming SSE: `reasoning_content` across frames before `tool_calls`, plus `<think>` fallback when absent.
+        let chat_profile =
+            crate::local_provider::LocalModelProvider::new("http://127.0.0.1:8000".into(), "qwen".into())
+                .profile()
+                .clone()
+                .with_api_protocol(ApiProtocol::OpenAiCompletions);
+        let chat_compat = crate::compat::schema::resolve_provider_compat(&chat_profile);
+        let publisher = test_publisher();
+        let mut acc = StreamAccumulator::new(&chat_compat);
+        for (i, data) in [
+            r#"{"choices":[{"delta":{"reasoning_content":"","thinking":"分片一"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"分片二"}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            acc.push_frame(&SseFrame { event: None, data: (*data).into() }, &publisher, i as i64)?;
+        }
+        let outcome = acc.finish(Vec::new());
+        assert_eq!(outcome.response.reasoning.as_deref(), Some("分片一分片二"));
+        assert_eq!(
+            shenko_types::subject::extract_reasoning_from_raw_response(&outcome.response.raw_response).as_deref(),
+            Some("分片一分片二")
+        );
+
+        let publisher2 = test_publisher();
+        let mut acc_tag = StreamAccumulator::new(&chat_compat);
+        for (i, data) in [
+            r#"{"choices":[{"delta":{"content":"<think>流式思考"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"完成</think>\n可见回复"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            acc_tag.push_frame(&SseFrame { event: None, data: (*data).into() }, &publisher2, i as i64)?;
+        }
+        let tag_outcome = acc_tag.finish(Vec::new());
+        assert_eq!(tag_outcome.response.reasoning.as_deref(), Some("流式思考完成"));
+        assert_eq!(tag_outcome.response.content, "可见回复");
         Ok(())
     }
 }

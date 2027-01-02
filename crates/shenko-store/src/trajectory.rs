@@ -165,6 +165,9 @@ pub struct StepInspect {
     pub stop_reason: Option<String>,
     pub has_reasoning: bool,
     pub reasoning: Option<String>,
+    pub reasoning_bytes: usize,
+    pub reasoning_source: shenko_types::subject::ReasoningSource,
+    pub reasoning_status: shenko_types::subject::ReasoningStatus,
     pub visible_output: Option<String>,
     pub usage: Option<Value>,
     // 模型侧可复用同一次已校验的回执解码，保持 Web Inspect 的序列化形状。
@@ -1231,14 +1234,26 @@ impl Store {
             .model_outcome_ref
             .as_ref()
             .is_some_and(|reference| reference.bytes > 4 * 1024 * 1024);
-        let (stop_reason, usage, reasoning, reasoning_only, tool_calls, model) = step
+        let decoded_outcome = step
             .model_outcome_ref
             .as_ref()
             .and_then(|reference| self.read_cas_verified(reference, 4 * 1024 * 1024))
-            .and_then(|bytes| serde_json::from_slice::<shenko_types::subject::SubjectModelOutcome>(&bytes).ok())
-            .map(|outcome| {
-                let reasoning = outcome.extract_reasoning();
-                let reasoning_only = reasoning.is_some() && outcome.chat_reasoning_only();
+            .and_then(|bytes| serde_json::from_slice::<shenko_types::subject::SubjectModelOutcome>(&bytes).ok());
+        let (
+            stop_reason,
+            usage,
+            reasoning,
+            reasoning_bytes,
+            reasoning_source,
+            reasoning_status,
+            reasoning_only,
+            tool_calls,
+            model,
+        ) = match decoded_outcome {
+            Some(outcome) => {
+                let obs = outcome.inspect_reasoning();
+                let reasoning_status = obs.status();
+                let reasoning_only = obs.text.is_some() && outcome.chat_reasoning_only();
                 #[derive(Deserialize)]
                 struct ModelName {
                     model: String,
@@ -1250,13 +1265,31 @@ impl Store {
                 (
                     Some(outcome.stop_reason),
                     outcome.usage,
-                    reasoning,
+                    obs.text,
+                    obs.bytes,
+                    obs.source,
+                    reasoning_status,
                     reasoning_only,
                     outcome.tool_calls,
                     model,
                 )
-            })
-            .unwrap_or_default();
+            }
+            None => (
+                None,
+                None,
+                None,
+                0,
+                shenko_types::subject::ReasoningSource::None,
+                if outcome_oversized {
+                    shenko_types::subject::ReasoningStatus::OutcomeOversized
+                } else {
+                    shenko_types::subject::ReasoningStatus::OutcomeMissing
+                },
+                false,
+                Vec::new(),
+                None,
+            ),
+        };
 
         // 2. Decision or model_result -> visible output & structured controls.
         let (visible_output, controls) = if let Some(decision_ref) = step.decision_ref.as_ref()
@@ -1319,6 +1352,9 @@ impl Store {
             stop_reason,
             has_reasoning: reasoning.is_some(),
             reasoning,
+            reasoning_bytes,
+            reasoning_source,
+            reasoning_status,
             visible_output: if reasoning_only { Some(String::new()) } else { visible_output },
             usage,
             tool_calls,

@@ -470,8 +470,16 @@ impl SubjectModelOutcome {
                 && !part.as_str().is_some_and(|text| text.trim().is_empty())) {
                 return false;
             }
-            thinking |= ["reasoning_content", "reasoning", "reasoning_text"].iter().any(|key|
-                delta.get(*key).and_then(serde_json::Value::as_str).is_some_and(|text| !text.trim().is_empty()));
+            thinking |= ["reasoning_content", "reasoning", "reasoning_text", "thinking"].iter().any(|key|
+                delta.get(*key).and_then(serde_json::Value::as_str).is_some_and(|text| !text.trim().is_empty()))
+                || delta.get("reasoning_details").and_then(serde_json::Value::as_array).is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("text")
+                            .or_else(|| item.get("summary"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|text| !text.trim().is_empty())
+                    })
+                });
         }
         terminal && thinking
     }
@@ -490,38 +498,233 @@ impl SubjectModelOutcome {
     pub fn extract_reasoning(&self) -> Option<String> {
         extract_reasoning_from_raw_response(&self.raw_response)
     }
+
+    /// Structured reasoning extraction from `raw_response`, reporting both the
+    /// extracted text and the wire source / empty-field observation.
+    pub fn inspect_reasoning(&self) -> ReasoningObservation {
+        inspect_reasoning_from_raw_response(&self.raw_response)
+    }
 }
+
+/// Which wire field or structured block supplied a step's reasoning text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningSource {
+    None,
+    ReasoningContent,
+    Reasoning,
+    ReasoningText,
+    Thinking,
+    ReasoningDetails,
+    ContentThinkTag,
+    OpenAiResponses,
+    AnthropicThinking,
+    GeminiThought,
+}
+
+impl ReasoningSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ReasoningContent => "reasoning_content",
+            Self::Reasoning => "reasoning",
+            Self::ReasoningText => "reasoning_text",
+            Self::Thinking => "thinking",
+            Self::ReasoningDetails => "reasoning_details",
+            Self::ContentThinkTag => "content_think_tag",
+            Self::OpenAiResponses => "openai_responses",
+            Self::AnthropicThinking => "anthropic_thinking",
+            Self::GeminiThought => "gemini_thought",
+        }
+    }
+}
+
+/// Observability classification of a step's reasoning extraction outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningStatus {
+    /// Non-whitespace reasoning was extracted from the model outcome.
+    Present,
+    /// The provider emitted an explicit reasoning key (`reasoning_content`,
+    /// `reasoning`, `reasoning_text`, `thinking`, `reasoning_details`, or an
+    /// empty thinking block), but its value was `null`, empty, or whitespace.
+    ProviderEmpty,
+    /// The provider response completed without emitting any reasoning field or
+    /// leading `<think>...</think>` block (e.g. jumping straight to `tool_calls`).
+    ProviderAbsent,
+    /// The sealed model outcome exceeded the inspect decode size ceiling.
+    OutcomeOversized,
+    /// No readable `model_outcome_ref` is present on this step yet.
+    OutcomeMissing,
+}
+
+impl ReasoningStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::ProviderEmpty => "provider_empty",
+            Self::ProviderAbsent => "provider_absent",
+            Self::OutcomeOversized => "outcome_oversized",
+            Self::OutcomeMissing => "outcome_missing",
+        }
+    }
+}
+
+/// Structured result of inspecting a provider's raw response for reasoning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasoningObservation {
+    pub text: Option<String>,
+    pub bytes: usize,
+    pub source: ReasoningSource,
+    pub raw_field_present_empty: bool,
+}
+
+impl ReasoningObservation {
+    fn present(text: String, source: ReasoningSource) -> Self {
+        let bytes = text.len();
+        Self {
+            text: Some(text),
+            bytes,
+            source,
+            raw_field_present_empty: false,
+        }
+    }
+
+    fn absent(raw_field_present_empty: bool) -> Self {
+        Self {
+            text: None,
+            bytes: 0,
+            source: ReasoningSource::None,
+            raw_field_present_empty,
+        }
+    }
+
+    pub const fn status(&self) -> ReasoningStatus {
+        if self.text.is_some() {
+            ReasoningStatus::Present
+        } else if self.raw_field_present_empty {
+            ReasoningStatus::ProviderEmpty
+        } else {
+            ReasoningStatus::ProviderAbsent
+        }
+    }
+}
+
+/// Extract a leading closed `<think>...</think>` block from OpenAI-compatible
+/// `content` when no native reasoning field was emitted by the provider.
+///
+/// Strictly refuses Markdown fenced/indented code blocks (4+ leading spaces or
+/// a leading tab), mid-prose mentions, unclosed `<think>` tags, and empty
+/// `<think></think>` blocks so ordinary prose is never mistaken for reasoning.
+pub fn split_leading_think_tag(content: &str) -> Option<(String, String)> {
+    let mut idx = 0usize;
+    let mut spaces_on_line = 0usize;
+    for (pos, ch) in content.char_indices() {
+        match ch {
+            '\r' | '\n' => {
+                spaces_on_line = 0;
+                idx = pos + ch.len_utf8();
+            }
+            ' ' if spaces_on_line < 3 => {
+                spaces_on_line += 1;
+                idx = pos + 1;
+            }
+            _ => {
+                idx = pos;
+                break;
+            }
+        }
+    }
+    let rest = content.get(idx..)?;
+    let after_open = rest.strip_prefix("<think>")?;
+    let close_pos = after_open.find("</think>")?;
+    let thought = &after_open[..close_pos];
+    if thought.trim().is_empty() {
+        return None;
+    }
+    let after_close = &after_open[close_pos + "</think>".len()..];
+    let remainder = after_close.trim_start_matches(['\r', '\n']);
+    Some((thought.trim().to_string(), remainder.to_string()))
+}
+
+const OPENAI_REASONING_SCALAR_KEYS: [(&str, ReasoningSource); 4] = [
+    ("reasoning_content", ReasoningSource::ReasoningContent),
+    ("reasoning", ReasoningSource::Reasoning),
+    ("reasoning_text", ReasoningSource::ReasoningText),
+    ("thinking", ReasoningSource::Thinking),
+];
 
 /// Extract verbatim native reasoning text from a provider's raw HTTP response
 /// body (JSON or newline-delimited SSE frames). Supports OpenAI Chat
 /// Completions (`reasoning_content` / `reasoning` / `reasoning_text` /
-/// `reasoning_details`), OpenAI Responses (`output[].type == "reasoning"`),
-/// Anthropic Messages (`content[].type == "thinking"` and `thinking_delta` SSE),
-/// and Google Gemini (`parts[].thought == true`).
+/// `thinking` / `reasoning_details`, plus leading `<think>...</think>` fallback
+/// when native reasoning fields are absent/empty), OpenAI Responses
+/// (`output[].type == "reasoning"`), Anthropic Messages (`content[].type == "thinking"`
+/// and `thinking_delta` SSE), and Google Gemini (`parts[].thought == true`).
 pub fn extract_reasoning_from_raw_response(raw: &str) -> Option<String> {
+    inspect_reasoning_from_raw_response(raw).text
+}
+
+/// Inspect a provider's raw HTTP response body (JSON or SSE frames) and return
+/// both the extracted reasoning text and structured observability metadata.
+pub fn inspect_reasoning_from_raw_response(raw: &str) -> ReasoningObservation {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return ReasoningObservation::absent(false);
     }
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
-        && let Some(text) = extract_reasoning_from_json(&value)
-    {
-        return Some(text);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return inspect_reasoning_from_json(&value);
     }
     // 兼容 HTTP SSE 和 broker 在 CAS 中保存的逐行 frame.data。
     let mut out = String::new();
+    let mut source = ReasoningSource::None;
+    let mut saw_reasoning_field = false;
+    let mut content_buf = String::new();
     for payload in raw_response_frames(trimmed) {
         let Ok(frame) = serde_json::from_str::<serde_json::Value>(payload) else {
             continue;
         };
-        // OpenAI Chat Completions SSE: choices[].delta.{reasoning_content, reasoning, reasoning_text}
+        // OpenAI Chat Completions SSE: choices[].delta.{reasoning_content, reasoning, reasoning_text, thinking, reasoning_details}
         if let Some(choices) = frame.get("choices").and_then(serde_json::Value::as_array) {
             for choice in choices {
                 if let Some(delta) = choice.get("delta") {
-                    for key in ["reasoning_content", "reasoning", "reasoning_text"] {
-                        if let Some(text) = delta.get(key).and_then(serde_json::Value::as_str) {
-                            out.push_str(text);
-                            break;
+                    if let Some(text) = delta.get("content").and_then(serde_json::Value::as_str) {
+                        content_buf.push_str(text);
+                    }
+                    let mut extracted_scalar = false;
+                    for (key, key_source) in OPENAI_REASONING_SCALAR_KEYS {
+                        if let Some(val) = delta.get(key) {
+                            saw_reasoning_field = true;
+                            if let Some(text) = val.as_str()
+                                && !text.is_empty()
+                            {
+                                out.push_str(text);
+                                if source == ReasoningSource::None {
+                                    source = key_source;
+                                }
+                                extracted_scalar = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !extracted_scalar
+                        && let Some(details_val) = delta.get("reasoning_details")
+                    {
+                        saw_reasoning_field = true;
+                        if let Some(details) = details_val.as_array() {
+                            for item in details {
+                                if let Some(text) = item
+                                    .get("text")
+                                    .or_else(|| item.get("summary"))
+                                    .and_then(serde_json::Value::as_str)
+                                    && !text.is_empty()
+                                {
+                                    out.push_str(text);
+                                    if source == ReasoningSource::None {
+                                        source = ReasoningSource::ReasoningDetails;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -531,20 +734,59 @@ pub fn extract_reasoning_from_raw_response(raw: &str) -> Option<String> {
         if frame.get("type").and_then(serde_json::Value::as_str) == Some("content_block_delta")
             && let Some(delta) = frame.get("delta")
             && delta.get("type").and_then(serde_json::Value::as_str) == Some("thinking_delta")
-            && let Some(text) = delta.get("thinking").and_then(serde_json::Value::as_str)
         {
-            out.push_str(text);
+            saw_reasoning_field = true;
+            if let Some(text) = delta.get("thinking").and_then(serde_json::Value::as_str)
+                && !text.is_empty()
+            {
+                out.push_str(text);
+                if source == ReasoningSource::None {
+                    source = ReasoningSource::AnthropicThinking;
+                }
+            }
         }
         // OpenAI Responses SSE: response.reasoning_summary_text.delta / response.reasoning_text.delta
         if matches!(
             frame.get("type").and_then(serde_json::Value::as_str),
             Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta")
-        ) && let Some(text) = frame.get("delta").and_then(serde_json::Value::as_str)
+        ) {
+            saw_reasoning_field = true;
+            if let Some(text) = frame.get("delta").and_then(serde_json::Value::as_str)
+                && !text.is_empty()
+            {
+                out.push_str(text);
+                if source == ReasoningSource::None {
+                    source = ReasoningSource::OpenAiResponses;
+                }
+            }
+        }
+        // Google Gemini SSE: candidates[0].content.parts[].{thought: true, text}
+        if let Some(parts) = frame
+            .pointer("/candidates/0/content/parts")
+            .and_then(serde_json::Value::as_array)
         {
-            out.push_str(text);
+            for part in parts {
+                if part.get("thought").and_then(serde_json::Value::as_bool) == Some(true) {
+                    saw_reasoning_field = true;
+                    if let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
+                        && !text.is_empty()
+                    {
+                        out.push_str(text);
+                        if source == ReasoningSource::None {
+                            source = ReasoningSource::GeminiThought;
+                        }
+                    }
+                }
+            }
         }
     }
-    (!out.trim().is_empty()).then_some(out)
+    if !out.trim().is_empty() {
+        return ReasoningObservation::present(out, source);
+    }
+    if let Some((thought, _)) = split_leading_think_tag(&content_buf) {
+        return ReasoningObservation::present(thought, ReasoningSource::ContentThinkTag);
+    }
+    ReasoningObservation::absent(saw_reasoning_field)
 }
 
 /// 返回逐行封存的 JSON 帧，同时接受带 HTTP SSE `data:` 前缀的历史记录。
@@ -555,44 +797,74 @@ pub fn raw_response_frames(raw: &str) -> impl DoubleEndedIterator<Item = &str> {
 }
 
 fn extract_reasoning_from_json(value: &serde_json::Value) -> Option<String> {
+    inspect_reasoning_from_json(value).text
+}
+
+fn inspect_reasoning_from_json(value: &serde_json::Value) -> ReasoningObservation {
+    let mut saw_reasoning_field = false;
     // 1. Direct top-level reasoning string (e.g. fixture or explicit projection).
-    if let Some(text) = value.get("reasoning").and_then(serde_json::Value::as_str)
-        && !text.trim().is_empty()
-    {
-        return Some(text.to_string());
+    if let Some(val) = value.get("reasoning") {
+        saw_reasoning_field = true;
+        if let Some(text) = val.as_str()
+            && !text.trim().is_empty()
+        {
+            return ReasoningObservation::present(text.to_string(), ReasoningSource::Reasoning);
+        }
     }
-    // 2. OpenAI Chat Completions: choices[0].message.{reasoning_content, reasoning, reasoning_text, reasoning_details}
+    // 2. OpenAI Chat Completions: choices[0].message.{reasoning_content, reasoning, reasoning_text, thinking, reasoning_details}
     if let Some(message) = value
         .pointer("/choices/0/message")
         .or_else(|| value.get("message"))
     {
-        for key in ["reasoning_content", "reasoning", "reasoning_text"] {
-            if let Some(text) = message.get(key).and_then(serde_json::Value::as_str)
-                && !text.trim().is_empty()
-            {
-                return Some(text.to_string());
-            }
-        }
-        if let Some(details) = message
-            .get("reasoning_details")
-            .and_then(serde_json::Value::as_array)
-        {
-            let mut buf = String::new();
-            for item in details {
-                if let Some(text) = item
-                    .get("text")
-                    .or_else(|| item.get("summary"))
-                    .and_then(serde_json::Value::as_str)
+        for (key, source) in OPENAI_REASONING_SCALAR_KEYS {
+            if let Some(val) = message.get(key) {
+                saw_reasoning_field = true;
+                if let Some(text) = val.as_str()
+                    && !text.trim().is_empty()
                 {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(text);
+                    return ReasoningObservation::present(text.to_string(), source);
                 }
             }
-            if !buf.trim().is_empty() {
-                return Some(buf);
+        }
+        if let Some(details_val) = message.get("reasoning_details") {
+            saw_reasoning_field = true;
+            if let Some(details) = details_val.as_array() {
+                let mut buf = String::new();
+                for item in details {
+                    if let Some(text) = item
+                        .get("text")
+                        .or_else(|| item.get("summary"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        if !buf.is_empty() {
+                            buf.push('\n');
+                        }
+                        buf.push_str(text);
+                    }
+                }
+                if !buf.trim().is_empty() {
+                    return ReasoningObservation::present(buf, ReasoningSource::ReasoningDetails);
+                }
             }
+        }
+        // Fallback: leading closed <think>...</think> inside content when native fields were absent/empty.
+        let content_text = match message.get("content") {
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(serde_json::Value::Array(parts)) => {
+                let mut combined = String::new();
+                for part in parts {
+                    if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+                        combined.push_str(text);
+                    }
+                }
+                Some(combined)
+            }
+            _ => None,
+        };
+        if let Some(content) = content_text
+            && let Some((thought, _)) = split_leading_think_tag(&content)
+        {
+            return ReasoningObservation::present(thought, ReasoningSource::ContentThinkTag);
         }
     }
     // 3. OpenAI Responses API: output[].{type: "reasoning", summary/content}
@@ -602,6 +874,7 @@ fn extract_reasoning_from_json(value: &serde_json::Value) -> Option<String> {
             if item.get("type").and_then(serde_json::Value::as_str) != Some("reasoning") {
                 continue;
             }
+            saw_reasoning_field = true;
             for field in ["content", "summary"] {
                 if let Some(parts) = item.get(field).and_then(serde_json::Value::as_array) {
                     for part in parts {
@@ -616,24 +889,25 @@ fn extract_reasoning_from_json(value: &serde_json::Value) -> Option<String> {
             }
         }
         if !buf.trim().is_empty() {
-            return Some(buf);
+            return ReasoningObservation::present(buf, ReasoningSource::OpenAiResponses);
         }
     }
     // 4. Anthropic Messages API: content[].{type: "thinking", thinking}
     if let Some(blocks) = value.get("content").and_then(serde_json::Value::as_array) {
         let mut buf = String::new();
         for block in blocks {
-            if block.get("type").and_then(serde_json::Value::as_str) == Some("thinking")
-                && let Some(text) = block.get("thinking").and_then(serde_json::Value::as_str)
-            {
-                if !buf.is_empty() {
-                    buf.push('\n');
+            if block.get("type").and_then(serde_json::Value::as_str) == Some("thinking") {
+                saw_reasoning_field = true;
+                if let Some(text) = block.get("thinking").and_then(serde_json::Value::as_str) {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(text);
                 }
-                buf.push_str(text);
             }
         }
         if !buf.trim().is_empty() {
-            return Some(buf);
+            return ReasoningObservation::present(buf, ReasoningSource::AnthropicThinking);
         }
     }
     // 5. Google Gemini: candidates[0].content.parts[].{thought: true, text}
@@ -643,20 +917,21 @@ fn extract_reasoning_from_json(value: &serde_json::Value) -> Option<String> {
     {
         let mut buf = String::new();
         for part in parts {
-            if part.get("thought").and_then(serde_json::Value::as_bool) == Some(true)
-                && let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
-            {
-                if !buf.is_empty() {
-                    buf.push('\n');
+            if part.get("thought").and_then(serde_json::Value::as_bool) == Some(true) {
+                saw_reasoning_field = true;
+                if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(text);
                 }
-                buf.push_str(text);
             }
         }
         if !buf.trim().is_empty() {
-            return Some(buf);
+            return ReasoningObservation::present(buf, ReasoningSource::GeminiThought);
         }
     }
-    None
+    ReasoningObservation::absent(saw_reasoning_field)
 }
 
 /// A complete result rejected before any S1 action admission. R0 retains its
@@ -1117,5 +1392,85 @@ mod reasoning_tests {
             };
             assert!(!ev.permits_retry(Some(req)));
         }
+    }
+
+    #[test]
+    fn extract_reasoning_handles_variant_fields_sse_details_and_empty_shadowing() {
+        // Empty reasoning_content in SSE must not shadow populated `reasoning` or `thinking`.
+        let shadowed_sse = concat!(
+            r#"{"choices":[{"delta":{"reasoning_content":"","reasoning":"先查台账"}}]}"#, "\n",
+            r#"{"choices":[{"delta":{"thinking":"再决定回复"}}]}"#, "\n",
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"lookup","arguments":"{}"}}]}}]}"#, "\n",
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        );
+        let obs = inspect_reasoning_from_raw_response(shadowed_sse);
+        assert_eq!(obs.text.as_deref(), Some("先查台账再决定回复"));
+        assert_eq!(obs.source, ReasoningSource::Reasoning);
+        assert_eq!(obs.status(), ReasoningStatus::Present);
+
+        // SSE delta.reasoning_details must be preserved on re-extraction.
+        let details_sse = concat!(
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"步骤A"}]}}]}"#, "\n",
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":"->步骤B"}]},"finish_reason":"stop"}]}"#,
+        );
+        let details_obs = inspect_reasoning_from_raw_response(details_sse);
+        assert_eq!(details_obs.text.as_deref(), Some("步骤A->步骤B"));
+        assert_eq!(details_obs.source, ReasoningSource::ReasoningDetails);
+
+        // Explicit null/empty reasoning_content vs completely absent field.
+        let explicit_null = r#"{"choices":[{"message":{"content":null,"reasoning_content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"dispose","arguments":"{}"}}]}}]}"#;
+        let null_obs = inspect_reasoning_from_raw_response(explicit_null);
+        assert_eq!(null_obs.text, None);
+        assert_eq!(null_obs.status(), ReasoningStatus::ProviderEmpty);
+
+        let absent_sse = concat!(
+            r#"{"choices":[{"delta":{"role":"assistant"}}]}"#, "\n",
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"lookup","arguments":"{}"}}]}}]}"#, "\n",
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        );
+        let absent_obs = inspect_reasoning_from_raw_response(absent_sse);
+        assert_eq!(absent_obs.text, None);
+        assert_eq!(absent_obs.status(), ReasoningStatus::ProviderAbsent);
+    }
+
+    #[test]
+    fn split_leading_think_tag_extracts_thought_without_touching_markdown_or_prose() {
+        // Leading <think>...</think> with null reasoning_content alongside tool_calls.
+        let json_think = r#"{"choices":[{"message":{"content":"<think>\n先核对编号\n</think>\n已查核。","reasoning_content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}"#;
+        let obs = inspect_reasoning_from_raw_response(json_think);
+        assert_eq!(obs.text.as_deref(), Some("先核对编号"));
+        assert_eq!(obs.source, ReasoningSource::ContentThinkTag);
+        assert_eq!(
+            split_leading_think_tag("<think>\n先核对编号\n</think>\n已查核。"),
+            Some(("先核对编号".into(), "已查核。".into()))
+        );
+
+        // Streamed <think>...</think> inside delta.content when reasoning_content is absent.
+        let sse_think = concat!(
+            r#"{"choices":[{"delta":{"content":"<think>先想"}}]}"#, "\n",
+            r#"{"choices":[{"delta":{"content":"一步</think>\n"}}]}"#, "\n",
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        );
+        let sse_obs = inspect_reasoning_from_raw_response(sse_think);
+        assert_eq!(sse_obs.text.as_deref(), Some("先想一步"));
+        assert_eq!(sse_obs.source, ReasoningSource::ContentThinkTag);
+
+        // Never treat Markdown code blocks, inline prose mentions, unclosed tags, or empty tags as reasoning.
+        for literal in [
+            "这里演示 `<think>示例</think>` 标签写法。",
+            "```xml\n<think>code block</think>\n```",
+            "    <think>four-space indented code block</think>",
+            "\t<think>tab indented code block</think>",
+            "<think>unclosed tag without end",
+            "<think>\n   \n</think>\n正文不受影响",
+        ] {
+            assert_eq!(split_leading_think_tag(literal), None, "must ignore: {literal}");
+        }
+
+        // Native reasoning_content always wins over literal <think> in content.
+        let native_wins = r#"{"choices":[{"message":{"content":"<think>literal</think> prose","reasoning_content":"native thought"}}]}"#;
+        let native_obs = inspect_reasoning_from_raw_response(native_wins);
+        assert_eq!(native_obs.text.as_deref(), Some("native thought"));
+        assert_eq!(native_obs.source, ReasoningSource::ReasoningContent);
     }
 }
