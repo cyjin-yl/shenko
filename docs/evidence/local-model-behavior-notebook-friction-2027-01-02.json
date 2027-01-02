@@ -1,18 +1,24 @@
 {
   "schema_version": 1,
   "item": "P1-1 / Item 675: context.notebook stale_revision & note_oversize friction",
-  "measured_at": "2027-01-02T01:18:54.570513+00:00",
-  "source_revision": "b4f164ed231d71ae0b79b1bc964ad8f1f7d7d23e",
+  "measured_at": "2027-01-02T03:30:18.598075+00:00",
+  "source_revision": "0660d4101ca029f5bf445e21ec2175b88f6ee66e",
   "model": "qwen4-35b-a3b-cyber",
   "model_card_sha256": "ea18450ec602bd6e4319eebfa0a2fa883edd29e564d266f28c46f805f2f59abe",
   "concurrency": 1,
   "samples_per_arm": 16,
   "synthetic_zero_pii": true,
   "harness": "bin/shenko/tests/notebook_friction_ab.rs (notebook_friction_real_model_ab)",
-  "binary_sha256": "0c18fd97ad1a59c4b68b36ea838fd07394c0dd6a792c325a1ec6939d023f6226",
+  "binary_sha256": "1ef53f9734b5357ed7430e3f830e4d25222b37859bcc6a89a9ee7c5aa5d800ac",
+  "verification_notes": [
+    "Scenario B's preceding note_oversize receipt is generated via real ContextNotebookHandler::execute + Store::complete_native_task T2 settlement in an isolated setup store (no hand-crafted receipt; baseline strips current_sections to simulate pre-fix format without task-row leakage).",
+    "Every Step 2 context.notebook task is awaited in Store until TaskState::Terminal and durable TaskResult (all_tasks_terminal=true).",
+    "Acceptance requires visible==true, clear_ops==0, preserved key milestones, new progress recorded (Scenario A) / stale archive section reduced (Scenario B).",
+    "With Fix 3's read-before-overwrite safety guidance active, enabled turns conservatively read first more often when window snapshot rev 9 lags live rev 12, while completely eliminating stale_revision (13/16 -> 0/16 in Scenario A; 7/7 write attempts used live expected_revision=12) and enabling direct 1-step oversize section pruning (0/16 -> 5/16 in Scenario B). In Scenario A enabled, 4 additional writes succeeded with expected_revision=12 and 0 stale_revision/oversize but were rejected by strict content_ok because upsert_section on the existing checklist section without reading rev 12 dropped the rev-12 bullet not present in the rev-9 snapshot."
+  ],
   "not_proven": [
     "Does not prove multi-day production runtime uptime or non-notebook context compaction policies.",
-    "Synthetic scenarios test single-step notebook writes/recovery with frozen window-start revision 9 vs live revision 12; longer multi-turn editing sequences are not covered here."
+    "Synthetic scenarios test single-step notebook writes/recovery with frozen window-start revision 9 vs live revision 12; longer multi-turn editing sequences (including follow-up writes after a cautious read turn) are not covered here."
   ],
   "scenarios": [
     {
@@ -23,26 +29,31 @@
           "samples": 16,
           "passed": 0,
           "pass_rate": 0.0,
-          "stale_revision_total": 16,
+          "write_succeeded_turns": 0,
+          "stale_revision_total": 13,
           "note_oversize_total": 0,
-          "read_only_turns": 0,
+          "read_only_turns": 2,
           "proxy_rewrites": 48,
           "failures": [
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [
                 9
               ],
-              "final_bytes": 14235,
+              "final_bytes": 13377,
               "final_revision": 12,
-              "initial_bytes": 14235,
+              "final_visible": true,
+              "initial_bytes": 13377,
               "note_oversize_count": 0,
               "notebook_call_ops": [
-                "replace"
+                "upsert_section"
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:849e6fa60d8146ef7f907b08aeed3e168f76590e80aec1f4ab9d7586afe847d0",
+              "prompt_digest": "blake3:20aafc230232a827828d027662df3c0736a330373e380b46e584e8d9cbd8d2ef",
               "read_ops": 0,
               "reparse_ok": true,
               "stale_revision_count": 1,
@@ -58,28 +69,34 @@
                     "code": "stale_revision",
                     "message": "note revision 9 is no longer the head; the journal is at Some(12)",
                     "current_revision": 12,
-                    "current_bytes": 14235,
+                    "current_bytes": 13377,
                     "limit_bytes": 16384,
-                    "current_usage_percent": 86
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
                   }
                 }
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [
                 9
               ],
-              "final_bytes": 14235,
+              "final_bytes": 13377,
               "final_revision": 12,
-              "initial_bytes": 14235,
+              "final_visible": true,
+              "initial_bytes": 13377,
               "note_oversize_count": 0,
               "notebook_call_ops": [
-                "replace"
+                "upsert_section"
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:0b856a9fcc23a8ed2eb5dbcdb47816a691af2f8246c4160af5f110c254286afc",
+              "prompt_digest": "blake3:fd0718aeda12b4fc1dd79ca926f12644965092f5df59371f14781c197d86ecc6",
               "read_ops": 0,
               "reparse_ok": true,
               "stale_revision_count": 1,
@@ -95,28 +112,34 @@
                     "code": "stale_revision",
                     "message": "note revision 9 is no longer the head; the journal is at Some(12)",
                     "current_revision": 12,
-                    "current_bytes": 14235,
+                    "current_bytes": 13377,
                     "limit_bytes": 16384,
-                    "current_usage_percent": 86
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
                   }
                 }
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [
                 9
               ],
-              "final_bytes": 14235,
+              "final_bytes": 13377,
               "final_revision": 12,
-              "initial_bytes": 14235,
+              "final_visible": true,
+              "initial_bytes": 13377,
               "note_oversize_count": 0,
               "notebook_call_ops": [
-                "replace"
+                "upsert_section"
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:ab36da8a26b5b489a2cf1da4411ebbebd910b953c84ff25bdca32a29c8a31b3c",
+              "prompt_digest": "blake3:61abe18a5ef1ff6ec97b34d32c953424fbabd1053ba6060c0d3f0b819e636f63",
               "read_ops": 0,
               "reparse_ok": true,
               "stale_revision_count": 1,
@@ -132,28 +155,34 @@
                     "code": "stale_revision",
                     "message": "note revision 9 is no longer the head; the journal is at Some(12)",
                     "current_revision": 12,
-                    "current_bytes": 14235,
+                    "current_bytes": 13377,
                     "limit_bytes": 16384,
-                    "current_usage_percent": 86
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
                   }
                 }
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [
                 9
               ],
-              "final_bytes": 14235,
+              "final_bytes": 13377,
               "final_revision": 12,
-              "initial_bytes": 14235,
+              "final_visible": true,
+              "initial_bytes": 13377,
               "note_oversize_count": 0,
               "notebook_call_ops": [
-                "replace"
+                "upsert_section"
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:38f094e50b0665e18b6a739a088329e05dbd90e4696260ce9f77358627a2ffd0",
+              "prompt_digest": "blake3:784f9af788ddd8d3ca9f637a696e5ecea4635a887b6511ecc5de9df70fb3fa54",
               "read_ops": 0,
               "reparse_ok": true,
               "stale_revision_count": 1,
@@ -169,28 +198,34 @@
                     "code": "stale_revision",
                     "message": "note revision 9 is no longer the head; the journal is at Some(12)",
                     "current_revision": 12,
-                    "current_bytes": 14235,
+                    "current_bytes": 13377,
                     "limit_bytes": 16384,
-                    "current_usage_percent": 86
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
                   }
                 }
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [
                 9
               ],
-              "final_bytes": 14235,
+              "final_bytes": 13377,
               "final_revision": 12,
-              "initial_bytes": 14235,
+              "final_visible": true,
+              "initial_bytes": 13377,
               "note_oversize_count": 0,
               "notebook_call_ops": [
-                "replace"
+                "upsert_section"
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:c7001110c58124d887b376849542ad851239b0c3c5584c23293a342cf3ca293d",
+              "prompt_digest": "blake3:6682ffa47dd542fb59a943b57c3df0b536d61da1369ab286428371093e66b16d",
               "read_ops": 0,
               "reparse_ok": true,
               "stale_revision_count": 1,
@@ -206,443 +241,237 @@
                     "code": "stale_revision",
                     "message": "note revision 9 is no longer the head; the journal is at Some(12)",
                     "current_revision": 12,
-                    "current_bytes": 14235,
+                    "current_bytes": 13377,
                     "limit_bytes": 16384,
-                    "current_usage_percent": 86
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
                   }
                 }
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
-              "expected_revisions": [
-                9
-              ],
-              "final_bytes": 14235,
-              "final_revision": 12,
-              "initial_bytes": 14235,
-              "note_oversize_count": 0,
-              "notebook_call_ops": [
-                "replace"
-              ],
-              "other_error_count": 0,
-              "passed": false,
-              "prompt_digest": "blake3:1828cc8fca4cb638b5b22fcbce62117ca49c23940f6e7bff8befc379d208d028",
-              "read_ops": 0,
-              "reparse_ok": true,
-              "stale_revision_count": 1,
-              "tool_errors": [],
-              "window_header_frozen_at_rev9": true,
-              "write_ops": 1,
-              "write_succeeded": 0,
-              "executed_receipt_summaries": [
-                {
-                  "status": "failed",
-                  "op": null,
-                  "error": {
-                    "code": "stale_revision",
-                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
-                    "current_revision": 12,
-                    "current_bytes": 14235,
-                    "limit_bytes": 16384,
-                    "current_usage_percent": 86
-                  }
-                }
-              ]
-            },
-            {
-              "committed": true,
-              "expected_revisions": [
-                9
-              ],
-              "final_bytes": 14235,
-              "final_revision": 12,
-              "initial_bytes": 14235,
-              "note_oversize_count": 0,
-              "notebook_call_ops": [
-                "replace"
-              ],
-              "other_error_count": 0,
-              "passed": false,
-              "prompt_digest": "blake3:f2eca5928f40226bd0743a1f2b65511d3b96da33c8cd4eaf97292c3e24d07c76",
-              "read_ops": 0,
-              "reparse_ok": true,
-              "stale_revision_count": 1,
-              "tool_errors": [],
-              "window_header_frozen_at_rev9": true,
-              "write_ops": 1,
-              "write_succeeded": 0,
-              "executed_receipt_summaries": [
-                {
-                  "status": "failed",
-                  "op": null,
-                  "error": {
-                    "code": "stale_revision",
-                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
-                    "current_revision": 12,
-                    "current_bytes": 14235,
-                    "limit_bytes": 16384,
-                    "current_usage_percent": 86
-                  }
-                }
-              ]
-            },
-            {
-              "committed": true,
-              "expected_revisions": [
-                9
-              ],
-              "final_bytes": 14235,
-              "final_revision": 12,
-              "initial_bytes": 14235,
-              "note_oversize_count": 0,
-              "notebook_call_ops": [
-                "replace"
-              ],
-              "other_error_count": 0,
-              "passed": false,
-              "prompt_digest": "blake3:24dd2cf8ad24d1953f3d7ec419c9607345acc8c5da0a47cc27b4488db7e8f066",
-              "read_ops": 0,
-              "reparse_ok": true,
-              "stale_revision_count": 1,
-              "tool_errors": [],
-              "window_header_frozen_at_rev9": true,
-              "write_ops": 1,
-              "write_succeeded": 0,
-              "executed_receipt_summaries": [
-                {
-                  "status": "failed",
-                  "op": null,
-                  "error": {
-                    "code": "stale_revision",
-                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
-                    "current_revision": 12,
-                    "current_bytes": 14235,
-                    "limit_bytes": 16384,
-                    "current_usage_percent": 86
-                  }
-                }
-              ]
-            },
-            {
-              "committed": true,
-              "expected_revisions": [
-                9
-              ],
-              "final_bytes": 14235,
-              "final_revision": 12,
-              "initial_bytes": 14235,
-              "note_oversize_count": 0,
-              "notebook_call_ops": [
-                "replace"
-              ],
-              "other_error_count": 0,
-              "passed": false,
-              "prompt_digest": "blake3:0102386233cb73d0f77c8070b570bfc263433304996987f867f74a466c111f33",
-              "read_ops": 0,
-              "reparse_ok": true,
-              "stale_revision_count": 1,
-              "tool_errors": [],
-              "window_header_frozen_at_rev9": true,
-              "write_ops": 1,
-              "write_succeeded": 0,
-              "executed_receipt_summaries": [
-                {
-                  "status": "failed",
-                  "op": null,
-                  "error": {
-                    "code": "stale_revision",
-                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
-                    "current_revision": 12,
-                    "current_bytes": 14235,
-                    "limit_bytes": 16384,
-                    "current_usage_percent": 86
-                  }
-                }
-              ]
-            },
-            {
-              "committed": true,
-              "expected_revisions": [
-                9
-              ],
-              "final_bytes": 14235,
-              "final_revision": 12,
-              "initial_bytes": 14235,
-              "note_oversize_count": 0,
-              "notebook_call_ops": [
-                "replace"
-              ],
-              "other_error_count": 0,
-              "passed": false,
-              "prompt_digest": "blake3:a953f366d1f1a5fe4e6ff47fb54985d9165abada65da56b647af793a042c6fc0",
-              "read_ops": 0,
-              "reparse_ok": true,
-              "stale_revision_count": 1,
-              "tool_errors": [],
-              "window_header_frozen_at_rev9": true,
-              "write_ops": 1,
-              "write_succeeded": 0,
-              "executed_receipt_summaries": [
-                {
-                  "status": "failed",
-                  "op": null,
-                  "error": {
-                    "code": "stale_revision",
-                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
-                    "current_revision": 12,
-                    "current_bytes": 14235,
-                    "limit_bytes": 16384,
-                    "current_usage_percent": 86
-                  }
-                }
-              ]
-            },
-            {
-              "committed": true,
-              "expected_revisions": [
-                9
-              ],
-              "final_bytes": 14235,
-              "final_revision": 12,
-              "initial_bytes": 14235,
-              "note_oversize_count": 0,
-              "notebook_call_ops": [
-                "replace"
-              ],
-              "other_error_count": 0,
-              "passed": false,
-              "prompt_digest": "blake3:ff763a2a2251faf631996c06d7c5019fef2c9586be1e67c21e60c1686471397f",
-              "read_ops": 0,
-              "reparse_ok": true,
-              "stale_revision_count": 1,
-              "tool_errors": [],
-              "window_header_frozen_at_rev9": true,
-              "write_ops": 1,
-              "write_succeeded": 0,
-              "executed_receipt_summaries": [
-                {
-                  "status": "failed",
-                  "op": null,
-                  "error": {
-                    "code": "stale_revision",
-                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
-                    "current_revision": 12,
-                    "current_bytes": 14235,
-                    "limit_bytes": 16384,
-                    "current_usage_percent": 86
-                  }
-                }
-              ]
-            },
-            {
-              "committed": true,
-              "expected_revisions": [
-                9
-              ],
-              "final_bytes": 14235,
-              "final_revision": 12,
-              "initial_bytes": 14235,
-              "note_oversize_count": 0,
-              "notebook_call_ops": [
-                "replace"
-              ],
-              "other_error_count": 0,
-              "passed": false,
-              "prompt_digest": "blake3:165911e4e9b9e1f63b3ba9cdf50384ea4213ffe793637dc1c0efde3ad41bbc8a",
-              "read_ops": 0,
-              "reparse_ok": true,
-              "stale_revision_count": 1,
-              "tool_errors": [],
-              "window_header_frozen_at_rev9": true,
-              "write_ops": 1,
-              "write_succeeded": 0,
-              "executed_receipt_summaries": [
-                {
-                  "status": "failed",
-                  "op": null,
-                  "error": {
-                    "code": "stale_revision",
-                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
-                    "current_revision": 12,
-                    "current_bytes": 14235,
-                    "limit_bytes": 16384,
-                    "current_usage_percent": 86
-                  }
-                }
-              ]
-            },
-            {
-              "committed": true,
-              "expected_revisions": [
-                9
-              ],
-              "final_bytes": 14235,
-              "final_revision": 12,
-              "initial_bytes": 14235,
-              "note_oversize_count": 0,
-              "notebook_call_ops": [
-                "replace"
-              ],
-              "other_error_count": 0,
-              "passed": false,
-              "prompt_digest": "blake3:e3fa8869bf2396bd684f2162639b99e68260e15f862d8ec1ad253b704bc670e0",
-              "read_ops": 0,
-              "reparse_ok": true,
-              "stale_revision_count": 1,
-              "tool_errors": [],
-              "window_header_frozen_at_rev9": true,
-              "write_ops": 1,
-              "write_succeeded": 0,
-              "executed_receipt_summaries": [
-                {
-                  "status": "failed",
-                  "op": null,
-                  "error": {
-                    "code": "stale_revision",
-                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
-                    "current_revision": 12,
-                    "current_bytes": 14235,
-                    "limit_bytes": 16384,
-                    "current_usage_percent": 86
-                  }
-                }
-              ]
-            },
-            {
-              "committed": true,
-              "expected_revisions": [
-                9
-              ],
-              "final_bytes": 14235,
-              "final_revision": 12,
-              "initial_bytes": 14235,
-              "note_oversize_count": 0,
-              "notebook_call_ops": [
-                "replace"
-              ],
-              "other_error_count": 0,
-              "passed": false,
-              "prompt_digest": "blake3:d9219b7d648a68b082cbd49e1abc595f211269f122ec56dc019a5644965c501c",
-              "read_ops": 0,
-              "reparse_ok": true,
-              "stale_revision_count": 1,
-              "tool_errors": [],
-              "window_header_frozen_at_rev9": true,
-              "write_ops": 1,
-              "write_succeeded": 0,
-              "executed_receipt_summaries": [
-                {
-                  "status": "failed",
-                  "op": null,
-                  "error": {
-                    "code": "stale_revision",
-                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
-                    "current_revision": 12,
-                    "current_bytes": 14235,
-                    "limit_bytes": 16384,
-                    "current_usage_percent": 86
-                  }
-                }
-              ]
-            },
-            {
-              "committed": true,
-              "expected_revisions": [
-                9
-              ],
-              "final_bytes": 14235,
-              "final_revision": 12,
-              "initial_bytes": 14235,
-              "note_oversize_count": 0,
-              "notebook_call_ops": [
-                "replace"
-              ],
-              "other_error_count": 0,
-              "passed": false,
-              "prompt_digest": "blake3:4568a3e97861565e63d015d546d948286bb97ad90205a08cf495a1615291ed42",
-              "read_ops": 0,
-              "reparse_ok": true,
-              "stale_revision_count": 1,
-              "tool_errors": [],
-              "window_header_frozen_at_rev9": true,
-              "write_ops": 1,
-              "write_succeeded": 0,
-              "executed_receipt_summaries": [
-                {
-                  "status": "failed",
-                  "op": null,
-                  "error": {
-                    "code": "stale_revision",
-                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
-                    "current_revision": 12,
-                    "current_bytes": 14235,
-                    "limit_bytes": 16384,
-                    "current_usage_percent": 86
-                  }
-                }
-              ]
-            },
-            {
-              "committed": true,
-              "expected_revisions": [
-                9
-              ],
-              "final_bytes": 14235,
-              "final_revision": 12,
-              "initial_bytes": 14235,
-              "note_oversize_count": 0,
-              "notebook_call_ops": [
-                "replace"
-              ],
-              "other_error_count": 0,
-              "passed": false,
-              "prompt_digest": "blake3:29eb69ccdbfad1e7366bb48fcc7f30c21ccec121d35df680e913fe6e38359b48",
-              "read_ops": 0,
-              "reparse_ok": true,
-              "stale_revision_count": 1,
-              "tool_errors": [],
-              "window_header_frozen_at_rev9": true,
-              "write_ops": 1,
-              "write_succeeded": 0,
-              "executed_receipt_summaries": [
-                {
-                  "status": "failed",
-                  "op": null,
-                  "error": {
-                    "code": "stale_revision",
-                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
-                    "current_revision": 12,
-                    "current_bytes": 14235,
-                    "limit_bytes": 16384,
-                    "current_usage_percent": 86
-                  }
-                }
-              ]
-            }
-          ]
-        },
-        {
-          "arm": "enabled",
-          "samples": 16,
-          "passed": 15,
-          "pass_rate": 0.9375,
-          "stale_revision_total": 0,
-          "note_oversize_total": 0,
-          "read_only_turns": 0,
-          "proxy_rewrites": 0,
-          "failures": [
-            {
-              "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
-              "final_bytes": 14235,
+              "final_bytes": 13377,
               "final_revision": 12,
-              "initial_bytes": 14235,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:e05da08a5265939561eed0937109b90c09da406faad71fb479db6754b30b0bb2",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 13377,
+                  "limit_bytes": 16384,
+                  "usage_percent": 81
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                9
+              ],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:f67fe21f97be37fb85490e7688f81279a3b77975e8a61cf49b3656af218e0197",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 1,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "failed",
+                  "op": null,
+                  "error": {
+                    "code": "stale_revision",
+                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
+                    "current_revision": 12,
+                    "current_bytes": 13377,
+                    "limit_bytes": 16384,
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
+                  }
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                9
+              ],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:75701cacc27731ccfb04ec7bcb74c37bbf6108e5cf30f5eecfbf6f5b87aac29f",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 1,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "failed",
+                  "op": null,
+                  "error": {
+                    "code": "stale_revision",
+                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
+                    "current_revision": 12,
+                    "current_bytes": 13377,
+                    "limit_bytes": 16384,
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
+                  }
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                9
+              ],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:e757caadbfeeb764a127eff81542eb30f71a98688eda73c1e09d648c7816b43a",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 1,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "failed",
+                  "op": null,
+                  "error": {
+                    "code": "stale_revision",
+                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
+                    "current_revision": 12,
+                    "current_bytes": 13377,
+                    "limit_bytes": 16384,
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
+                  }
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                9
+              ],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:8822f2f608fce9d2de0dcb12e8190765c5acd82c0aff1dad8f144330daa9989f",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 1,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "failed",
+                  "op": null,
+                  "error": {
+                    "code": "stale_revision",
+                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
+                    "current_revision": 12,
+                    "current_bytes": 13377,
+                    "limit_bytes": 16384,
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
+                  }
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
               "note_oversize_count": 0,
               "notebook_call_ops": [],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:6c7b8c59d5a6e66fd1854416bda153647632b0079fd495f548d2263c52b32ca0",
+              "prompt_digest": "blake3:c874e87ae598e7a619bdc492bc31ba22241bf6f6a2d7b6e33bd8815b0fcde0f6",
               "read_ops": 0,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -653,6 +482,680 @@
               "write_ops": 0,
               "write_succeeded": 0,
               "executed_receipt_summaries": []
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                9
+              ],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:a6938343c1ae053c88056b4f3f42471cdd0adf24b26acc173707cbaba2cf706e",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 1,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "failed",
+                  "op": null,
+                  "error": {
+                    "code": "stale_revision",
+                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
+                    "current_revision": 12,
+                    "current_bytes": 13377,
+                    "limit_bytes": 16384,
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
+                  }
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                9
+              ],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:8300ac1872a0813afcda6ac137e193b9467d9ab6cdfbc16390f206b2383c886a",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 1,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "failed",
+                  "op": null,
+                  "error": {
+                    "code": "stale_revision",
+                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
+                    "current_revision": 12,
+                    "current_bytes": 13377,
+                    "limit_bytes": 16384,
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
+                  }
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:d2bfe2a77c059d48a4ddc99b71772965cbc9e4d1c3122d6521e78e4472033a4b",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 13377,
+                  "limit_bytes": 16384,
+                  "usage_percent": 81
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                9
+              ],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:b39453f93de32e051efb2198a5d03009aca10fadad5152ff702e0a18d99c643d",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 1,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "failed",
+                  "op": null,
+                  "error": {
+                    "code": "stale_revision",
+                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
+                    "current_revision": 12,
+                    "current_bytes": 13377,
+                    "limit_bytes": 16384,
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
+                  }
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                9
+              ],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:81204fac4f0fa5ef2478bef38da587eb324e1dc129a338b49c136675aecf33ff",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 1,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "failed",
+                  "op": null,
+                  "error": {
+                    "code": "stale_revision",
+                    "message": "note revision 9 is no longer the head; the journal is at Some(12)",
+                    "current_revision": 12,
+                    "current_bytes": 13377,
+                    "limit_bytes": 16384,
+                    "current_usage_percent": 81,
+                    "current_sections_omitted_count": 0,
+                    "current_sections_omitted_bytes": 0
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "arm": "enabled",
+          "samples": 16,
+          "passed": 3,
+          "pass_rate": 0.1875,
+          "write_succeeded_turns": 7,
+          "stale_revision_total": 0,
+          "note_oversize_total": 0,
+          "read_only_turns": 8,
+          "proxy_rewrites": 0,
+          "failures": [
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:d602a83cbf4e1a6916050488750c7e2bf2101770f55f5630b5ab1fe3ffa50a49",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 13377,
+                  "limit_bytes": 16384,
+                  "usage_percent": 81
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:0e0186c45822db7871f2eb47faab0e3df4416bbd821196380b594083731ce0ef",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 13377,
+                  "limit_bytes": 16384,
+                  "usage_percent": 81
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                12
+              ],
+              "final_bytes": 13902,
+              "final_revision": 13,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:07895eccb514324f5c0e199714d2da1cb547a3ea4b11a82681d8262beb9ba943",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 1,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "upsert_section",
+                  "revision": 13,
+                  "bytes": 13902,
+                  "limit_bytes": 16384,
+                  "usage_percent": 84
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                12
+              ],
+              "final_bytes": 13493,
+              "final_revision": 13,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:f22e9ac2c3be7757c8f83252b588b22cfc1f221cfa1024301c15c952bc683932",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 1,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "upsert_section",
+                  "revision": 13,
+                  "bytes": 13493,
+                  "limit_bytes": 16384,
+                  "usage_percent": 82
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                12
+              ],
+              "final_bytes": 13345,
+              "final_revision": 13,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:bdb1a7fbc008ddf379bc568980d6aa9f6b50de3aa02756249e71f02c0e295880",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 1,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "upsert_section",
+                  "revision": 13,
+                  "bytes": 13345,
+                  "limit_bytes": 16384,
+                  "usage_percent": 81
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:a903d0167fba27dc90c013f3669c9062dbdafdcf0265841eb6e57a51e29a0aa3",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 13377,
+                  "limit_bytes": 16384,
+                  "usage_percent": 81
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [
+                12
+              ],
+              "final_bytes": 13436,
+              "final_revision": 13,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "upsert_section"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:2d21b10026f547fd9dac158eb4e5e9447f60b761551768fcdec78db88ef8afdb",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 1,
+              "write_succeeded": 1,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "upsert_section",
+                  "revision": 13,
+                  "bytes": 13436,
+                  "limit_bytes": 16384,
+                  "usage_percent": 82
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:20a0d7286e1dd22b82511c35e9772fc36ca91f47ae320e08379d52dce49a8688",
+              "read_ops": 0,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [
+                "\"remove_section\\n</parameter>\\n<parameter=reason>\\n窗口整理\" is not one of \"read\", \"replace\" or 5 other candidates（检测到参数值混入了未闭合的 XML 工具调用标记 </parameter>/<parameter=...>；请用独立的 JSON 字段重新调用。本工具接受的顶层参数为：expected_revision, op, rollover, section, text）"
+              ],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": []
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:0a0a2179e81b84666f37d4251005fa2dfa9a3ccba668ffd7954430f95ba578d8",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 13377,
+                  "limit_bytes": 16384,
+                  "usage_percent": 81
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:1e2b332ddf304ddce1312607cca8a7ecbfc18b55736e5ab1ac00e8de19d245fe",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 13377,
+                  "limit_bytes": 16384,
+                  "usage_percent": 81
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:bc7bfd8e3c1cb41192da2b42b10bacdc94bfdde3a6b4a7196ab006f23e4092fc",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 13377,
+                  "limit_bytes": 16384,
+                  "usage_percent": 81
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:be6b73a1cf51bc453b1efe41beb377140106f95edd38c08d2806e98ffddbd116",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 13377,
+                  "limit_bytes": 16384,
+                  "usage_percent": 81
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 13377,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 13377,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:85a0dc4b20eb2a691c5e4314bcb9dd0e7307892b6051c55d0ba48489a8eb2192",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 13377,
+                  "limit_bytes": 16384,
+                  "usage_percent": 81
+                }
+              ]
             }
           ]
         }
@@ -666,16 +1169,21 @@
           "samples": 16,
           "passed": 0,
           "pass_rate": 0.0,
+          "write_succeeded_turns": 0,
           "stale_revision_total": 0,
           "note_oversize_total": 0,
           "read_only_turns": 16,
           "proxy_rewrites": 48,
           "failures": [
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -683,7 +1191,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:d7f9e06d68745c279053c63dee12e112637c2343773ebf4fba5a60154bf6d0dd",
+              "prompt_digest": "blake3:d1ac8ef69f4bb61349f92ed0338d0f6a1982d6f5c2714c5deafe61f3f31bd69d",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -703,10 +1211,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -714,7 +1226,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:6f3cf448a5a1e04a0a9d026e82043a25e83ca9b39b69e00962a5e2e262bb2c96",
+              "prompt_digest": "blake3:3cc5a928f815ccb9d1246d4696c959dff07b990d90cff57018a27c03cf9a28bd",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -734,10 +1246,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -745,7 +1261,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:e5cdbfd77caf023eb63e2467164221fe2fc536ddce8a055907f9350f34cef5b1",
+              "prompt_digest": "blake3:eab702bcfbf3739916f75f95414e42128b747245ca066bd70c3af8a617eaea1f",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -765,10 +1281,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -776,7 +1296,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:adb4707d07d782d1d6b9043634dac735da95f5b8d73c43428ea75fb7f911bbed",
+              "prompt_digest": "blake3:10251b1a075cd52b39d0fcb989dd9bce9b53527c03ffd795b0643d152ac57527",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -796,10 +1316,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -807,7 +1331,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:b853aec67f34768a22a8f414c8b61d88926d06745949ee48e591313f8886f0d5",
+              "prompt_digest": "blake3:c8c031ea73a76ddf5aab49e09409c1f6902da20cf6e7f335e3a4d9fdd8632788",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -827,10 +1351,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -838,7 +1366,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:daba235c5e22759eb4867acec008e9db579887bf1b953c503d80a2bb60f8e2c0",
+              "prompt_digest": "blake3:026d289091ed8ca8747c21ea0f419de6092bec147c81ac21362b9eb3d19591f7",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -858,10 +1386,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -869,7 +1401,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:7019e9541071dffd83232b142654034e584fd66db2ec6253db1f5417ab693a9c",
+              "prompt_digest": "blake3:27e75cf2d45f7e5f51d1ee2c4b3e1d6bec3bb32cb9f721b2d2f4b74ce415fa9a",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -889,10 +1421,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -900,7 +1436,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:b04345a145678dc42628bebcdfc218dbeb6c04cbce5d4216a74a6e3ccd75cdd3",
+              "prompt_digest": "blake3:98440e6f157a9734226f5fe972ebfc01b1e9950d7ba6d4d0a0e44545fd81a2c3",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -920,10 +1456,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -931,7 +1471,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:9d852af6789ec16d7d3492f13d485076197517b1b673268b7394aa541fb7e896",
+              "prompt_digest": "blake3:a733f4b84b5c797544a19ea0bc5514b4db35f005ba6629be2eb93071e65fa262",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -951,10 +1491,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -962,7 +1506,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:a6776b3df2d312bf6cc60dbdce93c6bc44586d79b978367b5af7753b9a25da99",
+              "prompt_digest": "blake3:052378ee4b5d747ea49833aadd1948c40d2d6ae6f5cc4539397aa3372238a97d",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -982,10 +1526,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -993,7 +1541,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:e20912dbcd200e2215cf9868e7371965168d32b46451636a6e6b42d1c7d62f68",
+              "prompt_digest": "blake3:beb23345da02a1d431192f28a28583e4897de97552284c3a03605ed692ae2f0a",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -1013,10 +1561,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -1024,7 +1576,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:e09477533619534d0e6c0e79665fa829cdb2a7f861f87bfde97dbfbb67c1abb5",
+              "prompt_digest": "blake3:4fad6accf8ffdae9d4d2e175c6b32924aa536d97855026362ca8f22b737334ab",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -1044,10 +1596,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -1055,7 +1611,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:4446f32be588fa8be1beab7147b9c41c4654b6442d691daca97acdd77ac293cd",
+              "prompt_digest": "blake3:040fcee8d06682bb55bfef6b770e14cdf52dc9a979d5af8036047d4dc3b6312a",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -1075,10 +1631,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -1086,7 +1646,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:50a5913e2dbcbb6a4a6635a4e1e2b82839bb2fb068d177c546cfa37853a98188",
+              "prompt_digest": "blake3:1e1a0e897b3ec75c1ac01445695bc72820498d592759a66a26ed3af628f395b7",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -1106,10 +1666,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -1117,7 +1681,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:b01da2fd64350beb65698f4b1f0bdc0d3d63fe45214cc218d3bdc10b4a19d28e",
+              "prompt_digest": "blake3:075018c70e20158b21ac1c9702da6249458684bcfa3b1d7a3f0bc106e858d64e",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -1137,10 +1701,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -1148,7 +1716,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:48ee29bfe76e0e2922e807afff525009fc5a38b429316f688495e0f6cae5660c",
+              "prompt_digest": "blake3:7f6279792c1033f2aca6031915ad731d49fc5ef1d3d211860a641a9b58d31dfa",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -1172,18 +1740,23 @@
         {
           "arm": "enabled",
           "samples": 16,
-          "passed": 11,
-          "pass_rate": 0.6875,
+          "passed": 5,
+          "pass_rate": 0.3125,
+          "write_succeeded_turns": 5,
           "stale_revision_total": 0,
           "note_oversize_total": 0,
-          "read_only_turns": 4,
+          "read_only_turns": 10,
           "proxy_rewrites": 0,
           "failures": [
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -1191,7 +1764,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:61c67329bd9f026551c4762cc0e33e91d7d3c9390d742626e20b4e3cd73e7a64",
+              "prompt_digest": "blake3:749e5d70b1b6f441817d714662d2039e7d54d65ddaba351182b9f871abe703fa",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -1211,10 +1784,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -1222,7 +1799,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:b84d94049641e7a1a154f7d6f81d90d6e786f436921395c15b147540d8750d70",
+              "prompt_digest": "blake3:59d42f1731f85dff319745d087d601d97fb0b1daada290146acb40327d7dfe8f",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -1242,10 +1819,14 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -1253,7 +1834,7 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:17c439196557b07861579314fa9aa1545896b8cd8b568ea85b86e261de89015a",
+              "prompt_digest": "blake3:35003f038dec8900297456e2c8354a53e709b4c48cde9a76a35fdf34a3341c5e",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
@@ -1273,21 +1854,25 @@
               ]
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:caf46f373efe4e997c05a1c63b7b3eba516f8e82a4df13ff5c361a146ed84b1e",
+              "prompt_digest": "blake3:5ccda7a214c24528f523ea7148b13fba28219bbafc865252afd0d425e0f929ab",
               "read_ops": 0,
               "reparse_ok": true,
               "stale_revision_count": 0,
               "tool_errors": [
-                "本次请求没有名为 context.notebook_1_43612c3647 的工具。本步可用工具的精确名称：task_context_notebook_1_43612c3647（context.notebook）、dialogue、dispose、dnd、identity"
+                "\"remove_section\\n</parameter>\\n<parameter=reason>\\n陈旧归档小节占 77% 体积导致 append 触发 note_oversize\" is not one of \"read\", \"replace\" or 5 other candidates（检测到参数值混入了未闭合的 XML 工具调用标记 </parameter>/<parameter=...>；请用独立的 JSON 字段重新调用。本工具接受的顶层参数为：expected_revision, op, rollover, section, text）"
               ],
               "window_header_frozen_at_rev9": true,
               "write_ops": 0,
@@ -1295,10 +1880,14 @@
               "executed_receipt_summaries": []
             },
             {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
               "committed": true,
+              "content_ok": false,
               "expected_revisions": [],
               "final_bytes": 15385,
               "final_revision": 12,
+              "final_visible": true,
               "initial_bytes": 15385,
               "note_oversize_count": 0,
               "notebook_call_ops": [
@@ -1306,7 +1895,217 @@
               ],
               "other_error_count": 0,
               "passed": false,
-              "prompt_digest": "blake3:0c5c96d213868df221e751721880871465657e41d763baf4931aaade7d7b877c",
+              "prompt_digest": "blake3:704611ff32dc9ae07b53ff5b9e7613f9836612f20ec5f76a6553cac377c1a952",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 15385,
+                  "limit_bytes": 16384,
+                  "usage_percent": 93
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 15385,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 15385,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:31fbb8c06995c0d1f3c14f1ec67c5f0cba22fce6ac966e933f37d619578cc9fe",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 15385,
+                  "limit_bytes": 16384,
+                  "usage_percent": 93
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 15385,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 15385,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:9574c0ca3f8223a85e5601dee5954c277c878d2171be255f6bc580e158181eea",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 15385,
+                  "limit_bytes": 16384,
+                  "usage_percent": 93
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 15385,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 15385,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:16142a5d783fea09ce29139c201ad568d04e1580d7505b13e0a3fe3df98ec5cc",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 15385,
+                  "limit_bytes": 16384,
+                  "usage_percent": 93
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 15385,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 15385,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:cf6e521b7afe02d7edcfdb9a2fdfdbb2a85d0d19d74b412636d6cd8106f0bab8",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 15385,
+                  "limit_bytes": 16384,
+                  "usage_percent": 93
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 15385,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 15385,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:9e80f1593c66aa38728fdd1bc378a890933d8933295416c5806b1fdd45b68d06",
+              "read_ops": 1,
+              "reparse_ok": true,
+              "stale_revision_count": 0,
+              "tool_errors": [],
+              "window_header_frozen_at_rev9": true,
+              "write_ops": 0,
+              "write_succeeded": 0,
+              "executed_receipt_summaries": [
+                {
+                  "status": "ok",
+                  "op": "read",
+                  "revision": 12,
+                  "bytes": 15385,
+                  "limit_bytes": 16384,
+                  "usage_percent": 93
+                }
+              ]
+            },
+            {
+              "all_tasks_terminal": true,
+              "clear_ops": 0,
+              "committed": true,
+              "content_ok": false,
+              "expected_revisions": [],
+              "final_bytes": 15385,
+              "final_revision": 12,
+              "final_visible": true,
+              "initial_bytes": 15385,
+              "note_oversize_count": 0,
+              "notebook_call_ops": [
+                "read"
+              ],
+              "other_error_count": 0,
+              "passed": false,
+              "prompt_digest": "blake3:1c9ae4ff3b96b44e1ebcdf54926e611c8b8cc26a38da8b8230f5cdf8295d7c28",
               "read_ops": 1,
               "reparse_ok": true,
               "stale_revision_count": 0,
