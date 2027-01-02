@@ -47,6 +47,10 @@ const ENTRY_COLUMNS: &str = "m.entry_id, m.agent_id, m.kind, m.content, m.source
      m.source, m.applicability, m.confidence, m.scope, m.record_revision, m.created_at_ms, \
      m.updated_commit_seq, m.deleted, m.superseded_by, m.supersedes, m.git_commit, m.git_path";
 
+const CJK_FALLBACK_BATCH_SIZE: usize = 256;
+const CJK_FALLBACK_MAX_SCAN_ENTRIES: usize = 2_048;
+const CJK_FALLBACK_MAX_SCAN_BYTES: usize = 4 * 1024 * 1024;
+
 /// Predicates of a memory query. Every predicate is applied in SQL before
 /// ranking and LIMIT, so unrelated owners/kinds/scopes cannot consume slots.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1338,6 +1342,9 @@ impl Store {
         filter: &MemoryQueryFilter<'_>,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>, ShenkoError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let Some(query) = text.map(str::trim).filter(|query| !query.is_empty()) else {
             return self.query_memory_entries(None, filter, limit, false);
         };
@@ -1375,10 +1382,91 @@ impl Store {
             return Ok(sql_hits);
         }
         // Natural-language / punctuated CJK queries may not match verbatim via
-        // SQLite unicode61 FTS5 or whole-query LIKE; reuse the in-memory CJK
-        // bigram BM25 ranker without altering the database schema.
-        let candidates = self.query_memory_entries(None, filter, i64::MAX as usize, false)?;
-        Ok(crate::memory_sections::rank_memory_entries(candidates, query, limit))
+        // SQLite unicode61 FTS5 or whole-query LIKE; scan bounded keyset batches
+        // (releasing the ledger lock between batches) and rank via the existing
+        // CJK bigram BM25 scorer without altering the database schema.
+        self.query_memory_cjk_fallback(query, filter, limit)
+    }
+
+    fn query_memory_entries_keyset_batch(
+        &self,
+        filter: &MemoryQueryFilter<'_>,
+        cursor: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<(i64, MemoryEntry)>, ShenkoError> {
+        let (mut predicates, mut values) = memory_filters(filter);
+        if let Some((created_at_ms, rowid)) = cursor {
+            predicates.push(
+                "(m.created_at_ms < ? OR (m.created_at_ms = ? AND m.rowid < ?))".into(),
+            );
+            values.push(created_at_ms.into());
+            values.push(created_at_ms.into());
+            values.push(rowid.into());
+        }
+        values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+        let sql = format!(
+            "SELECT {ENTRY_COLUMNS}, m.rowid FROM memory_entries m WHERE {} ORDER BY m.created_at_ms DESC, m.rowid DESC LIMIT ?",
+            predicates.join(" AND ")
+        );
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| ShenkoError::storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params_from_iter(values), |row| {
+                let rowid: i64 = row.get(17)?;
+                Ok((rowid, row_to_components(row)))
+            })
+            .map_err(|e| ShenkoError::storage(e.to_string()))?;
+
+        let mut entries = Vec::new();
+        for row in rows {
+            let (rowid, parts) = row.map_err(|e| ShenkoError::storage(e.to_string()))?;
+            entries.push((rowid, parts.into_entry()?));
+        }
+        Ok(entries)
+    }
+
+    fn query_memory_cjk_fallback(
+        &self,
+        query: &str,
+        filter: &MemoryQueryFilter<'_>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, ShenkoError> {
+        let mut candidates = Vec::new();
+        let mut cursor: Option<(i64, i64)> = None;
+        let mut scanned_bytes = 0usize;
+        while candidates.len() < CJK_FALLBACK_MAX_SCAN_ENTRIES
+            && scanned_bytes < CJK_FALLBACK_MAX_SCAN_BYTES
+        {
+            let batch_limit = (CJK_FALLBACK_MAX_SCAN_ENTRIES - candidates.len())
+                .min(CJK_FALLBACK_BATCH_SIZE);
+            let batch = self.query_memory_entries_keyset_batch(filter, cursor, batch_limit)?;
+            let fetched = batch.len();
+            if fetched == 0 {
+                break;
+            }
+            for (rowid, entry) in batch {
+                cursor = Some((entry.created_at_ms, rowid));
+                let entry_bytes = entry.content.len()
+                    + entry.source.as_deref().map_or(0, str::len)
+                    + entry.applicability.as_deref().map_or(0, str::len);
+                if !candidates.is_empty()
+                    && scanned_bytes.saturating_add(entry_bytes) > CJK_FALLBACK_MAX_SCAN_BYTES
+                {
+                    scanned_bytes = CJK_FALLBACK_MAX_SCAN_BYTES;
+                    break;
+                }
+                scanned_bytes = scanned_bytes.saturating_add(entry_bytes);
+                candidates.push(entry);
+            }
+            if fetched < batch_limit {
+                break;
+            }
+        }
+        Ok(crate::memory_sections::rank_memory_entries(
+            candidates, query, limit,
+        ))
     }
 
     fn query_memory_entries(
@@ -1831,6 +1919,89 @@ mod tests {
         let quoted_hits = store.search_memory("\"token config\"", 10).unwrap();
         assert_eq!(quoted_hits.len(), 1);
         assert_eq!(quoted_hits[0].entry_id, exact_phrase.entry_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cjk_fallback_uses_bounded_keyset_batches_on_large_corpus() {
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-mem-cjk-bounded-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("memory.db"), dir.join("cas")).unwrap();
+        let agent = EntityId::new();
+
+        // Bulk-insert 2,200 synthetic entries in one transaction:
+        // - `beyond_cap` sits older than CJK_FALLBACK_MAX_SCAN_ENTRIES (2048);
+        // - `within_cap` sits ~1,500 entries back (across multiple 256-row keyset batches).
+        let beyond_cap = EntityId::new();
+        let within_cap = EntityId::new();
+        {
+            let mut conn = store.ledger.conn.lock();
+            let tx = conn.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO memory_entries
+                        (entry_id, agent_id, kind, content, scope, created_at_ms)
+                     VALUES (?1, ?2, 'note', ?3, 'personal', ?4)",
+                )
+                .unwrap();
+            let agent_str = agent.to_string();
+            for idx in 0..2_200i64 {
+                let (id, content) = if idx == 50 {
+                    (beyond_cap, "古代陶罐窖藏陈酿青梅酒记录".to_string())
+                } else if idx == 700 {
+                    (within_cap, "秘制红烧鱼头做法：小火慢炖配紫苏叶".to_string())
+                } else {
+                    (
+                        EntityId::new(),
+                        format!("日常厨房采购清点序号{idx:04}：整理台面与器皿"),
+                    )
+                };
+                // Share timestamps across adjacent rows to exercise (created_at_ms, rowid) tie-breaking.
+                let ts = 1_700_000_000_000 + (idx / 4) * 1_000;
+                stmt.execute(params![id.to_string(), &agent_str, content, ts])
+                    .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+
+        let filter = MemoryQueryFilter {
+            agent_id: Some(agent),
+            ..Default::default()
+        };
+
+        // Natural-language CJK query misses literal LIKE, traverses multiple 256-row
+        // keyset batches, and recalls the match at offset ~1,500 with limit=1.
+        let hit = store
+            .query_memory(Some("红烧鱼头怎么炖"), &filter, 1)
+            .unwrap();
+        assert_eq!(hit.len(), 1, "expected 1 hit at limit=1");
+        assert_eq!(hit[0].entry_id, within_cap);
+
+        // A CJK miss at limit=1 terminates cleanly under the bounded scan cap.
+        let miss = store
+            .query_memory(Some("极地冰川天文台望远镜"), &filter, 1)
+            .unwrap();
+        assert!(miss.is_empty());
+
+        // A natural-language CJK query whose only bigram match is older than
+        // CJK_FALLBACK_MAX_SCAN_ENTRIES does not scan unbounded history.
+        let beyond = store
+            .query_memory(Some("青梅酒怎么窖藏"), &filter, 1)
+            .unwrap();
+        assert!(
+            beyond.is_empty(),
+            "fallback scan should stop at CJK_FALLBACK_MAX_SCAN_ENTRIES, got {beyond:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -403,7 +403,10 @@ pub(crate) fn rank_memory_entries(
     }
     let indexed: Vec<Indexed> = entries.iter().map(note_section).collect();
     let refs: Vec<&Indexed> = indexed.iter().collect();
-    let ranked = rank(&refs, query);
+    let mut ranked = rank(&refs, query);
+    // Candidates arrive newest-first; break exact BM25 score ties deterministically
+    // in favor of the newer entry (smaller index).
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     ranked
         .into_iter()
         .take(limit)

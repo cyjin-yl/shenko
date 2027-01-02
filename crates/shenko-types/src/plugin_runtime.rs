@@ -284,6 +284,9 @@ pub struct SelectedEventSummary {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_key: Option<String>,
+    /// Bounded preview of the message body with any leading staged metadata
+    /// header already stripped. Consumers must not strip leading `[...]`
+    /// prefixes again because message bodies may begin with bracketed tags.
     #[serde(default)]
     pub text_preview: String,
     /// Content numbers (`blake3:…`) of the files that came with it, so that the

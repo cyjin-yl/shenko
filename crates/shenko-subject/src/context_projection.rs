@@ -4376,4 +4376,160 @@ mod auto_defer_reason_compat_tests {
         fiber.dispose().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn bracketed_message_body_prefix_survives_preview_and_hits_related_recall() {
+        use super::selected_event_text_preview;
+        use shenko_kernel::Supervisor;
+        use shenko_kernel::hooks::{HookPayload, HookPointId};
+        use shenko_memory::recall_contribution::{
+            MemoryRecallConfig, MemoryRecallContributionPlugin, MemoryRecallPluginConfig,
+        };
+        use shenko_store::{MemoryEntry, Store};
+        use shenko_types::commit::CommitRef;
+        use shenko_types::ids::{
+            BranchId, ControllerEpoch, LedgerSeq, RecordRevision, RuntimeGeneration,
+        };
+        use shenko_types::plugin_runtime::{ContextCollectRequest, SelectedEventSummary};
+        use shenko_types::subject::{
+            GenesisRef, SubjectBranchHead, SubjectGenesis, SubjectMode, SubjectStep,
+            SubjectStepState,
+        };
+        use shenko_types::task::TaskRecord;
+        use std::sync::Arc;
+
+        // Real staged message whose user body legitimately starts with `[红烧鱼头] `.
+        let staged = "[qq-official:group:demo 小明] [红烧鱼头] 怎么做";
+        let preview = selected_event_text_preview(staged, 320);
+        assert_eq!(
+            preview, "[红烧鱼头] 怎么做",
+            "only the outer staged header may be stripped; user bracket prefix must remain intact"
+        );
+
+        let dir = std::env::temp_dir().join(format!("shenko-ctx-bracket-body-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+        let agent_id = EntityId::new();
+        let genesis_id = EntityId::new();
+        let first_id = EntityId::new();
+        let ledger_id = store.ledger.ledger_id();
+        let precommit = CommitRef::new(ledger_id, LedgerSeq(0));
+        let obj = store
+            .cas
+            .seal_object(b"bracket body recall fixture", "text/plain", "fixture", "raw", 1)
+            .unwrap()
+            .object;
+        let genesis = SubjectGenesis {
+            genesis_id,
+            subject_id: agent_id,
+            bootstrap_id: EntityId::new(),
+            launch_id: EntityId::new(),
+            seed_manifest_ref: obj.clone(),
+            initial_profile_ref: obj.clone(),
+            home_manifest_ref: obj.clone(),
+            bootstrap_event_ref: obj.clone(),
+            created_commit: precommit,
+        };
+        let head = SubjectBranchHead {
+            branch_origin: None,
+            agent_id,
+            branch_id: BranchId::new(),
+            subject_root_task_id: EntityId::new(),
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration("bracket-body-test".into()),
+            genesis_ref: GenesisRef { ledger_id, genesis_id },
+            committed_step_no: 0,
+            committed_step_id: None,
+            committed_at: precommit,
+            next_step_id: first_id,
+            mode: SubjectMode::Active,
+            mode_reason_ref: None,
+            record_revision: RecordRevision(0),
+        };
+        let first = SubjectStep {
+            step_id: first_id,
+            branch_id: head.branch_id.clone(),
+            step_no: 1,
+            expected_parent_commit: precommit,
+            controller_epoch: head.controller_epoch,
+            software_generation: head.software_generation.clone(),
+            state: SubjectStepState::Planned,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        };
+        let root = TaskRecord::subject_root(head.subject_root_task_id, agent_id, obj, precommit);
+        store.initialize_genesis(&genesis, &head, &first, &root).unwrap();
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut old_recipe = MemoryEntry::new(
+            agent_id,
+            "家常红烧鱼头：先煎至两面金黄，再加葱姜炖十五分钟。",
+        );
+        old_recipe.created_at_ms = now_ms - 5 * 86_400_000;
+        store.insert_memory_entry(&old_recipe).unwrap();
+
+        let supervisor = Supervisor::new(RuntimeGeneration("bracket-body-test".into()));
+        supervisor.publish_services().await.unwrap();
+        let fiber = supervisor
+            .spawn(
+                MemoryRecallContributionPlugin,
+                MemoryRecallPluginConfig {
+                    store: Arc::clone(&store),
+                    config: MemoryRecallConfig::default(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let request = ContextCollectRequest {
+            agent_id,
+            scope_id: EntityId(head.branch_id.0),
+            step_no: 2,
+            window_id: EntityId::new(),
+            window_generation: 1,
+            window_covers_through: None,
+            compacted_through: None,
+            leaf_seq: None,
+            selected_events: vec![SelectedEventSummary {
+                event_id: EntityId::new(),
+                raw_event_id: None,
+                source: "qq-official".into(),
+                conversation_key: Some("qq-official:group:demo".into()),
+                text_preview: preview,
+                attached: Vec::new(),
+                sender: None,
+            }],
+        };
+        let dispatch = supervisor
+            .hooks
+            .snapshot()
+            .dispatch(&HookPayload::Custom {
+                point: HookPointId::CONTEXT_COLLECT,
+                value: serde_json::to_value(&request).unwrap(),
+            })
+            .await;
+        assert_eq!(dispatch.contributions.len(), 1);
+        let bytes = store
+            .cas
+            .read_object(&dispatch.contributions[0].data.digest)
+            .unwrap();
+        let contribution =
+            shenko_context_policy::contribution::ContributionPayload::read(&bytes).unwrap();
+        assert!(
+            contribution.contains("[翻到的相关笔记]") && contribution.contains("家常红烧鱼头"),
+            "bracketed body prefix [红烧鱼头] must not be double-stripped before RELATED recall: {contribution}"
+        );
+
+        fiber.dispose().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

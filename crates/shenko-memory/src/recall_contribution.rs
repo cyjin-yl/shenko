@@ -217,32 +217,6 @@ struct MemoryRecallHandler {
     config: MemoryRecallConfig,
 }
 
-/// What was said, without the leading `[header] ` that `staged_message_text`
-/// puts before it. Uses bracket depth so nested `[...]` inside speaker names
-/// does not split prematurely.
-fn message_body(preview: &str) -> &str {
-    let Some(rest) = preview.strip_prefix('[') else {
-        return preview;
-    };
-    let mut depth = 1usize;
-    for (idx, b) in rest.bytes().enumerate() {
-        match b {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(after) = rest[idx + 1..].strip_prefix(' ') {
-                        return after;
-                    }
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    rest.split_once("] ").map_or(preview, |(_, body)| body)
-}
-
 /// Group entries sharing the same topic page, continuation suffix (`foo-2.md`),
 /// or top-level directory prefix (`vocab/a.md`, `vocab/b.md` -> `"vocab"`).
 /// Default unpaged / daily `journal/` entries are not throttled as one bucket.
@@ -377,20 +351,30 @@ impl MemoryRecallHandler {
     }
 
     /// One line for a passage, around the first of `words` that is in it.
-    /// `None` when its note is listed already.
-    fn hit_line(
+    /// Format one passage around the first of `words` that is in it, returning
+    /// its optional backing `entry_id` alongside the rendered line so callers
+    /// can deduplicate strictly against actually-emitted entries.
+    fn format_hit_line(
         &self,
         hit: &MemorySectionHit,
         words: &[String],
         now_ms: i64,
-        seen_ids: &mut BTreeSet<EntityId>,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Option<(Option<EntityId>, String)>> {
         let word = words.first().map_or(String::new(), |word| word.to_lowercase());
         let snippet = related_snippet(&hit.section.text, &word, self.config.max_snippet_chars);
         Ok(match hit.section.entry_id {
-            Some(id) if !seen_ids.insert(id) => None,
-            Some(id) => self.store.memory_entry(id)?.map(|entry| format_entry_line(&entry, now_ms, &snippet)),
-            None => Some(format!("- [{} · {}] {snippet}", hit.section.page.as_deref().unwrap_or_default(), hit.section.heading)),
+            Some(id) => self
+                .store
+                .memory_entry(id)?
+                .map(|entry| (Some(id), format_entry_line(&entry, now_ms, &snippet))),
+            None => Some((
+                None,
+                format!(
+                    "- [{} · {}] {snippet}",
+                    hit.section.page.as_deref().unwrap_or_default(),
+                    hit.section.heading
+                ),
+            )),
         })
     }
 
@@ -408,17 +392,19 @@ impl MemoryRecallHandler {
             scopes: &[],
             include_retired: false,
         };
-        let mut seen_ids = BTreeSet::new();
 
         // 1. Recent live committed entries (within configured age window):
         //    - reserve a floor for recent `preference` / `correction` / superseding
         //      entries so bulk writes cannot crowd them out;
         //    - throttle entries sharing the same page or top-level directory prefix.
+        //    Deduplication here is local to the recent list; entries dropped later
+        //    by `max_recent_chars` remain eligible for PEOPLE and RELATED.
         let cutoff_ms = now_ms.saturating_sub(
             i64::try_from(self.config.recent_window_hours.saturating_mul(3_600_000))
                 .unwrap_or(i64::MAX),
         );
         let mut recent = Vec::new();
+        let mut recent_ids = BTreeSet::new();
         if self.config.max_recent_entries > 0 {
             let scan_limit = self.config.max_recent_entries.saturating_mul(16).max(128);
             let candidates: Vec<MemoryEntry> = self
@@ -459,7 +445,7 @@ impl MemoryRecallHandler {
                     if recent.len() >= reserved_target {
                         break;
                     }
-                    if seen_ids.insert(entry.entry_id) {
+                    if recent_ids.insert(entry.entry_id) {
                         if let Some(bucket) = page_throttle_bucket(entry.git_path.as_deref()) {
                             *page_counts.entry(bucket).or_default() += 1;
                         }
@@ -473,7 +459,7 @@ impl MemoryRecallHandler {
                 if recent.len() >= self.config.max_recent_entries {
                     break;
                 }
-                if seen_ids.contains(&entry.entry_id) {
+                if recent_ids.contains(&entry.entry_id) {
                     continue;
                 }
                 if per_page_cap > 0
@@ -485,18 +471,30 @@ impl MemoryRecallHandler {
                     }
                     *count += 1;
                 }
-                seen_ids.insert(entry.entry_id);
+                recent_ids.insert(entry.entry_id);
                 recent.push(entry);
             }
         }
+        let recent_rows: Vec<(EntityId, String)> = recent
+            .iter()
+            .map(|entry| {
+                let snippet = bounded_excerpt(&entry.content, self.config.max_snippet_chars);
+                (entry.entry_id, format_entry_line(entry, now_ms, &snippet))
+            })
+            .collect();
 
-        // 2. Older passages that fit what was said, each message on its own.
+        // 2. Passages that fit what was said, each message on its own.
+        //    `event.text_preview` already carries the header-stripped body.
         let mut found = Vec::new();
         let mut pictured = Vec::new();
         if self.config.max_query_hits > 0 {
             for event in &request.selected_events {
                 found.extend(self.store.search_memory_sections(
-                    request.agent_id, message_body(&event.text_preview), &filter, LOOKED_AT)?);
+                    request.agent_id,
+                    &event.text_preview,
+                    &filter,
+                    LOOKED_AT,
+                )?);
                 // A page that names this very file is about it.
                 for number in &event.attached {
                     let number = number.rsplit(':').next().unwrap_or(number);
@@ -509,39 +507,60 @@ impl MemoryRecallHandler {
             }
         }
         // 3. For each person who speaks, the note that is most about them.
-        let mut people: Vec<String> = Vec::new();
+        let mut people_candidates: Vec<(Option<EntityId>, String)> = Vec::new();
+        let mut people_candidate_ids = BTreeSet::new();
         let mut asked = BTreeSet::new();
-        for event in &request.selected_events {
-            let Some(sender) = &event.sender else { continue };
-            if self.config.max_people == people.len() {
-                break;
-            }
-            if !asked.insert((&sender.domain, &sender.account)) {
-                continue;
-            }
-            // Two places have this account here: a note that says no more
-            // than the number could be about either.
-            let sure = !request.selected_events.iter().filter_map(|other| other.sender.as_ref())
-                .any(|other| other.account == sender.account && other.domain != sender.domain);
-            let Some((hit, by_account)) = self.about(request.agent_id, sender, message_body(&event.text_preview), sure)? else {
-                continue;
-            };
-            let name = sender.names.first().map_or(sender.account.as_str(), String::as_str);
-            let known = if by_account { "账号对得上" } else { "只有名字一样" };
-            if let Some(line) = self.hit_line(&hit, &sender.names, now_ms, &mut seen_ids)? {
-                people.push(format!("- {name}（{known}）{}", line.trim_start_matches('-')));
+        if self.config.max_people > 0 {
+            for event in &request.selected_events {
+                let Some(sender) = &event.sender else { continue };
+                if !asked.insert((&sender.domain, &sender.account)) {
+                    continue;
+                }
+                // Two places have this account here: a note that says no more
+                // than the number could be about either.
+                let sure = !request.selected_events.iter().filter_map(|other| other.sender.as_ref())
+                    .any(|other| other.account == sender.account && other.domain != sender.domain);
+                let Some((hit, by_account)) = self.about(request.agent_id, sender, &event.text_preview, sure)? else {
+                    continue;
+                };
+                let name = sender.names.first().map_or(sender.account.as_str(), String::as_str);
+                let known = if by_account { "账号对得上" } else { "只有名字一样" };
+                if let Some((entry_id, line)) = self.format_hit_line(&hit, &sender.names, now_ms)? {
+                    if let Some(id) = entry_id
+                        && !people_candidate_ids.insert(id)
+                    {
+                        continue;
+                    }
+                    people_candidates.push((
+                        entry_id,
+                        format!("- {name}（{known}）{}", line.trim_start_matches('-')),
+                    ));
+                }
             }
         }
         found.retain(|hit| f64::from(hit.score) >= self.config.min_query_score);
         found.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let mut recalled: Vec<String> = Vec::new();
+        let mut recalled_candidates: Vec<(Option<EntityId>, String)> = Vec::new();
+        let mut recalled_candidate_ids = BTreeSet::new();
+        let recalled_candidate_cap = self
+            .config
+            .max_query_hits
+            .saturating_add(self.config.max_people)
+            .saturating_add(recent.len());
         for hit in pictured.into_iter().chain(found) {
-            if recalled.len() == self.config.max_query_hits {
+            if recalled_candidates.len() >= recalled_candidate_cap {
                 break;
             }
-            let Some(line) = self.hit_line(&hit, &hit.matched, now_ms, &mut seen_ids)? else { continue };
-            if !recalled.contains(&line) {
-                recalled.push(line);
+            let Some((entry_id, line)) = self.format_hit_line(&hit, &hit.matched, now_ms)? else {
+                continue;
+            };
+            if let Some(id) = entry_id
+                && !recalled_candidate_ids.insert(id)
+            {
+                continue;
+            }
+            if !recalled_candidates.iter().any(|(_, existing)| existing == &line) {
+                recalled_candidates.push((entry_id, line));
             }
         }
 
@@ -564,7 +583,11 @@ impl MemoryRecallHandler {
             }
         }
 
-        if recent.is_empty() && recalled.is_empty() && people.is_empty() && doc_preview.is_none() {
+        if recent_rows.is_empty()
+            && recalled_candidates.is_empty()
+            && people_candidates.is_empty()
+            && doc_preview.is_none()
+        {
             return Ok(None);
         }
 
@@ -572,55 +595,143 @@ impl MemoryRecallHandler {
         const PEOPLE: &str = "[说话的人] 你的笔记里提到过他们。名字一样不一定是同一个人，账号一样才是。看全文用 memory.query。";
         const RELATED: &str = "[翻到的相关笔记] 按关键词匹配出来的旧笔记，别直接把里面的经历安到眼下说话的人头上。看全文用 memory.query，查原话用 history.query。";
         let limit = self.config.max_total_chars;
-        // 按检索顺序为每节首条能连同标题、出处一起放下的命中预留空间。
-        let reserve = |header: &str, rows: &[String], limit: usize| {
+
+        // Upper-bound which recent rows can fit in `max_recent_chars` so we
+        // reserve PEOPLE/RELATED space for hits that will NOT appear in RECENT.
+        let tentative_recent_cap = if self.config.max_recent_chars > 0 {
+            limit.min(self.config.max_recent_chars)
+        } else {
+            limit
+        };
+        let mut tentative_recent_ids = BTreeSet::new();
+        let mut tentative_used = 0usize;
+        let mut tentative_header = RECENT;
+        for (id, line) in &recent_rows {
+            let extra = usize::from(tentative_used > 0)
+                + line.chars().count()
+                + tentative_header.chars().count()
+                + usize::from(!tentative_header.is_empty());
+            if tentative_used + extra <= tentative_recent_cap {
+                tentative_used += extra;
+                tentative_header = "";
+                tentative_recent_ids.insert(*id);
+            }
+        }
+
+        // 按检索顺序为每节首条能连同标题、出处一起放下的非重复命中预留空间。
+        let reserve = |header: &str,
+                       rows: &[(Option<EntityId>, String)],
+                       excluded: &BTreeSet<EntityId>,
+                       cap: usize| {
             let header_size = header.chars().count() + 1;
             rows.iter()
-                .map(|row| header_size + row.chars().count())
-                .find(|&size| size <= limit)
+                .filter(|(id, _)| id.is_none_or(|entry_id| !excluded.contains(&entry_id)))
+                .map(|(_, row)| header_size + row.chars().count())
+                .find(|&size| size <= cap)
                 .map_or(0, |size| size + 1) // 两节之间的换行
         };
-        let reserved = reserve(RELATED, &recalled, limit);
-        let for_people = reserve(PEOPLE, &people, limit.saturating_sub(reserved));
+        let reserved = reserve(RELATED, &recalled_candidates, &tentative_recent_ids, limit);
+        let for_people = reserve(
+            PEOPLE,
+            &people_candidates,
+            &tentative_recent_ids,
+            limit.saturating_sub(reserved),
+        );
         let mut text = String::new();
         let mut used = 0;
-        let mut append = |header: &str, row: &str, cap: usize| {
+        fn append_row(
+            text: &mut String,
+            used: &mut usize,
+            header: &str,
+            row: &str,
+            cap: usize,
+        ) -> bool {
             let extra = usize::from(!text.is_empty()) + row.chars().count()
                 + header.chars().count() + usize::from(!header.is_empty());
-            if used + extra > cap { return false; }
-            if !text.is_empty() { text.push('\n'); }
+            if *used + extra > cap {
+                return false;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
             if !header.is_empty() {
                 text.push_str(header);
                 text.push('\n');
             }
             text.push_str(row);
-            used += extra;
+            *used += extra;
             true
-        };
+        }
         let recent_limit = limit.saturating_sub(reserved + for_people);
         let recent_cap = if self.config.max_recent_chars > 0 {
             recent_limit.min(self.config.max_recent_chars)
         } else {
             recent_limit
         };
+        let mut emitted_ids = BTreeSet::new();
         let mut header = RECENT;
-        for entry in &recent {
-            let snippet = bounded_excerpt(&entry.content, self.config.max_snippet_chars);
-            let line = format_entry_line(entry, now_ms, &snippet);
-            if append(header, &line, recent_cap) {
+        for (id, line) in &recent_rows {
+            if append_row(&mut text, &mut used, header, line, recent_cap) {
                 header = "";
+                emitted_ids.insert(*id);
             }
         }
+        // Recompute RELATED reservation against the exact set emitted in RECENT,
+        // so any recent entry clipped by budget stays protected for RELATED.
+        let reserved_for_related = reserve(
+            RELATED,
+            &recalled_candidates,
+            &emitted_ids,
+            limit.saturating_sub(used),
+        );
         header = PEOPLE;
-        for person in &people {
-            if append(header, person, limit.saturating_sub(reserved)) { header = ""; }
+        let mut emitted_people = 0usize;
+        for (entry_id, person) in &people_candidates {
+            if emitted_people >= self.config.max_people {
+                break;
+            }
+            if entry_id.is_some_and(|id| emitted_ids.contains(&id)) {
+                continue;
+            }
+            if append_row(
+                &mut text,
+                &mut used,
+                header,
+                person,
+                limit.saturating_sub(reserved_for_related),
+            ) {
+                header = "";
+                emitted_people += 1;
+                if let Some(id) = entry_id {
+                    emitted_ids.insert(*id);
+                }
+            }
         }
         header = RELATED;
-        for hit in &recalled {
-            if append(header, hit, limit) { header = ""; }
+        let mut emitted_recalled = 0usize;
+        for (entry_id, hit) in &recalled_candidates {
+            if emitted_recalled >= self.config.max_query_hits {
+                break;
+            }
+            if entry_id.is_some_and(|id| emitted_ids.contains(&id)) {
+                continue;
+            }
+            if append_row(&mut text, &mut used, header, hit, limit) {
+                header = "";
+                emitted_recalled += 1;
+                if let Some(id) = entry_id {
+                    emitted_ids.insert(*id);
+                }
+            }
         }
         if let Some((revision, preview)) = doc_preview {
-            append("", &format!("[MEMORY.md 入口 · 第 {revision} 版] {preview}"), limit);
+            append_row(
+                &mut text,
+                &mut used,
+                "",
+                &format!("[MEMORY.md 入口 · 第 {revision} 版] {preview}"),
+                limit,
+            );
         }
 
         Ok((!text.is_empty()).then_some(text))
@@ -868,7 +979,7 @@ mod tests {
                 raw_event_id: None,
                 source: "web_ui".into(),
                 conversation_key: Some("web_ui".into()),
-                text_preview: "[user] 查一下此前讨论的「量子纠错」参数，能否确认最早记录，给我原始出处".into(),
+                text_preview: "查一下此前讨论的「量子纠错」参数，能否确认最早记录，给我原始出处".into(),
                 attached: Vec::new(), sender: None,
             }],
         };
@@ -899,7 +1010,7 @@ mod tests {
             store.insert_memory_entry(&entry).unwrap();
         }
         let mut phrase = request.clone();
-        phrase.selected_events[0].text_preview = "[user] 查「red fox」的原话".into();
+        phrase.selected_events[0].text_preview = "查「red fox」的原话".into();
         let dispatch = supervisor.hooks.snapshot().dispatch(&HookPayload::Custom {
             point: HookPointId::CONTEXT_COLLECT,
             value: serde_json::to_value(&phrase).unwrap(),
@@ -922,7 +1033,7 @@ mod tests {
         old.created_at_ms = now_ms - 9 * 86_400_000;
         old.source = Some("原始会话甲".into());
         store.insert_memory_entry(&old).unwrap();
-        phrase.selected_events[0].text_preview = "[user] 核对「蓝色风铃」".into();
+        phrase.selected_events[0].text_preview = "核对「蓝色风铃」".into();
         let mut handler = MemoryRecallHandler { store: store.clone(), config: MemoryRecallConfig::default() };
         let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
         assert!(text.chars().count() <= handler.config.max_total_chars);
@@ -957,7 +1068,7 @@ mod tests {
         let mut meme = MemoryEntry::new(agent_id, format!("「纸船开走了」是说话题被带跑。图 {number}"));
         meme.created_at_ms = now_ms - 9 * 86_400_000;
         store.insert_memory_entry(&meme).unwrap();
-        phrase.selected_events[0].text_preview = "[user] （附 7.jpg）".into();
+        phrase.selected_events[0].text_preview = "（附 7.jpg）".into();
         assert!(!handler.build_recall_text(&phrase, now_ms).unwrap().unwrap().contains("话题被带跑"));
         phrase.selected_events[0].attached = vec![number];
         assert!(handler.build_recall_text(&phrase, now_ms).unwrap().unwrap().contains("话题被带跑"));
@@ -999,7 +1110,7 @@ mod tests {
         own.git_path = Some("people/C35D0011.md".into());
         store.insert_memory_entry(&own).unwrap();
         pages.write_pages(agent_id, scope_id).unwrap();
-        phrase.selected_events[0].text_preview = "[user] 谁说的「喜欢机械键盘」".into();
+        phrase.selected_events[0].text_preview = "谁说的「喜欢机械键盘」".into();
         phrase.selected_events[0].sender = Some(EventSender {
             domain: "qq//a".into(), account: "C35D0011".into(), names: vec!["叶".into()] });
         let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
@@ -1183,6 +1294,85 @@ mod tests {
         assert!(text.contains("[翻到的相关笔记]"), "RELATED starved: {text}");
         let related_hits = text.matches("秘制红烧鱼头做法第").count();
         assert!(related_hits >= 2, "expected multiple RELATED hits to fit alongside RECENT+PEOPLE, got {related_hits}: {text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_entry_trimmed_by_char_budget_still_surfaces_in_related_and_people() {
+        let dir = std::env::temp_dir().join(format!("shenko-mem-clipped-recent-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+        let head = init_test_subject(&store);
+        let agent_id = head.agent_id;
+        let scope_id = EntityId(head.branch_id.0);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        // 7 newer distinct-page ~180-char recent notes fill the 1200-char RECENT budget.
+        for i in 0..7 {
+            let mut filler = MemoryEntry::new(
+                agent_id,
+                format!("第{i}页日常巡检记录：{}", "常规设备点检与温湿度核对内容".repeat(12)),
+            );
+            filler.git_path = Some(format!("topic_{i}/log.md"));
+            filler.created_at_ms = now_ms - (i + 1) * 60_000;
+            store.insert_memory_entry(&filler).unwrap();
+        }
+
+        // The 8th distinct-page recent note gets clipped out of RECENT by max_recent_chars=1200,
+        // yet it is the ONLY strong match for the current message.
+        let mut clipped_hit = MemoryEntry::new(
+            agent_id,
+            format!(
+                "秘制青花椒烤鱼配方：出炉前淋热油激香，{}",
+                "配菜与火候微调细节记录".repeat(12)
+            ),
+        );
+        clipped_hit.git_path = Some("topic_7/recipe.md".into());
+        clipped_hit.created_at_ms = now_ms - 8 * 60_000;
+        store.insert_memory_entry(&clipped_hit).unwrap();
+
+        let request = ContextCollectRequest {
+            agent_id,
+            scope_id,
+            step_no: 50,
+            window_id: EntityId::new(),
+            window_generation: 1,
+            window_covers_through: None,
+            compacted_through: None,
+            leaf_seq: None,
+            selected_events: vec![SelectedEventSummary {
+                event_id: EntityId::new(),
+                raw_event_id: None,
+                source: "qq-official".into(),
+                conversation_key: Some("qq-official:group:demo".into()),
+                text_preview: "今晚打算复刻秘制青花椒烤鱼配方，注意热油激香步骤".into(),
+                attached: Vec::new(),
+                sender: None,
+            }],
+        };
+
+        let handler = MemoryRecallHandler {
+            store: Arc::clone(&store),
+            config: MemoryRecallConfig::default(),
+        };
+        let text = handler.build_recall_text(&request, now_ms).unwrap().unwrap();
+        assert!(text.chars().count() <= handler.config.max_total_chars);
+        assert!(
+            text.contains("[翻到的相关笔记]") && text.contains("秘制青花椒烤鱼配方"),
+            "recent candidate clipped by max_recent_chars must still surface in RELATED: {text}"
+        );
+        let before_related = text.split("[翻到的相关笔记]").next().unwrap_or_default();
+        assert!(
+            !before_related.contains("秘制青花椒烤鱼配方"),
+            "test fixture must confirm the 8th note was actually clipped from RECENT: {text}"
+        );
+        // Must appear once (in RELATED), not duplicated across sections.
+        assert_eq!(
+            text.matches(&clipped_hit.entry_id.to_string()).count(),
+            1,
+            "clipped entry should appear exactly once: {text}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
