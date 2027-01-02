@@ -76,6 +76,7 @@ mod contribution_refresh;
 pub mod inflight_tasks_contribution;
 pub mod own_interests_contribution;
 pub mod publication_hygiene_contribution;
+pub mod runtime_environment_contribution;
 
 pub mod awareness_host;
 pub use awareness_host::*;
