@@ -6500,3 +6500,111 @@ async fn real_subject_loop_holds_paused_source_without_yielding_then_yields_on_l
     server.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn reasoning_truncation_at_max_tokens_emits_structured_diagnostic() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (mut socket, _wire) = read_wire(&listener).await;
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Step-by-step analysis that filled the entire single-step token budget before emitting any visible reply or tool call."
+                },
+                "finish_reason": "length"
+            }],
+            "usage": {
+                "prompt_tokens": 24,
+                "completion_tokens": 64
+            }
+        })
+        .to_string();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint, "subject-model".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation("thinking-child", "Analyze carefully.", "Return structured report.", 64),
+    )
+    .await;
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("child task")?
+        .1;
+    let run = tokio::spawn(broker.run());
+    drive_until(
+        &native,
+        || store.native_task_result(task.task_id).is_ok_and(|r| r.is_some()),
+        || task.task_id.to_string(),
+    )
+    .await;
+
+    let result = store.native_task_result(task.task_id)?.context("settled result")?;
+    match &result.outcome {
+        TaskOutcome::Failed { reason } => {
+            assert!(
+                reason.contains("reasoning_truncated_at_max_tokens")
+                    && reason.contains("cap 64")
+                    && !reason.contains("<redacted>"),
+                "failed outcome reason should carry unredacted structured truncation diagnosis: {reason}"
+            );
+        }
+        other => anyhow::bail!("expected Failed outcome for truncated thinking step, got {other:?}"),
+    }
+    let payload = result.result.as_ref().context("result payload")?;
+    assert_eq!(payload["termination"], "generation_failed");
+    assert_eq!(
+        payload["failure_diagnostic"]["reason"],
+        "reasoning_truncated_at_max_tokens"
+    );
+    assert_eq!(payload["failure_diagnostic"]["max_tokens"], 64);
+    assert_eq!(payload["failure_diagnostic"]["output_tokens"], 64);
+    assert_eq!(payload["failure_diagnostic"]["stop_reason"], "length");
+    assert_eq!(payload["failure_diagnostic"]["text_bytes"], 0);
+    assert!(
+        payload["failure_diagnostic"]["reasoning_bytes"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "expected positive reasoning_bytes: {payload}"
+    );
+    assert!(
+        payload["failure_diagnostic"]["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("max_tokens")),
+        "expected actionable hint mentioning max_tokens: {payload}"
+    );
+
+    native.close_and_join(0).await;
+    drop(native);
+    drop(subject);
+    run.abort();
+    let _ = run.await;
+    drop(handle);
+    server.await?;
+    Ok(())
+}

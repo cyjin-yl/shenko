@@ -817,7 +817,13 @@ impl ModelChildBudget {
 #[serde(deny_unknown_fields)]
 pub struct ModelChildSpec {
     pub goal: String,
-    pub system_prompt: String,
+    /// REQUIRED non-empty string whenever creating a new child run (when
+    /// `continue_task_id` is absent). Optional ONLY when `continue_task_id` is
+    /// provided: omitting it (or passing `null`) with `continue_task_id`
+    /// inherits the continued run's frozen `system_prompt`, while passing a new
+    /// non-empty `system_prompt` overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     pub model: String,
     /// Select an exact installed provider profile from the delegating step's
     /// frozen routing facts. Absence keeps that step's original transport;

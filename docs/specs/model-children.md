@@ -69,7 +69,7 @@ child 运行永远有界，三条预算同时生效（`ModelChildBudget`）：
 | 字段 | 含义 | 约束 |
 | --- | --- | --- |
 | `goal` | 任务目标 | 非空，≤64 KiB |
-| `system_prompt` | **委派者独立撰写的完整语义 prompt** | 非空，≤64 KiB |
+| `system_prompt` | **委派者独立撰写的完整语义 prompt** | 新建非空，≤64 KiB；传 `continue_task_id` 续跑时可省略或传 `null`，自动沿用原封存任务的 `system_prompt`（传入新的非空值则覆盖） |
 | `model` | 本次运行选择的模型 | 非空，≤512，无控制字符 |
 | `profile_id` | 显式选择本步 S0 已冻结的 provider 通路 | 可空；缺省保留原通路，精确匹配已安装 profile，不按模型名猜测供应商、端点或账号 |
 | `max_tokens` | **本 child 每步的输出预算** | >0，不超过本 child 的总预算；实际发送仍须通过资源准入 |
@@ -438,7 +438,12 @@ epoch、输入、实现和运行 operation 仍匹配且没有取消时再取修�
 不满足时 `ModelChildStepRecord.complete = false`；正文空字符串本身不是新增拒绝条件。
 运行循环不执行该步输出的任何调用，也不把它当空答案：run 以
 `termination = generation_failed` 收束，run-result operation 记 `Failed`，原 step 的
-outcome 与其原始 E1 保持不变。修复前 run 可能会被误记为 `Completed`/成功；
+outcome 与其原始 E1 保持不变。若该失败步因触及单步 `max_tokens` 上限截断（`stop_reason`
+为 `length` / `max_tokens` / `max_output_tokens` / `incomplete` / `truncated`），run 结果
+保持 `Failed` 与 `termination = generation_failed`，并附带结构化 `failure_diagnostic`（在思考段
+占满且未产出正文或工具调用时标记 `reason = "reasoning_truncated_at_max_tokens"`，否则标记
+`"output_truncated_at_max_tokens"`，记录当前生效的 `max_tokens`、观测到的 `output_tokens` /
+`reasoning_bytes` / `text_bytes` 以及调大 `max_tokens` 或拆分步骤的提示）与顶层摘要 `reason`。修复前 run 可能会被误记为 `Completed`/成功；
 真实试验 `child-channel-live-r3` 中主体使用 Coder390，但 child 请求了未服务的模型，
 原始 provider 回执为 HTTP 404，
 因此留下 `model.child.generate.v1 = failed` 而 `model.child.result.v1 = succeeded`

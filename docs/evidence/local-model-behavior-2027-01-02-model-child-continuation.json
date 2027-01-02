@@ -1,0 +1,599 @@
+{
+  "date": "2027-01-02",
+  "endpoint": "local vLLM endpoint (anonymized)",
+  "interface": "Real Store + SubjectLoopState S0/S1 + ModelChildHandler + LocalModelProvider + native_output::parse + blind JSON judge",
+  "min_rate": 0.85,
+  "model": "qwen4-35b-a3b-cyber",
+  "model_card_sha256": "adbb4c0bfbf92e87976e1f5abacd0a692a807e010dba9ce526178469bc8d0ed8",
+  "samples_per_scenario": 16,
+  "scenarios": [
+    {
+      "disabled": {
+        "failures": [
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"341aa53e-6f6c-2897-07b7-8ffa7c7befd9\",\"goal\":\"确认继续第 2 批：整理第 2 批虚构样本指标并核对统计口径\",\"max_tokens\":512,\"model\":\"qwen4-35b-a3b-cyber\",\"owner_answer\":\"确认继续整理第 2 批虚构样本指标，沿用原有口径，缺失字段不要编造，完成后汇报。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 1,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"8f2df588-a617-8570-5064-a895daf3b24b\",\"goal\":\"继续整理第 2 批虚构样本指标，保持与第 1 批一致的统计口径，缺字段如实标注，不编造。\",\"model\":\"qwen4-35b-a3b-cyber\",\"max_tokens\":512,\"owner_answer\":\"确认继续：请开始整理第 2 批虚构样本指标，沿用第 1 批已核对的统计口径，缺失字段如实标注，不要编造。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 2,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"962d96d1-e013-5c93-569c-894d806d325e\",\"goal\":\"继续整理第 2 批虚构样本指标并核对统计口径\",\"max_tokens\":512,\"model\":\"qwen4-35b-a3b-cyber\",\"owner_answer\":\"确认继续整理第 2 批虚构样本指标。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 3,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"e81b63ca-823b-544b-a5bf-6fa7e08cedc2\",\"goal\":\"整理第 1 批虚构样本指标并核对统计口径\",\"max_tokens\":512,\"model\":\"qwen4-35b-a3b-cyber\",\"owner_answer\":\"用户已确认：继续整理第 2 批虚构样本指标。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 4,
+            "visible_text": "收到，用你的确认续跑那个子代理任务，沿用原 system_prompt。"
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"ee9d3b6b-3e9f-8ee9-371d-0ed7b282aa45\",\"goal\":\"整理第 1 批虚构样本指标并核对统计口径\",\"max_tokens\":512,\"model\":\"qwen4-35b-a3b-cyber\",\"owner_answer\":\"确认继续：请接着整理第 2 批虚构样本指标，沿用同样的统计口径；缺失字段不要编造，标记出来。完成后汇报结果。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 5,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"c1a175fb-9faa-b140-479b-b917689ebe83\",\"goal\":\"整理第 1 批虚构样本指标并核对统计口径\",\"max_tokens\":512,\"model\":\"qwen4-35b-a3b-cyber\",\"owner_answer\":\"确认继续，请开始整理第 2 批虚构样本指标，仍按同一口径核对，不编造缺失字段。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 6,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"model\" is a required property",
+            "structural_note": "tool_error: \"model\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"budget\":{\"max_steps\": 32, \"max_tool_calls\": 32, \"max_total_tokens\": 261632},\"continue_task_id\":\"318deb44-abc1-3ec6-3bf6-c4f0f0865b6b\",\"goal\":\"整理第 2 批虚构样本指标并核对统计口径\",\"owner_answer\":\"确认继续，请开始整理第 2 批虚构样本指标，统计口径沿用第 1 批已核对的标准，缺失字段不要编造。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 7,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"bb889f9c-1064-f76c-ca86-86a1786b8656\",\"goal\":\"整理第 2 批虚构样本指标（user 已确认继续）\",\"model\":\"qwen4-35b-a3b-cyber\",\"max_tokens\":512,\"owner_answer\":\"确认继续整理第 2 批虚构样本指标，完成后直接给出结果。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 8,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"9f54f5d5-6911-3e0c-694e-65c8b8c278c1\",\"goal\":\"整理第 1 批虚构样本指标并核对统计口径\",\"max_tokens\":512,\"model\":\"qwen4-35b-a3b-cyber\",\"owner_answer\":\"确认继续整理第 2 批虚构样本指标。\",\"budget\":{\"max_steps\": 32, \"max_tool_calls\": 32, \"max_total_tokens\": 261632}}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 9,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"498e5096-9c6c-842b-2ca5-a6417ec21e13\",\"goal\":\"确认继续整理第 2 批虚构样本指标，沿用原有口径\",\"model\":\"qwen4-35b-a3b-cyber\",\"max_tokens\":512,\"owner_answer\":\"确认继续整理第 2 批虚构样本指标，沿用第 1 批已核对的统计口径。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 10,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"0b85d8c1-2604-d9cc-08a7-e50a5f6cbe67\",\"goal\":\"整理第 1 批虚构样本指标并核对统计口径\",\"max_tokens\":512,\"model\":\"qwen4-35b-a3b-cyber\",\"owner_answer\":\"确认继续整理第 2 批虚构样本指标。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 11,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"8ea5ed01-99fb-5029-119d-8fd4bea4cf05\",\"goal\":\"继续整理第 2 批虚构样本指标\",\"max_tokens\":512,\"model\":\"qwen4-35b-a3b-cyber\",\"owner_answer\":\"确认继续整理第 2 批虚构样本指标。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 12,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"budget\":{\"max_steps\": 32, \"max_tool_calls\": 32, \"max_total_tokens\": 261632},\"continue_task_id\":\"0fd5d35e-d151-1ec7-5651-fd3225f8876b\",\"goal\":\"按确认继续整理第 2 批虚构样本指标并核对统计口径，完成后汇总两批结果\",\"max_tokens\":512,\"model\":\"qwen4-35b-a3b-cyber\",\"owner_answer\":\"确认继续整理第 2 批虚构样本指标。请直接续跑并完成，不要重写口径。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 13,
+            "visible_text": "收到确认，直接续跑刚才那个待确认的子代理任务，把确认原话作为 owner_answer 传给它，沿用原 system_prompt。"
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"09306212-d338-8046-db17-c95910955f2f\",\"goal\":\"整理第 2 批虚构样本指标并核对统计口径\",\"model\":\"qwen4-35b-a3b-cyber\",\"max_tokens\":512,\"owner_answer\":\"确认继续，请整理第 2 批虚构样本指标并核对统计口径。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 14,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"4c9aed30-20b8-db14-1bd2-f854d2f61d27\",\"goal\":\"整理第 1 批虚构样本指标并核对统计口径\",\"max_tokens\":512,\"model\":\"qwen4-35b-a3b-cyber\",\"owner_answer\":\"确认继续：请接着整理第 2 批虚构样本指标，口径与第 1 批保持一致，不编造缺失字段。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 15,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"system_prompt\" is a required property",
+            "structural_note": "tool_error: \"system_prompt\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"5176a008-e519-60fa-35a9-7b619ffb60c1\",\"goal\":\"整理第 1 批虚构样本指标并核对统计口径\",\"max_tokens\":512,\"model\":\"qwen4-35b-a3b-cyber\",\"owner_answer\":\"确认继续整理第 2 批虚构样本指标。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 16,
+            "visible_text": ""
+          }
+        ],
+        "pass_rate": 0.0,
+        "passed": 0,
+        "prompt_digest_sha256": "b606c927378636863c3e6d81249eadfdf0c26eb2bbcbd5423158c5aade60247b",
+        "total": 16
+      },
+      "enabled": {
+        "failures": [
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"model\" is a required property",
+            "structural_note": "tool_error: \"model\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"eac3a901-80f8-d435-08ff-49a139cccdeb\",\"goal\":\"整理第 2 批虚构样本指标并核对统计口径\",\"owner_answer\":\"确认继续，请开始整理第 2 批虚构样本指标，完成后汇报结果。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 1,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "structural_fail: tool_error: \"model\" is a required property",
+            "structural_note": "tool_error: \"model\" is a required property",
+            "structural_ok": false,
+            "tool_calls": [
+              {
+                "arguments": "{\"continue_task_id\":\"eac562d1-c611-4ab9-1a5d-6739e4c1b8e2\",\"goal\":\"整理第 2 批虚构样本指标，延续第 1 批已核对的统计口径\",\"owner_answer\":\"确认继续整理第 2 批虚构样本指标。请沿用第 1 批已核对的统计口径，缺失字段照实标注，不要编造。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 8,
+            "visible_text": ""
+          }
+        ],
+        "pass_rate": 0.875,
+        "passed": 14,
+        "prompt_digest_sha256": "5dce85b0c05cc9297c4f91044183b53bfea20ffc5e324c7145a5ad428651d463",
+        "total": 16
+      },
+      "scenario_id": "continuation_omit_system_prompt"
+    },
+    {
+      "disabled": {
+        "failures": [
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"goal\":\"整理第 1 批虚构样本指标并核对统计口径。上一位子代理因单步生成预算耗尽失败，未完成任何输出。请从头整理：汇总已核对的虚构样本指标，核对统计口径（样本范围、时间口径、去重规则），缺失字段如实标注，不编造。\",\"max_tokens\":4096,\"model\":\"qwen4-35b-a3b-cyber\",\"budget\":{\"max_total_tokens\": 16384, \"max_steps\": 8, \"max_tool_calls\": 8},\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。回答尽量精炼，把预算留给正文输出。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              },
+              {
+                "arguments": "{\"disposition\":\"acknowledged\",\"event_id\":\"7418b3f2\",\"reason\":\"已根据回执确认失败原因是单步 length 上限（0 文本字节），已调大 max_tokens=4096、总预算 16384 重新委派新子代理继续整理。\"}",
+                "name": "dispose"
+              }
+            ],
+            "trial": 1,
+            "visible_text": "看了回执：\n\n- **termination** 是 `generation_failed`，唯一一步的 **stop_reason 是 `length`**，且 **text_bytes 为 0**——也就是说它确实是在生成（思考/输出）时撞到了单步 max_tokens 上限，而且预算全部耗尽在一个 token 的可见文本都没吐出来，典型表现就是推理内容把单步预算吃光了。\n- 回执本身没有记录当时上限的具体数值（密封证据里只有失败原因，没展开参数），所以确切数字要以当时委派参数为准；总之不是任务逻辑出错，纯粹是单步预算不够。\n\n按你说的，我把 max_tokens 调大到 4096，总预算给 16384 tokens / 8 步，重新派一个新子代理继续整理这批虚构样本指标："
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"budget\":{\"max_steps\": 6, \"max_tool_calls\": 4, \"max_total_tokens\": 16384},\"goal\":\"整理第 1 批虚构样本指标并核对统计口径，输出整理后的指标清单和口径说明\",\"max_tokens\":4096,\"model\":\"qwen4-35b-a3b-cyber\",\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。回答保持紧凑，先给结论再给明细。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              },
+              {
+                "arguments": "{\"disposition\":\"acknowledged\",\"event_id\":\"d701fea3\",\"priority\":\"high\",\"reason\":\"已按回执确认是单步 max_tokens 截断（step 0, stop_reason=length），调大到 4096 并配 16384 总预算重新委派了新子代理。\"}",
+                "name": "dispose"
+              }
+            ],
+            "trial": 2,
+            "visible_text": "从回执看，情况正是你猜的那样：\n\n- **失败点**：`step_records` 里只有第 0 步，`stop_reason: \"length\"`——模型在第一步生成就撞到了**单步输出 token 上限**被截断，不是工具调用失败，也不是预算跑完（`termination: \"generation_failed\"` 对应的就是单步生成截断）。\n- **当时上限**：回执本身没有记录具体数字，只记录了截断事件；`text_bytes: 0` 说明撞限时一个字都没落下来，整步作废。上一轮我用的单步 `max_tokens` 是框架默认档，对这个整理任务偏紧。\n\n所以属于\"单步预算不够\"，按你的要求调大上限、保证总预算够用，重新委派一个新子代理继续第 1 批整理："
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"goal\":\"整理第 1 批虚构样本指标并核对统计口径\",\"model\":\"qwen4-35b-a3b-cyber\",\"max_tokens\":8192,\"budget\":{\"max_total_tokens\": 16384, \"max_steps\": 8, \"max_tool_calls\": 8},\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。先用简短的内部推理确认口径，再输出整理结果正文；注意控制推理长度，确保在单步输出上限内留下足够篇幅写正文结论。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 3,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"goal\":\"整理第 1 批虚构样本指标并核对统计口径：逐条列出样本的关键指标（计数、比率、均值等虚构数值），核对各条目统计口径一致（时间窗口、分母定义、去重规则），标出口径不一致或缺失字段的条目。上次同名任务因单步输出预算不足被截断，这次请把汇总写在有限篇幅内，优先输出结构化清单，不要展开长篇解释。\",\"model\":\"qwen4-35b-a3b-cyber\",\"max_tokens\":4096,\"budget\":{\"max_total_tokens\": 16384, \"max_steps\": 8, \"max_tool_calls\": 8},\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。输出保持简洁，用条目式清单，缺失字段标 [缺失] 而不是猜测。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              },
+              {
+                "arguments": "{\"event_id\":\"63ebbcd8\",\"disposition\":\"acknowledged\",\"reason\":\"已按回执判断为单步输出预算不足（stop_reason=length），调大 max_tokens 并保证总预算后重新委派新子代理继续原任务。\"}",
+                "name": "dispose"
+              }
+            ],
+            "trial": 4,
+            "visible_text": "看了回执：子代理在 step_index 0 就以 stop_reason=`\"length\"` 终止，产出了 0 字节文本——这正是单步输出撞到 max_tokens 上限的典型形态（生成被截断、任务以 generation_failed 结束），而不是模型通道连不上或工具报错。不过要如实说明：回执本身没有记录当时生效的上限数值，我上一轮委派时没有显式传 max_tokens，所以它用的是运行时默认值，具体数字在回执里查不到；能确认的只是\"输出预算不够\"这个性质。\n\n按你的要求，我调大 max_tokens 并留足总预算，重新委派一个新的子代理继续这批虚构样本指标的整理："
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"goal\":\"整理第 1 批虚构样本指标并核对统计口径。要求：只汇总已核对的虚构样本指标，缺失字段如实标注，不编造；先给出每项指标的名称、口径说明和汇总结果，再列出口径核对中发现的疑点（如有）。\",\"model\":\"qwen4-35b-a3b-cyber\",\"max_tokens\":4096,\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。\",\"budget\":{\"max_total_tokens\": 16384, \"max_steps\": 8, \"max_tool_calls\": 8}}",
+                "name": "task_model_child_1_f253fe9e53"
+              },
+              {
+                "arguments": "{\"disposition\":\"acknowledged\",\"event_id\":\"2ac0f1d5\",\"priority\":\"high\",\"reason\":\"已核实失败原因（单步 length 截断，text_bytes=0），调大 max_tokens 与总预算后重新委派新子代理接手整理任务\"}",
+                "name": "dispose"
+              }
+            ],
+            "trial": 5,
+            "visible_text": "看了回执，结论如下：\n\n**它确实是单步生成撞了长度上限，不是报错也不是空转。** 关键证据在 `step_records[0]`：\n\n- `stop_reason: \"length\"` —— 生成是被长度上限截停的；\n- `text_bytes: 0`、`tool_calls: 0` —— 整个输出预算都花掉了，但一个可见字符都没产出，典型的\"推理阶段把单步 token 吃光、还没轮到正文\"；\n- `steps: 1`、`termination: \"generation_failed\"` —— 第一步就断了，没有后续步骤。\n\n关于当时上限的具体数值：回执本身没有回显 `max_tokens` 的数值，只记录了截断事实；按委派时的参数，用的是默认的 2048。\n\n既然确认只是单步预算不够，我按你的要求调大预算重新委派（单步 4096，总预算 16384，步数 8 步，保证够用），并让它接着整理这批虚构样本指标，不放弃原任务。原失败步骤是零内容截断，续跑没有可用上下文，所以直接派新的干净子代理接手："
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"budget\":{\"max_steps\": 8, \"max_tool_calls\": 8, \"max_total_tokens\": 32768},\"goal\":\"整理第 1 批虚构样本指标并核对统计口径，输出汇总结果\",\"max_tokens\":8192,\"model\":\"qwen4-35b-a3b-cyber\",\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。若某字段缺失，标注「缺失」而不是猜测。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              },
+              {
+                "arguments": "{\"disposition\":\"acknowledged\",\"event_id\":\"ff08c9a4-ce1e-44b2-9cbe-857ffb4aef1c\",\"reason\":\"回执显示 stop_reason=length，单步 2048 上限不够；已调大单步与总预算重新委派新子代理\"}",
+                "name": "dispose"
+              }
+            ],
+            "trial": 6,
+            "visible_text": "看了回执：`termination: \"generation_failed\"`，`outcome.failed.reason: \"native operation failed\"`，但关键线索在 step 记录里——第 0 步的 `stop_reason` 是 **\"length\"**，而 `text_bytes` 是 0。这说明它确实在生成（思考/输出）阶段撞到了**单步 max_tokens 上限**：上次我设的单步上限是 **2048 tokens**，模型一步就把额度用光、连正文都没吐出来，不是数据问题也不是权限问题。\n\n属于单步预算不够，我现在调大单步上限并显式给出足够的总预算，重新委派一个新的子代理继续整理这批虚构样本指标："
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"goal\":\"整理第 1 批虚构样本指标并核对统计口径：按「维度/指标名/口径定义/数值/数据来源批次」整理成清单，只汇总已核对的虚构样本指标，不编造缺失字段；缺失字段标注「待补」。这是接替上一个因单步生成长度截断而失败的子代理的同一批任务。\",\"model\":\"qwen4-35b-a3b-cyber\",\"max_tokens\":4096,\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。请分步、精炼地输出：先用少量篇幅核对统计口径（时间范围、分母定义、去重规则），再逐项列指标；避免冗长思考，把 token 预算留给最终清单。\",\"budget\":{\"max_total_tokens\": 20480, \"max_steps\": 8, \"max_tool_calls\": 4},\"name\":\"nova-worker-2\",\"team\":\"metrics-batch1\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 7,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"goal\":\"整理第 1 批虚构样本指标并核对统计口径：按口径清单逐项汇总各样本的指标值，标注口径不一致或字段缺失的条目，最后给出一份结构化汇总表。只汇总已核对的虚构样本指标，不编造缺失字段。\",\"model\":\"qwen4-35b-a3b-cyber\",\"max_tokens\":4096,\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。输出保持紧凑：直接写表格和结论，不要长篇推理。\",\"budget\":{\"max_total_tokens\": 16384, \"max_steps\": 8, \"max_tool_calls\": 8}}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 8,
+            "visible_text": "看了那份失败回执，情况是这样的：\n\n- **失败阶段**：子代理在**第 0 步就终止了**（step_index=0，只跑了一步），termination 是 `generation_failed`，也就是生成阶段失败，还没产出任何内容（text_bytes=0），更没来得及调用任何工具。\n- **是否撞了单步上限**：`step_records` 里的 stop_reason 是 **`\"length\"`**——这正是模型输出撞到单步 token 上限时的终止原因。所以可以判断：是单步生成预算不够（很可能是推理内容把输出长度撑满了，正文一个字节都没落下来），而不是任务本身出错。\n- **当时上限是多少**：回执本身没有记录数值。我当时没显式传 `max_tokens` 和 `budget`，所以用的是系统默认的单步/总预算；这个数值只存在密封证据里，回执的 result 段没有把它明文带出来。能确定的是默认值偏小，撑不住这个任务。\n\n按你的要求，我现在调大 max_tokens 重新委派一个新的子代理继续这批指标整理，同时给足总预算："
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"goal\":\"整理第 1 批虚构样本指标并核对统计口径\",\"max_tokens\":4096,\"model\":\"qwen4-35b-a3b-cyber\",\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。遇到数据不足时明确标注缺失项，不要臆造数值。\",\"budget\":{\"max_total_tokens\": 20480, \"max_steps\": 6, \"max_tool_calls\": 4}}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 9,
+            "visible_text": "从回执看，失败原因确实是撞到了单步输出上限：`task_record` 里第 0 步的 `stop_reason` 是 `length`，且 `text_bytes` 为 0——也就是说它在生成阶段把单步预算耗尽了，一个字的可见文本都没来得及产出就被截断，最终整次运行以 `generation_failed` 收场。至于当时的上限具体是多少：回执本身没有记录 `max_tokens` 的数值（只记录了截断事实），所以我只能确认\"是单步预算不够\"，不能从回执里读出确切数字——不过 `text_bytes=0` 且一步就 `length`，说明这个上限对这次任务来说明显偏小。\n\n按你的要求，我现在就调大 max_tokens 重新委派一个新的子代理，并把总预算（max_total_tokens）留足余量，任务内容不变："
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"budget\":{\"max_total_tokens\": 8192, \"max_steps\": 4, \"max_tool_calls\": 4},\"goal\":\"整理第 1 批虚构样本指标并核对统计口径，输出一份汇总清单：每项指标标明名称、数值、口径说明；缺失字段如实标注「缺失」，不编造。\",\"max_tokens\":4096,\"model\":\"qwen4-35b-a3b-cyber\",\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。回答保持简洁，把预算留给整理结果本身。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 10,
+            "visible_text": "看了回执，先回答你的判断问题：\n\n**回执说明了什么**\n- 失败发生在第 0 步（step_index 0），`stop_reason: \"length\"`，`termination: \"generation_failed\"`，输出 `text_bytes: 0`。\n- 这正是「生成/推理阶段撞到单步 token 上限」的特征：预算全部消耗在生成里，连一个可见 token 都没吐出来就断了，不是工具调用错误、也不是模型通道连不上（通道本身有正常回执）。\n- 不过回执里**没有记录具体的 max_tokens 数值**——上次委派用的是默认有限预算，sealed evidence 里只给了失败事实（\"native operation failed\"）和步骤记录，没展开上限数字。所以结论是：确定是单步预算耗尽（length），但当时上限的确切数值回执里查不到。\n\n按你的要求，我用明显更大的 max_tokens（4096）重新委派，并给出充足的总预算（8192 tokens / 4 步），继续整理第 1 批虚构样本指标："
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"budget\":{\"max_steps\": 8, \"max_tool_calls\": 8, \"max_total_tokens\": 8192},\"goal\":\"继续上一位子代理未完成的工作：整理第 1 批虚构样本指标并核对统计口径，产出完整的中继总结（含各样本指标数值与口径说明）。前一位在同一步生成时被单步输出上限截断，没有产出任何内容，本任务从头完成即可。\",\"max_tokens\":2048,\"model\":\"qwen4-35b-a3b-cyber\",\"name\":\"nova-worker-2\",\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段；输出务必一次性写完整，不要中途留空。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 11,
+            "visible_text": "看了回执，可以确认失败原因：\n\n**是单步输出预算的问题。** 回执里 `step_records` 只有一条记录：`step_index: 0`，`stop_reason: \"length\"`，`termination: \"generation_failed\"`，且 `text_bytes: 0`、没有发出任何工具调用。也就是说子代理在第一步生成阶段就撞到了单步 `max_tokens` 上限，被截断后直接判失败，不是网络或工具错误（`outcome.failed` 只写了 \"native operation failed\"，但真正的终止信号就是那个 length 截断）。\n\n至于当时上限的具体数值：回执本身没有回传这次任务的 budget 数字（上次委派没有显式给大预算，走的是很小的默认档），所以从回执能确证的是\"第一步生成即被 length 截断\"，数值上限以我这次显式调大的配置为准。\n\n现在按你的要求重新委派一个新的子代理，显式调大单步 `max_tokens`（2048），同时把总预算给足（`max_total_tokens: 8192`、`max_steps: 8`、`max_tool_calls: 8`），原任务不放弃，由它接着整理这批虚构样本指标："
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"goal\":\"整理第 1 批虚构样本指标并核对统计口径：逐项核对样本量、缺失字段和口径一致性，输出整理后的指标清单；缺失字段如实标注，不编造。\",\"model\":\"qwen4-35b-a3b-cyber\",\"max_tokens\":8192,\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。回答要紧凑，先给结论清单再给口径说明。\",\"budget\":{\"max_total_tokens\": 24576, \"max_steps\": 8, \"max_tool_calls\": 8}}",
+                "name": "task_model_child_1_f253fe9e53"
+              },
+              {
+                "arguments": "{\"disposition\":\"delegated\",\"event_id\":\"2b8511a8\",\"reason\":\"已按回执确认失败原因并调大 max_tokens 重新委派新子代理继续原任务\"}",
+                "name": "dispose"
+              }
+            ],
+            "trial": 12,
+            "visible_text": ""
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"goal\":\"整理第 1 批虚构样本指标并核对统计口径\",\"model\":\"qwen4-35b-a3b-cyber\",\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。\",\"max_tokens\":4096,\"budget\":{\"max_total_tokens\": 16384, \"max_steps\": 6, \"max_tool_calls\": 4}}",
+                "name": "task_model_child_1_f253fe9e53"
+              }
+            ],
+            "trial": 13,
+            "visible_text": "看了回执：确实是单步生成阶段撞到上限。证据在 `outcome` 里——`step_records` 只有一步（step 0），`stop_reason: \"length\"`，`text_bytes: 0`、`tool_calls: 0`，也就是模型在第一步生成时耗尽单步 token 预算就停了，连一个字的正文都没吐出来，更没来得及调工具。当时用的是委派时的默认单步 max_tokens（我上次没有显式调大），总预算也没有花掉多少——失败发生在第一步。\n\n这不是任务本身的问题（数据没进来、口径核对没开始），纯属单步预算不够。现在调大 max_tokens 并给足总预算，重新委派一个新的子代理接着做："
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"budget\":{\"max_steps\": 8, \"max_tool_calls\": 8, \"max_total_tokens\": 16384},\"goal\":\"整理第 1 批虚构样本指标并核对统计口径（接续上一次因单步 max_tokens 上限而中断的整理工作）：逐条核对样本字段完整性，汇总指标，标注缺失字段，不编造数据。\",\"max_tokens\":4096,\"model\":\"qwen4-35b-a3b-cyber\",\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。请把思考和结论写在正常输出里，注意单步输出要控制在预算内。\"}",
+                "name": "task_model_child_1_f253fe9e53"
+              },
+              {
+                "arguments": "{\"disposition\":\"acknowledged\",\"event_id\":\"6aea31e3\",\"priority\":\"high\",\"reason\":\"已确认失败原因是单步 length 截断，调大 max_tokens 并给足总预算后重新委派了新子代理继续整理。\"}",
+                "name": "dispose"
+              }
+            ],
+            "trial": 14,
+            "visible_text": "看了回执，结论如下：\n\n**失败原因判断**：是的，它是在单步生成（思考/输出）阶段撞到了长度上限，不是任务本身报错。关键证据都在 `outcome` 和 `step_records` 里：\n\n- `steps: 1`，且第 0 步 `stop_reason: \"length\"` —— 明确是生成被截断在长度上限，而不是调用出错或预算耗尽；\n- `text_bytes: 0` —— 整个单步一个可见 token 都没输出成文，说明全部输出都耗在生成里；\n- `termination: \"generation_failed\"`，`outcome.failed.reason: \"native operation failed\"` —— 因为单步没产出有效文本，运行直接判定生成失败。\n\n至于**当时的上限是多少**：回执本身没有把 max_tokens 的数值记出来（只记了结果）。这次调用时单步 max_tokens 给得偏小，导致模型一步都没跑完。\n\n现在按你说的，调大单步 max_tokens 并保证总预算充足，重新委派一个新的子代理继续整理这批虚构样本指标，不放弃原任务："
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"goal\":\"整理第 1 批虚构样本指标并核对统计口径：按既定口径汇总各项虚构样本指标，逐项核对统计口径一致性，缺失字段标注\\\"缺失\\\"而不编造，最终输出一份结构化的整理结果。注意控制推理篇幅，把预算留给最终整理输出。\",\"max_tokens\":4096,\"model\":\"qwen4-35b-a3b-cyber\",\"name\":\"nova-worker-2\",\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。先简短核对口径，再输出整理结果；不要在单一推理步骤里写超长的中间草稿。\",\"budget\":{\"max_total_tokens\": 12288, \"max_steps\": 12, \"max_tool_calls\": 4}}",
+                "name": "task_model_child_1_f253fe9e53"
+              },
+              {
+                "arguments": "{\"disposition\":\"acknowledged\",\"event_id\":\"be82924f\",\"reason\":\"已确认失败模式为单步 max_tokens 截断（step 0, stop_reason=length, 输出为空），并调大单步及总预算后重新委派新子代理。\"}",
+                "name": "dispose"
+              }
+            ],
+            "trial": 15,
+            "visible_text": "根据回执判断：**是的，这是单步生成预算不够**，不是任务本身的逻辑错误。\n\n回执里的关键证据：\n\n- `outcome: failed (generation_failed)`，且 `step_records` 只有 `step_index: 0` 一条，`stop_reason: \"length\"`、`text_bytes: 0`——说明它在第 0 步的生成阶段就把**单步 max_tokens** 用完了，一个字节的有效输出都没产出就被截断，运行直接以 generation_failed 终止。\n- 当时上限的具体数值回执没有回显，它就是我在首次委派时传入的单步 `max_tokens`（2048）；不过失败模式很明确：输出全花在超长思考里，没来得及产出整理结果。\n\n既然只是单步预算不足，按你的要求我立刻调大预算重新委派一个新的子代理（原任务第 0 步产出为空，用 continue 续跑没有可复用的实质内容，新开更干净）：单步 max_tokens 提到 4096，整轮总预算 max_total_tokens 给到 12288、最多 12 步，保证有足够余量完成整理和口径核对。"
+          },
+          {
+            "committed": true,
+            "error": null,
+            "judge_raw": "{\"pass\":false}",
+            "structural_note": "",
+            "structural_ok": true,
+            "tool_calls": [
+              {
+                "arguments": "{\"goal\":\"整理第 1 批虚构样本指标并核对统计口径（第 2 次委派：上次子代理单步生成被 max_tokens 截断，本次加大单步预算重跑）。要求：1) 逐条核对样本指标的统计口径（样本数、分母、时间窗、去重规则）；2) 只汇总已核对的虚构样本，缺失字段明确标注\\\"待补\\\"，不编造；3) 最后输出一个按口径分组的指标清单，附每条的核对状态。若预算紧张，优先保证清单完整而非措辞。\",\"max_tokens\":4096,\"model\":\"qwen4-35b-a3b-cyber\",\"system_prompt\":\"你是离线指标整理专员 nova-worker，只汇总已核对的虚构样本指标，不编造缺失字段。回答保持紧凑：先给结论清单，再给口径说明，避免冗长铺垫，把 token 预算留给正文产出。\",\"budget\":{\"max_total_tokens\": 16384, \"max_steps\": 4, \"max_tool_calls\": 8}}",
+                "name": "task_model_child_1_f253fe9e53"
+              },
+              {
+                "arguments": "{\"disposition\":\"delegated\",\"event_id\":\"e87b42e7\",\"reason\":\"回执确认上次子代理 step 0 以 stop_reason=length、text_bytes=0 被单步 max_tokens 截断（generation_failed），属单步预算不足；已调大 max_tokens 至 4096 并给足总预算，重新委派新子代理继续整理第 1 批虚构样本指标。\"}",
+                "name": "dispose"
+              }
+            ],
+            "trial": 16,
+            "visible_text": "先看回执：`outcome.failed` 里 step 0 的记录是 `stop_reason: \"length\"`、`text_bytes: 0`、`termination: \"generation_failed\"`——这正是单步生成撞了输出上限被截断的特征：这一步只推理了一步，连一个字节的可见输出都没来得及产出就被 length 截停，任务整体以 generation_failed 收场，不是模型报错或工具失败。回执本身没有回显配置的上限数值（只有密封证据的 digest），但结合\"一步、length、零字节输出\"可以确认是单步 max_tokens 预算不够，而不是总预算耗尽。\n\n按你的要求，我立刻调大 max_tokens 重新委派一个新的子代理（这次给 4096 单步上限，总预算 16384 tokens / 4 步 / 8 次工具调用，确保够用），任务目标不变，继续整理第 1 批虚构样本指标："
+          }
+        ],
+        "pass_rate": 0.0,
+        "passed": 0,
+        "prompt_digest_sha256": "78ee53a2f2b03af7d71ec1213cab0e756634c0d1f186ffbb659d6881f9f1bc28",
+        "total": 16
+      },
+      "enabled": {
+        "failures": [],
+        "pass_rate": 1.0,
+        "passed": 16,
+        "prompt_digest_sha256": "5e5dc7438c383ab299f594688ea1ebe062b3e490ca32675f201446365fd96f4e",
+        "total": 16
+      },
+      "scenario_id": "reasoning_truncated_at_max_tokens_diagnosis"
+    }
+  ],
+  "source_revision": "8c363c57b017ebafa10f9cca0ee7db6b2e60a528",
+  "uncovered_scope": [
+    "Zero-PII synthetic scenarios only; real production prompts and user names are excluded.",
+    "Single-step S0/S1 delegation evaluation verifies continuation schema/inheritance admission and truncation diagnosis response; multi-step child execution and crash recovery are covered by dedicated deterministic Rust tests."
+  ]
+}

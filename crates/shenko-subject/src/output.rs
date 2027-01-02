@@ -447,9 +447,13 @@ pub(super) fn parse_turn_output(
                     }
                     "[delegate" => {
                         let spec: shenko_types::output::ModelChildSpec = serde_json::from_str(value)
-                            .map_err(|_| invalid(line_no, "model delegation requires goal, system_prompt, model and max_tokens JSON"))?;
-                        if spec.goal.trim().is_empty() || spec.system_prompt.trim().is_empty()
-                            || spec.goal.len() > 64 * 1024 || spec.system_prompt.len() > 64 * 1024
+                            .map_err(|_| invalid(line_no, "model delegation requires goal, model and max_tokens JSON (system_prompt required unless continue_task_id is set)"))?;
+                        let prompt_ok = match spec.system_prompt.as_deref() {
+                            Some(prompt) => !prompt.trim().is_empty() && prompt.len() <= 64 * 1024,
+                            None => spec.continue_task_id.is_some(),
+                        };
+                        if spec.goal.trim().is_empty() || !prompt_ok
+                            || spec.goal.len() > 64 * 1024
                             || spec.model.trim().is_empty() || spec.model.len() > 512
                             || spec.model.chars().any(char::is_control) || spec.max_tokens == 0
                         {
