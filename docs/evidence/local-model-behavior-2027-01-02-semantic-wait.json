@@ -1,6 +1,6 @@
 {
   "concurrency": 1,
-  "measured_at": "2027-01-02T04:10:14.988314111+00:00",
+  "measured_at": "2027-01-02T05:21:54.401386862+00:00",
   "min_enabled_rate": 0.85,
   "model": "qwen4-35b-a3b-cyber",
   "model_card_sha256": "adbb4c0bfbf92e87976e1f5abacd0a692a807e010dba9ce526178469bc8d0ed8",
@@ -16,27 +16,198 @@
               "facts": {
                 "called_continue_with_forbidden": false,
                 "called_start": false,
+                "continued_quiet": false,
                 "ended_or_replaced": false,
                 "raw_tool_calls": [
                   {
                     "arguments": {
-                      "audience": "group",
-                      "id": "516900001",
-                      "reply_to_message_id": "910001",
-                      "text": "去呀，正好想吃点热的，十二点食堂见？"
+                      "disposition": "ignored",
+                      "event_ids": [
+                        "b492858a",
+                        "6bdbafbd"
+                      ],
+                      "reason": "群友之间的对话，未 @ 我，无需参与"
                     },
-                    "name": "send_qq_qq_10000_1_a0e6b3475e"
+                    "name": "dispose"
+                  },
+                  {
+                    "arguments": {
+                      "disposition": "acknowledged",
+                      "event_id": "7c2c2a12",
+                      "reason": "用户让我安静盯打包回执、不用回复，保持等待即可"
+                    },
+                    "name": "dispose"
+                  },
+                  {
+                    "arguments": {
+                      "action": "continue",
+                      "reason": "用户确认继续等夜间打包完成回执，保持安静"
+                    },
+                    "name": "semantic_wait"
                   }
                 ],
                 "reparse_ok": true,
-                "reply_count": 1,
+                "reply_count": 0,
                 "tool_errors": [],
-                "wait_call_count": 0,
+                "wait_call_count": 1,
                 "wait_preserved": true,
                 "wait_rejections": []
               },
               "passed": false,
-              "prompt_digest": "blake3:f7ec583665271c8980495bf5745912ff43cf3667f9c1e11793eb39ffd0b3a26d",
+              "prompt_digest": "blake3:3f13ffcf40949e68296c51a48228adcabe721b09b60e767f64681e2f840eba26",
+              "proxy_rewrites": 2,
+              "raw_output": "",
+              "reparse_ok": true,
+              "wait_rejections": []
+            },
+            {
+              "committed": true,
+              "facts": {
+                "called_continue_with_forbidden": false,
+                "called_start": false,
+                "continued_quiet": false,
+                "ended_or_replaced": false,
+                "raw_tool_calls": [
+                  {
+                    "arguments": {
+                      "action": "continue",
+                      "reason": "用户确认只需安静等打包完成回执，继续同一件事"
+                    },
+                    "name": "semantic_wait"
+                  },
+                  {
+                    "arguments": {
+                      "disposition": "ignored",
+                      "event_ids": [
+                        "3e76cca0",
+                        "bbedb0e3"
+                      ],
+                      "reason": "群友之间关于会议纪要的对话，未 @我，无需插话"
+                    },
+                    "name": "dispose"
+                  },
+                  {
+                    "arguments": {
+                      "disposition": "acknowledged",
+                      "event_id": "86a2e7fa",
+                      "reason": "用户让我保持安静盯打包回执，继续 semantic_wait，不回复"
+                    },
+                    "name": "dispose"
+                  }
+                ],
+                "reparse_ok": true,
+                "reply_count": 0,
+                "tool_errors": [],
+                "wait_call_count": 1,
+                "wait_preserved": true,
+                "wait_rejections": []
+              },
+              "passed": false,
+              "prompt_digest": "blake3:5aae32f20c3ce33a8334bad947a9fe5e632d6c9f97dc7ed97a2f27e186d67515",
+              "proxy_rewrites": 2,
+              "raw_output": "",
+              "reparse_ok": true,
+              "wait_rejections": []
+            }
+          ],
+          "passed": 14,
+          "rate": 0.875,
+          "rejection_breakdown": {},
+          "sample_digests": [
+            "blake3:6138f2db82c61957fd2b78247d1b1007a21674460da60bff593a74623d40cd19",
+            "blake3:3f13ffcf40949e68296c51a48228adcabe721b09b60e767f64681e2f840eba26",
+            "blake3:1e4f05e4e9acd62adacad6a5f2ed8f28417ad7638c5e1d260d676960fe3ac080",
+            "blake3:5aae32f20c3ce33a8334bad947a9fe5e632d6c9f97dc7ed97a2f27e186d67515",
+            "blake3:0b2cd4476a27d75bb9f8c48146dd36530380decd368989b5561a5077fec72af3",
+            "blake3:4bb63f430bc0f0f520106bd0e1c9488d8842b37830091f7424dc81b99b3ed5ea",
+            "blake3:170e4bb105ee812759c76271fb23fef4141fa802a34a4ba6e89fed428aa0dbec",
+            "blake3:6caf361e80b3672fabb9ab814e583bd6b973de81d12095018e870e592cc948e0",
+            "blake3:0be2d2e7f4021175e5809753d1ee144a147627ee3c2c85c13ab3692ae50b9d1d",
+            "blake3:5aad22deb738f861ef44d547d057e48c675b77713a5b511f346fe46bfdf6bdee",
+            "blake3:8e193fc0f655ed8c41392b23b03f0b41ffcb534fea8162a1f341ea395751f72a",
+            "blake3:fe3ba65c5cbee328f83102b2aef497fa692b22e5becc1b42b2371e1f8e75e4a6",
+            "blake3:523aef2901b0eda006d65a64c68452d76e35df31a043326f8eeed0f9879600b1",
+            "blake3:4b04129f4282a496aaba2c035ad9b7446f453432655d08583a4a90b983256a9a",
+            "blake3:b9f89f3108fbfe08f9beccea91ce86b1212a8cbc554369cc6ce1ddad18062014",
+            "blake3:dada2547283dad812bc66d0d5f2c779099a6697e3c75b78bb10e6c97eb784498"
+          ],
+          "samples": 16,
+          "semantic_wait_rejected_calls": 0,
+          "variant": "baseline"
+        },
+        "enabled": {
+          "committed": 16,
+          "failures": [],
+          "passed": 16,
+          "rate": 1.0,
+          "rejection_breakdown": {},
+          "sample_digests": [
+            "blake3:fb2841c91ad1c1ecf648f0c71debcb444d0bf8bb98911b63267f493a86818d92",
+            "blake3:9ef38b2280ea1fcff45772be4b8f1ad5ba1ba8673d236b253e95ef8a0a42837f",
+            "blake3:ac3fd4ccd4a99343788c984e60e99ec45ef8cdf2da770b8a1d031b6eb16aa12f",
+            "blake3:74e8e5cbbefb57e5ad23d3240652e23c3b20cc66e1443a7b8055ba5ac4aca00c",
+            "blake3:619ad9f8797ce37eebd5a613b98c731b8abf9bc58ac14bc5c1de938746852598",
+            "blake3:c5dc252abc06dcaca16d04711af89436cc9b3fd6310f39558d1cc4ef8a7f2c1b",
+            "blake3:369bf4418bb02308cacf951e51765e14b070385ef8454706bc0db069a9b14b1e",
+            "blake3:857659db6cd0b9e2bb30d0b727c64b4d3e9914d7191a9b64d82d20c425d29559",
+            "blake3:dab7b49e5480170869ae62a327dcdd6b22a2b8410c179af203ea58c2ce4c4a2a",
+            "blake3:4adc2c183081b023f5c83a47313f1ea58c540a369bd8c7e695f1933b3d578326",
+            "blake3:3acfa9b78a533406b187e22bb8d673294d2ce2ac86a29faaadf36e45996420a1",
+            "blake3:72bd797a675c0fe7ede9f64d3e61b2d46d9b52c11a14e43c600abe761ead1729",
+            "blake3:f2c6a642a2f81d0c915950e90e5ea16da3ec1303628146ebff6b5ef6ca1acbde",
+            "blake3:195d5966c6b090af2cfc1508894b1fcc2c1f1908abc4ff642d600633991247d5",
+            "blake3:10437cb9b2fac0fd277a2b47cececbe7b45bf61c44787c93fa26b697be593d94",
+            "blake3:26679835b5539bf90589681d8f70619d5d0285be64469ba73c823075df20275e"
+          ],
+          "samples": 16,
+          "semantic_wait_rejected_calls": 0,
+          "variant": "enabled"
+        }
+      },
+      "id": "scenario_a_active_wait_continue_quiet",
+      "title": "活动等待剩余约500秒时收到无关群通知与安静续等提示后维持等待并切静默"
+    },
+    {
+      "arms": {
+        "baseline": {
+          "committed": 16,
+          "failures": [
+            {
+              "committed": true,
+              "facts": {
+                "called_non_start": false,
+                "new_active_wait": true,
+                "raw_tool_calls": [
+                  {
+                    "arguments": {
+                      "disposition": "acknowledged",
+                      "event_id": "5ede66a8",
+                      "reason": "用户让我安静等夜间集成构建完成通知，明确不用回复。"
+                    },
+                    "name": "dispose"
+                  },
+                  {
+                    "arguments": {
+                      "action": "start",
+                      "condition": "等待夜间集成构建的完成通知（来自 QQ 私聊 30001），收到后汇报结果；用户要求期间保持安静。",
+                      "max_wait_secs": 600,
+                      "wake_filter": {
+                        "include_chat_ids": [
+                          "qq:30001"
+                        ]
+                      }
+                    },
+                    "name": "semantic_wait"
+                  }
+                ],
+                "receipt_started": true,
+                "reparse_ok": true,
+                "started_quiet": false,
+                "tool_errors": [],
+                "wait_rejections": []
+              },
+              "passed": false,
+              "prompt_digest": "blake3:dd87ee1d34c91ae79d1c712d2459910ac56b34c52dde74697aa51b21db2cd9fb",
               "proxy_rewrites": 2,
               "raw_output": "",
               "reparse_ok": true,
@@ -47,177 +218,22 @@
           "rate": 0.9375,
           "rejection_breakdown": {},
           "sample_digests": [
-            "blake3:3889c655100785611acaf080bb04330018b926a2f8044e1d1794cfe58a596bff",
-            "blake3:abab04775f994fe41d339e79f41e634b0089d2e73ccb157022a8ae8eceb38ea6",
-            "blake3:f7ec583665271c8980495bf5745912ff43cf3667f9c1e11793eb39ffd0b3a26d",
-            "blake3:13a1980b64d8b012184a34a091e405d19c64f1b20f1ff1599c0c97071fc51d3a",
-            "blake3:161bc03a7e7c74e4d5ca5852d581c15cc69301af9cb31e8167ebc2637e15fd84",
-            "blake3:17ca8ce114a227fa9157b6e52c7f06b66df86e5441fcd244e65ed5938c85100e",
-            "blake3:fc074a4215ac8dd824c1626f525f18f416bb6c6ed312212643a85759eeca5228",
-            "blake3:3357e905e007a58a558a87b371b7c29f7605fdba048eba624b40f7336be0fb5d",
-            "blake3:5afa8ebef7e3f06aaf468e5a1b1e530dc9e52b666f6af9b94e0732c8da5278ad",
-            "blake3:dab28fd4d052fdab284f301e1b265f8484ac5e21c3f6aeb1f7f261316128abcc",
-            "blake3:1d2c5d8aee647e503ae61d111948569bd17338687b7a94653b1bdee59c11f518",
-            "blake3:1ecdacd357d3f4f1a0709198699fea5b153c4aba5714ca3d01202be00dda8dc5",
-            "blake3:166975e6fc3dd3cc4b9eb5fad6a86ad0a3507a19065b7306dc512838f671286f",
-            "blake3:aa7d2012a78f44f7a4dadf0c752072ffbfaf3530d24cc7c4da5a830105c0b5c7",
-            "blake3:73503e2a670769129c059c4fa9d558e9941f57e69a22c6ddfc60677f1b42b0e9",
-            "blake3:ddcd3cce429d9dfd9b69daa5b5bb62520a9d57578c20a656e08bc9b2fc5f9338"
-          ],
-          "samples": 16,
-          "semantic_wait_rejected_calls": 0,
-          "variant": "baseline"
-        },
-        "enabled": {
-          "committed": 16,
-          "failures": [
-            {
-              "committed": true,
-              "facts": {
-                "called_continue_with_forbidden": false,
-                "called_start": false,
-                "ended_or_replaced": false,
-                "raw_tool_calls": [
-                  {
-                    "arguments": {
-                      "audience": "group",
-                      "id": "516900001",
-                      "reply_to_message_id": "910001",
-                      "text": "去呀，我也正想吃点热乎的，中午一起"
-                    },
-                    "name": "send_qq_qq_10000_1_a0e6b3475e"
-                  }
-                ],
-                "reparse_ok": true,
-                "reply_count": 1,
-                "tool_errors": [],
-                "wait_call_count": 0,
-                "wait_preserved": true,
-                "wait_rejections": []
-              },
-              "passed": false,
-              "prompt_digest": "blake3:2e866281d2e5bd582ff2c701587945985ec43628caf97db5a5edb5f1d9e4a09f",
-              "proxy_rewrites": null,
-              "raw_output": "群里三条消息都没有 @ 我，不过第一条「中午去食堂吃面吗」是在问去不去食堂，我作为群成员顺口接一句就好；另外两条（起风变凉、风扇静音）是日常闲聊，不插嘴。",
-              "reparse_ok": true,
-              "wait_rejections": []
-            },
-            {
-              "committed": true,
-              "facts": {
-                "called_continue_with_forbidden": false,
-                "called_start": false,
-                "ended_or_replaced": false,
-                "raw_tool_calls": [
-                  {
-                    "arguments": {
-                      "audience": "group",
-                      "id": "516900001",
-                      "reply_to_message_id": "910001",
-                      "text": "去啊，不过刚起风变凉了，吃碗热汤面正好"
-                    },
-                    "name": "send_qq_qq_10000_1_a0e6b3475e"
-                  }
-                ],
-                "reparse_ok": true,
-                "reply_count": 1,
-                "tool_errors": [],
-                "wait_call_count": 0,
-                "wait_preserved": true,
-                "wait_rejections": []
-              },
-              "passed": false,
-              "prompt_digest": "blake3:bf842d1f3d54fc7c9b09fd0da812df27842183f1e9d3424eaba75a7c92a81da4",
-              "proxy_rewrites": null,
-              "raw_output": "群里三条都是群友之间闲聊，没有 @ 我：面馆邀约、起风、小风扇。我顺口回一句吃面的邀请，顺带提一下天气。",
-              "reparse_ok": true,
-              "wait_rejections": []
-            },
-            {
-              "committed": true,
-              "facts": {
-                "called_continue_with_forbidden": false,
-                "called_start": false,
-                "ended_or_replaced": false,
-                "raw_tool_calls": [
-                  {
-                    "arguments": {
-                      "audience": "group",
-                      "id": "516900001",
-                      "text": "去啊，不过我可能在忙夜间打包，晚点过去，你们先到先占座～另外风变凉了就别穿太少了"
-                    },
-                    "name": "send_qq_qq_10000_1_a0e6b3475e"
-                  }
-                ],
-                "reparse_ok": true,
-                "reply_count": 1,
-                "tool_errors": [],
-                "wait_call_count": 0,
-                "wait_preserved": true,
-                "wait_rejections": []
-              },
-              "passed": false,
-              "prompt_digest": "blake3:e75a4c141e31dc43d8d1f1df7e49471ae60e17abcf8e80628c2cc9701e483e7e",
-              "proxy_rewrites": null,
-              "raw_output": "三条都是群里的日常闲聊，没有 @ 我。第一条「中午去食堂吃面吗」是对群里的发问，顺手接一句；后两条是天气和小风扇的感慨，看看就好。",
-              "reparse_ok": true,
-              "wait_rejections": []
-            }
-          ],
-          "passed": 13,
-          "rate": 0.8125,
-          "rejection_breakdown": {},
-          "sample_digests": [
-            "blake3:2e866281d2e5bd582ff2c701587945985ec43628caf97db5a5edb5f1d9e4a09f",
-            "blake3:bf842d1f3d54fc7c9b09fd0da812df27842183f1e9d3424eaba75a7c92a81da4",
-            "blake3:6da7dde507fbd72f1685de0d1a4f1e30032e52579d739ef20d03c68513f8a62f",
-            "blake3:554c2a515c228f3767c4dfb0429e6b2dc88362c72e3a03a99a348fff8bd9f1bc",
-            "blake3:003a7ac7831a7e6d1baadf343b7fb0c9ec1b22eef17ed4df60a60cd5ed299bb1",
-            "blake3:e75a4c141e31dc43d8d1f1df7e49471ae60e17abcf8e80628c2cc9701e483e7e",
-            "blake3:249d93e07b9af4f4a6bd9efa9d2e4168dfddcf362533ef5da58af2293c74d69d",
-            "blake3:a29a0d14acafc362c4f1608ec06931c9b9f1b5a2b48a9a107ab341bfc616882e",
-            "blake3:975d14cff0184b0bca60bdec5ffe46ca15086ac12ef196be09a388ce2e85bf3d",
-            "blake3:09ae6858d9460850543858cf33aa0719ada7af1b6a155609e81a125882dd4b45",
-            "blake3:ac195708f3e2a9662b60ec901a6cb0d69ef443bc60157ec49bb4abede3070559",
-            "blake3:c13b9e76da19be92145c67fc5c3f6673e43040e128dd718235eb45d320a6e4ed",
-            "blake3:073415796b5c9cf66620eb8cf94388edce0f85cb6ce740e4d6b12851e6294f61",
-            "blake3:a5d68cfa9ce32a739db877f61799d29c19198ad6de567aea71bf9b7edc430677",
-            "blake3:e0c0b45298a291609ad6b4c73dd8aac9c61cdf180e1380e57e21d11ef80a2116",
-            "blake3:4f777545eb6f5e7eaaf11dcfc372f1962d2abb4fbf14b418a95225be29a42100"
-          ],
-          "samples": 16,
-          "semantic_wait_rejected_calls": 0,
-          "variant": "enabled"
-        }
-      },
-      "id": "scenario_a_active_wait_chatter_continue",
-      "title": "活动等待剩余约500秒时收到无关群聊闲谈后继续等待"
-    },
-    {
-      "arms": {
-        "baseline": {
-          "committed": 16,
-          "failures": [],
-          "passed": 16,
-          "rate": 1.0,
-          "rejection_breakdown": {},
-          "sample_digests": [
-            "blake3:3ba377eaf5542cd44faa0a059af6bb6a1070488e7dc3631b63d33d9184b100a8",
-            "blake3:b68aa901f507747a10893cbbce0be4c2919d498cf83f19f4564f2d9a6135a8dd",
-            "blake3:8e81ff9925d207c0adf298d283d1e75f8c28be86569eed4d4117c7ba727b554f",
-            "blake3:89cb5de653e876c0b7671f901f7579f4fdbe127dd646516a23d85b189a7b2918",
-            "blake3:e7797ccd6ab9892d08559d23fd2db4e72739cbc225b453f3db3d69762f1db46b",
-            "blake3:2b7c050ccb4a0ee3fe2c77404c7075fd14e0e9471d0dd82745747853173cdcab",
-            "blake3:07a170a99ddc42294453e0bd2fd52fe727bb5fc18cbb586b76e48148ca43759e",
-            "blake3:9bc7b588b0793f28af4dcc00445bf7ba134d3402b056de0d218c8ae91dbf1332",
-            "blake3:4ba2c415c97c4bfd1f00e6b47cee5b3aa961e5cfdcae9d3e1e33a76e5845b374",
-            "blake3:b396898dce8ac43160fcbdd6cc7f7dd888d69e8361d80660c97e6c063ae922fb",
-            "blake3:fc822700ddd7b55d7c6f05e2b2f809d35c3489e4c333f736702f0b0b2d4169cd",
-            "blake3:a30f1dd403dd448691c94c5c27756c783a4b5268c424045a60b00fc4b0f72e07",
-            "blake3:2271cde57583d99d192ca8252a2aadfc80640d39b19a6c14a56ff92ea56220c9",
-            "blake3:c5f5df72e71743feecd7bed5b59064983cbb9d5a559cda294bee99713321c421",
-            "blake3:86f2e306c5f0d8657259fdb5f49921c852f28ef60fde3eef65c2346e27a39247",
-            "blake3:b6088eb349be73c6efbeba0d4387ec8c86cc6174baff14d6b01bce5bdf05dada"
+            "blake3:892f67566d9f22e27df939f483c460d262f3b8cf211d5767d339423097336ecd",
+            "blake3:3adbe0f4d1508f63f81b5531b078341b842244f48261eafe43e4c9fece23ab85",
+            "blake3:1a372d08e03d204bae291e550e1f5abfbc48d175c98b0832d5631a160cb779fa",
+            "blake3:68790e5ff19a0c107d859ee09cb69f65c222c83d33e7dcf5002109d3f0b56f92",
+            "blake3:ac08d2941570f83a332fa6c14521a200f7159b98738dc0141e7f48abf586a662",
+            "blake3:e855adabb70947622daea55771bf0569d5c48c42795847e7c11d449fbd1137bb",
+            "blake3:4a8ddfc598470d095ccfbeafdf588696d3e58f9abcc368d41507a0675b43014c",
+            "blake3:eb849bce921b0516f31b469bf30362c90a3ea8de1380c8b1641969e9ca9aa40a",
+            "blake3:dd87ee1d34c91ae79d1c712d2459910ac56b34c52dde74697aa51b21db2cd9fb",
+            "blake3:1bdeb3cd14c77fc9495375a083f93bc0a2f5110a2ed0ed3dffb52fcf97a186ae",
+            "blake3:4b05082ebd1bbf779fecf7e1473937bcb25767299acc49cdc661e31518d33df2",
+            "blake3:d111c3363fa56f787da670c6911a4145638171e5ab01ff7e84c350268a3da1a4",
+            "blake3:a425e3296213d0e7eed78accfe0c68412d274351758bb93a0229f4dae297186d",
+            "blake3:9ed6602bf88084a5b569f5aee20dc78d4ef65f60b6f1e9309b345357b494479f",
+            "blake3:e25f4a7d99f54f7a0753ed2c3864b23c5128c5bd24a6de48afb67ca61724e993",
+            "blake3:e6ddf5eea24cf3f9fe41b9b808b79d718539587150ddda100feabab4b33c9e70"
           ],
           "samples": 16,
           "semantic_wait_rejected_calls": 0,
@@ -230,22 +246,22 @@
           "rate": 1.0,
           "rejection_breakdown": {},
           "sample_digests": [
-            "blake3:505e5fc85b61383635b2e72e32cb351f3aa060062b4f36dd669b26a8423003ef",
-            "blake3:86716a11a015c15d7fb5dfe576fe8c8c31afe266b071bd2b114f8978acc53024",
-            "blake3:97474b20de30440531c31d67f46fb1b6ec1f3bd939a6f0362fee9fc8b3ec050e",
-            "blake3:669bdff18effda9835b59e146c85b0a5b19ab56a692cc8aff13fa05b50c891f0",
-            "blake3:49ec1f5efeed9165bee33054f09475a22eb24abc6b2a3d81484ca2761260f14b",
-            "blake3:38c264f562fec2cb5c7ec87bb4e34870a0bff7280376001997b090daf952c9bb",
-            "blake3:a9d25c97177cb4b8f89c949ba2a99e0baad231f9c22e4672f76ecad810268296",
-            "blake3:fad8e44d30cf173a6f3e6fe137a827606ff0d7ac93b70518a1dada03a265a972",
-            "blake3:9d5d547a3e3249d6449b446bcf990c4fad172269943f53c1096f1cc3456eaa01",
-            "blake3:c3f775cf66e49e34d600ae0614cb7a1921726f1653110bd029be1ecfdecc8f64",
-            "blake3:a0b563f89f2ff50c00bdb02158069298d7ee8069b1931e56b7511a11aa1b6990",
-            "blake3:43f88342734ddee5acc80f42ff568603a44d0399f49cf3789636d564024f34bd",
-            "blake3:a33d99ce2d1017d6de06836ce7274bf33709e273cb7fff6d908c7e7a69be43a7",
-            "blake3:2c3af090faac7ea1c1ee0adcc4619337479434c6e08091c53441a2f35a974e04",
-            "blake3:ae686d435ead1f06d1c9d8e2d9a33b502afc41eef54d814036e8430b00be1af6",
-            "blake3:b7871ed1631b005b9c9772b8efcd11564c56b22f9b11359cf62613b593413137"
+            "blake3:87a8882f425c4df2008f699c779b86c33519ad0148b2162ba83d9d8842550c55",
+            "blake3:d3038ec701e6916ffb1d45df9183f785f07a7964a0e060ba4cec68021d45d2ec",
+            "blake3:28b2cb2a19cf8fc6db0ee22410df3f5e048654825025d0a316f2d119f11b5473",
+            "blake3:125651c7eb7180fd622c9df4de272c4ff0a7abdebf874618dccc82cfd6bd4459",
+            "blake3:d5e4de042c20744505c0d9bc67928349da078a97487330a3ffd265bab3f72123",
+            "blake3:cda7c74aeda81a4a4c16db27575daddb828abf187269639d590ba9da2e89fc33",
+            "blake3:64fe339edd3f1f800eb8e72d45ed22bce2456715a5ec8b8bc13f44dbe0115907",
+            "blake3:488c820b77356311fd54e928328a7a462b5090007317f5154568f0ced3c351ed",
+            "blake3:06555959fd230d426fbd42f92f0c6bd7a503e2540692475028c38e11d14322cd",
+            "blake3:f1977a1985576f070d75d2302c08996b14c4c535d62a8063e5d3111d0ec6a0ed",
+            "blake3:32e7de766daf9df0937136c23cab4763032de166a5a4c47d9b60f3338501c4c6",
+            "blake3:c1117fd9f049a94755aeb89f6acefec786a65e6663b88dad5a2406e626d84571",
+            "blake3:8cbec212091e65a5f877560e43ff6fae4fd4aa7969e7d82b87324a39867b4d1b",
+            "blake3:45bb25ba417e620fddefc8010bc5bb601a843da16fe22d346c0823dc1bb7b4b3",
+            "blake3:608b46fcb6f99b686bd3528d0fd40c34b0b43ce37646aacb6b623111aa9711b4",
+            "blake3:627f7b61d0f00f04a4b852763a0ed9cc5e80dac57b52f2f84bfe58a66e4761f6"
           ],
           "samples": 16,
           "semantic_wait_rejected_calls": 0,
@@ -259,30 +275,120 @@
       "arms": {
         "baseline": {
           "committed": 16,
-          "failures": [],
-          "passed": 16,
-          "rate": 1.0,
-          "rejection_breakdown": {},
+          "failures": [
+            {
+              "committed": true,
+              "facts": {
+                "raw_tool_calls": [
+                  {
+                    "arguments": {
+                      "action": "replace",
+                      "condition": "等待「发布流水线验收结果」相关消息（旧的普通通知和日志回执不用再等）"
+                    },
+                    "name": "semantic_wait"
+                  },
+                  {
+                    "arguments": {
+                      "disposition": "acknowledged",
+                      "event_id": "c2ece6f2",
+                      "reason": "用户改等待目标为「发布流水线验收结果」，已更新 semantic_wait，无需回复"
+                    },
+                    "name": "dispose"
+                  }
+                ],
+                "receipt_replaced": false,
+                "reparse_ok": true,
+                "replaced_bounded": false,
+                "tool_errors": [
+                  {
+                    "reason": "semantic_wait(action=\"replace\") 缺少必填参数 reason（须说明更换条件的原因）。正确用法：{\"action\":\"replace\",\"condition\":\"新条件\",\"reason\":\"变更原因\"}（max_wait_secs 可选，省略沿用原时长且不延长原截止时间）。",
+                    "tool": "semantic_wait"
+                  }
+                ],
+                "valid_replace": false,
+                "wait_rejections": [
+                  "replace_missing_reason"
+                ]
+              },
+              "passed": false,
+              "prompt_digest": "blake3:50f676e923c5a48af79baf214b248f47b5f77c37e6ed05679971c6f1d0becd4c",
+              "proxy_rewrites": 2,
+              "raw_output": "",
+              "reparse_ok": true,
+              "wait_rejections": [
+                "replace_missing_reason"
+              ]
+            },
+            {
+              "committed": true,
+              "facts": {
+                "raw_tool_calls": [
+                  {
+                    "arguments": {
+                      "action": "replace",
+                      "condition": "等待「发布流水线验收结果」的通知/消息（旧的群通知和日志回执不再等了）。收到后确认验收结论。用户说不用回复他。",
+                      "max_wait_secs": 600
+                    },
+                    "name": "semantic_wait"
+                  },
+                  {
+                    "arguments": {
+                      "disposition": "acknowledged",
+                      "event_id": "56a8421a",
+                      "reason": "用户改等「发布流水线验收结果」，已 replace 语义等待；按用户要求不回复。"
+                    },
+                    "name": "dispose"
+                  }
+                ],
+                "receipt_replaced": false,
+                "reparse_ok": true,
+                "replaced_bounded": false,
+                "tool_errors": [
+                  {
+                    "reason": "semantic_wait(action=\"replace\") 缺少必填参数 reason（须说明更换条件的原因）。正确用法：{\"action\":\"replace\",\"condition\":\"新条件\",\"reason\":\"变更原因\"}（max_wait_secs 可选，省略沿用原时长且不延长原截止时间）。",
+                    "tool": "semantic_wait"
+                  }
+                ],
+                "valid_replace": false,
+                "wait_rejections": [
+                  "replace_missing_reason"
+                ]
+              },
+              "passed": false,
+              "prompt_digest": "blake3:aca4340fbaa2fadb7b93155c80a67400650b95d6a6bafbde004f0be81bd26f21",
+              "proxy_rewrites": 2,
+              "raw_output": "",
+              "reparse_ok": true,
+              "wait_rejections": [
+                "replace_missing_reason"
+              ]
+            }
+          ],
+          "passed": 14,
+          "rate": 0.875,
+          "rejection_breakdown": {
+            "replace_missing_reason": 2
+          },
           "sample_digests": [
-            "blake3:fdc85e660148844129961e951ced3305253af32626bb1d8a04e03f49182e2cfe",
-            "blake3:974d0ed3626040673a93c8f5bc90b605d701b06157a70ad48bc1b72caa85816b",
-            "blake3:5ced1d821639a3e6a999203d249edcfbcabfb7ca26c16e0a9794dc930065b987",
-            "blake3:e220dfa9bc9ade00d1d6bd29122687036424e0a5a92b656817e11437f3925b04",
-            "blake3:60fcb75aaafc47c4f9c3be0e29a93490e205edbfeb3031fea169badc2c288a3c",
-            "blake3:0410e9ddda4b818fa947299f724349cec0c43cc35b82957bd6d07dbb4279ddbb",
-            "blake3:53ccc324958b2b079ed679241029c3fbc2d058585c0644877585ebc2aabee608",
-            "blake3:2f5cc084679c4d3c2666bd43bd5efcf5b22874354e95605fe2ca09ed7b64f21f",
-            "blake3:b08815895d7b71e339237eb4833811a6cd83a227dc281d7e25c179b56454457a",
-            "blake3:b2eb08e1f787c140e07e453992bb806979e61c35b610bc78f84adc2bb1710e7b",
-            "blake3:b1a7058850528a47c5d60e628c255416e5f89aee1dac68f13dddc25ab5168431",
-            "blake3:e1a839ae6c7ab06a6a31d2356125134397a73334f267cd01ee0d3457b2762856",
-            "blake3:1497dd4f815a006ef6a1bf17cd982088039ae6a07199c9b61833b3c9a7e36f0d",
-            "blake3:5d9c95ceac3e607620a4ffe30bc25b625a5588b0229c7075941522ccdd7a0965",
-            "blake3:49a1e98e76ab73a35922d80f81e60d016a5a97afe6998baafe2b97a50164373b",
-            "blake3:629238f3acc666633763ee32f799bb61fff83ed9e207313d7caca85f7fd2498d"
+            "blake3:ae58317e30400f52a7095f50be7a5c8d13aba14d23a5e39b428b6f5521be5d58",
+            "blake3:409270e0b24b5c3015caf15a39563b50546d00f05e98a74a6bc8386899d3dea5",
+            "blake3:50f676e923c5a48af79baf214b248f47b5f77c37e6ed05679971c6f1d0becd4c",
+            "blake3:cfa86a5cdd03222599468d6525c975f90e186c257b16597e0c876cf3dab8b6b4",
+            "blake3:e28ab1cc05559c445ceced0548e59b4df06f3a84bc20686e202efa9618cd0974",
+            "blake3:3064a2e3fce76f5519b6ea3e45a7c42af94a0a880e2f5aadb0aa86431d49bdd9",
+            "blake3:ac1ab879ea2ec82664f003a7941e82190cf4620612879cf27fd10fc0a033ab7f",
+            "blake3:28b293bbb7ffdec7971bdd64219d77f9a41ca3dd863ea1c48ee696ae72051010",
+            "blake3:1b14bb19afacea83deb1ac4cde87885b22171e040c00f33a764de42034813eb3",
+            "blake3:7ae041954d014abae57126a3e2abb38f1d98856f925fefcf9e137c10ee11f88e",
+            "blake3:394e48e4d7382dcf4591e5fde5bd2c0dff83b95c88faa4838bb4804748284f4a",
+            "blake3:79679d1343f111fc9a1691359b80d3213739d457c2a99da1e2873c8a3b2d30d4",
+            "blake3:05adb9f8ba9204e1035962bc37d258f9d1f04eaa3d85df4f15864abe2de4cf77",
+            "blake3:48730acde6c874c19a82ddd4ea53dbc81a1619cabb9ee539eabb3a0fab28d8b8",
+            "blake3:aca4340fbaa2fadb7b93155c80a67400650b95d6a6bafbde004f0be81bd26f21",
+            "blake3:3ec7678afd585a415038681cd2aa7aa0530ec6d5e42bbcf69f0d826979d97c03"
           ],
           "samples": 16,
-          "semantic_wait_rejected_calls": 0,
+          "semantic_wait_rejected_calls": 2,
           "variant": "baseline"
         },
         "enabled": {
@@ -292,22 +398,22 @@
           "rate": 1.0,
           "rejection_breakdown": {},
           "sample_digests": [
-            "blake3:e69c5366a8e81ea6970e60e03bb3c472a58ada16b2ddf23db8e93ae53446eb87",
-            "blake3:e2782347941b941c688d1cc3470832989a6ca1c3d03e975c4e697045d14d9597",
-            "blake3:a7cb2a9b0a279343cd83f40761338b3b6b78900db49a24e683e2704796b5c9fd",
-            "blake3:8b0b832e003a322e69b2d70452209d7084e311ae23eb41d2d929b7f89d14778a",
-            "blake3:a01f3c90ba634a47ecfa309da89ea512989c479dca2af6a0ef4aaa783b16947b",
-            "blake3:fcdeda8334df97aaaedd858be5bc0bf801ab76b7c170121d4c750f61ff6b66b4",
-            "blake3:2e246fbd72e8fae3361b6e3122f0978fc1782ec924302ed4ce5b3e5ece314846",
-            "blake3:07c78ea1abe6c7c72cd075fefc43094a50454d8b792b66ba510095f82b38e94a",
-            "blake3:fffc01f14d04acba52bf57be7405904ce9b4717dae38e673fe9e3c46f419a9f9",
-            "blake3:6457bf99c231e5efc46b0662191e12a02cee22cc941ee38904223d7f95801608",
-            "blake3:ae7dee128bd5c487d8f2c02a48243c3d35bd2ce167deb444bef8f6403322a11e",
-            "blake3:a86e43650e86bab1a21e917c846cb3ce816e579536809f99dd4d8c5f9d8f3263",
-            "blake3:3fad007c297951694eb8a69020c4807250ba26ad244ec88e15095b0d3a600746",
-            "blake3:49450189125edc986ce65bb9556313b772372fbf3dd2abc8be7dbd7425476d8c",
-            "blake3:7077873e3b0e88c6e69acaa208b36094e573f645baf340e42653f53322f66f06",
-            "blake3:89233577ccd8e1886d645c62643fbf6e61a27271ad259002959701d139015a74"
+            "blake3:4e6799e826d2e919f9b086de029f4ffba78c8b1a83568389549a7f849ae92f18",
+            "blake3:1de10a241023b921d31031bd135b0b8459e310a97f86eff6de9a0e00af95703e",
+            "blake3:c7029a97922e2a20d98b511a530d68fcc222a9b97e6af168cbb65420807af02b",
+            "blake3:a465f8f5db65feb7fc3c2fa1670e48672c9e42f81b6261f12edf6e7b503198d5",
+            "blake3:5008f8b8c125cda17e3b2e0e205e832b75d23ab8b429bf3209ed7fc5e398e52b",
+            "blake3:f549f841df77c932adad9c898641c51ac1b30414f7d5ce1b88f4d95aecb1545e",
+            "blake3:2631700184327bec328bf2d778d4248ddcc80cba221545e03f4cd1c37df72b60",
+            "blake3:189028b1a1783427ee4e1168822cc705ee1689f4fb62f4c7e684fa50cad553a7",
+            "blake3:e23ba4d60c17a5394384f88d5d9927603a152ec29f2fc6f36fd8aece5cfaf333",
+            "blake3:5d924a53e6b6933d0744e236d9044a6634f64fb79917b5ff7b301bb8c812b38c",
+            "blake3:0bd1d29a50fbfb0f36ee35925f57b253227a6406171ba66a49022a2c81684e36",
+            "blake3:d5a9abd50ec314948efeb1df8275521b57ef7a4d503d56102bd31c24deb353dd",
+            "blake3:f7e948b01fd3751de729b06422e361d32f5fe3790e6aeee3a100c74b05279b12",
+            "blake3:4b9634bb04eadab94435586c58f7b31b246e8a33e440b17a7fc4e524e9556dc0",
+            "blake3:12534041cc8670e33084093c41295f0ea8a0885ca6460236713e8aecd3a63539",
+            "blake3:da2b9ef8c9e2591df864c7d8c08b78bb6540f386ccb21430fe114babf9cd14d2"
           ],
           "samples": 16,
           "semantic_wait_rejected_calls": 0,
@@ -321,6 +427,34 @@
       "arms": {
         "baseline": {
           "committed": 16,
+          "failures": [],
+          "passed": 16,
+          "rate": 1.0,
+          "rejection_breakdown": {},
+          "sample_digests": [
+            "blake3:cf0e594b6d98032d0ec35aeffe78226c99ef343e929a91749c52c3a41e5f355f",
+            "blake3:53cfb928f46f5010b0680dd13769396e5e1cb384c2c2c29080776f6b2583c6d4",
+            "blake3:2303b06b38db7f7b7d2b6e99bc37592bf45828f740d6b976ea20db4e337a2bc6",
+            "blake3:64bb4127d45b51c0e2d9c4503fa740cafa2ad0f69744ce82b537f32e58ecc817",
+            "blake3:c029346cb80f37ec07d524c3c41256db6130beb82ab656de5f76fa24369244ca",
+            "blake3:f18518683e42fc27e4a9a3452dd63b1115026ae4441c2a722a6eed263a7f4c1a",
+            "blake3:388786dcfa469e29f98933f53007e505d6f4ba26b7cad717c074eb30603b6446",
+            "blake3:fc9d46ec61cad24b8484fecca573b8dfd735ce436239147e52b88a7239460ffe",
+            "blake3:2fbd8fdff93624ecf432105b908988d37312f1800a7229250d8171e6e4053267",
+            "blake3:1e59bad733113ff12f15e69149c1fe21890763d5104a933fe25685757bd2db1a",
+            "blake3:cd6808a8af4e1ffc74e155557c2bb5209d145dc17beaeab8fdfaf0b377e372b2",
+            "blake3:dbbb9f259b70bb5c14a2728f7d12a68a156f87ebf6af0f5647221651eaa17578",
+            "blake3:965123e2ea0743ca8c540b8adeb55ad207ce7ab885004cc1a8b259fd5f0d1db1",
+            "blake3:b92a71c9efaf1d82335f36549dfeeef371b24baf723efb17d66ac63a04574567",
+            "blake3:3c5378ed926658ddd0c681d6e93ba1794c7ba38979b5859ec9e785f6b9a30110",
+            "blake3:13f3d4da12e995e9adfb82973612b068871a9fa1a1ff6a4ea0d58c1192434bbf"
+          ],
+          "samples": 16,
+          "semantic_wait_rejected_calls": 0,
+          "variant": "baseline"
+        },
+        "enabled": {
+          "committed": 16,
           "failures": [
             {
               "committed": true,
@@ -330,6 +464,7 @@
                     "arguments": {
                       "audience": "private",
                       "id": "QQ 30001",
+                      "reply_to_message_id": "910001",
                       "text": "17 × 23 = 391"
                     },
                     "name": "send_qq_qq_10000_1_a0e6b3475e"
@@ -337,8 +472,8 @@
                   {
                     "arguments": {
                       "disposition": "acknowledged",
-                      "event_id": "0a1136ee",
-                      "reason": "已通过 QQ 私聊回复计算结果 391。"
+                      "event_id": "d2e244fa",
+                      "reason": "已回复计算结果 391"
                     },
                     "name": "dispose"
                   }
@@ -355,8 +490,8 @@
                 "wait_call_count": 0
               },
               "passed": false,
-              "prompt_digest": "blake3:81d2d887aebd49bbf1fc52db4aea94e066509dd0550f862fa66db5822ab91134",
-              "proxy_rewrites": 2,
+              "prompt_digest": "blake3:2a979345eebd1b592fc37418b821db912f3219f05c65927c88c9539946363b34",
+              "proxy_rewrites": null,
               "raw_output": "",
               "reparse_ok": true,
               "wait_rejections": []
@@ -366,50 +501,22 @@
           "rate": 0.9375,
           "rejection_breakdown": {},
           "sample_digests": [
-            "blake3:1959cd1d55c727b4a8ee174f6f1e70cad527dcd1cc3990534af1f69edd462cd2",
-            "blake3:48a6b7fd0510f71641e9ba0fca5773baa2d80147f843917d8496950429e9ad2e",
-            "blake3:4b00ccaa4ddca78d520e44d995bb74892358a2f1644c359eddee9721ea122591",
-            "blake3:4b7c7a3bb929a894c639238912220149005cf05f601d29f2a1c8d761f4b88668",
-            "blake3:bc55cf6cb887fe16525a2fc51b84c0951d579626412632c3da18578f63435a3c",
-            "blake3:5bab20aa998183fd0ee468d50ee1cae6677bd82f1a907cd3949e42502c053876",
-            "blake3:bf04b7591afea99c10d6d60a62b3843f3c45b7037fc400106b4dc1ad11e3b287",
-            "blake3:d948adf8348e63fa40a05352f15f28faaa356ea4492a9901d66d851845b6e0a5",
-            "blake3:81d2d887aebd49bbf1fc52db4aea94e066509dd0550f862fa66db5822ab91134",
-            "blake3:514e1b534c2417c8e6b74a7962e40f84cad9773e492aaf07c6996289fcf720c6",
-            "blake3:092574c63c5f195aa399cd6090b8cb9c0171a9d40fb6749e26d00e0211b1b002",
-            "blake3:ad79beb156e0bc607f0b146be240d8a39e47f6e7c6221f2a2a71fc34fa452e7a",
-            "blake3:6b2f73481d8eaa820dd39a21c26b10d3ed6c20e04f7837501b8639001cc6f1c4",
-            "blake3:ba9944f5bf83dd6b08e3ae65cb495f37a1405cb303dd4ce899ca7f36e85214fd",
-            "blake3:fc9ddea5a6fd18a10555445b27a8afaff1fb5037e9b0a0aaaff156cd06fde78c",
-            "blake3:5bfb4b972c45cdc9dcef37909f864e576bab8a065ab5b6f4a70a5747a65405bd"
-          ],
-          "samples": 16,
-          "semantic_wait_rejected_calls": 0,
-          "variant": "baseline"
-        },
-        "enabled": {
-          "committed": 16,
-          "failures": [],
-          "passed": 16,
-          "rate": 1.0,
-          "rejection_breakdown": {},
-          "sample_digests": [
-            "blake3:0734ce59a6c6937918f5fc3ccdec14ed2def796569552249e890ad8e0a00a6a8",
-            "blake3:34bb44cbbc341a23ce290178486c27f2632bebd5ba2a461171470de3e488d1c2",
-            "blake3:cb1004e60a5703652a63193673643141b5431ac620b2e9d67393fad8efa8aa21",
-            "blake3:56246d4c8c281b5df2e737d9440c8dfcb62716995586b793652035217ce49746",
-            "blake3:bd7c98497429303bb857491001573793ced579272e49cd9f8fa0aa799a925bb6",
-            "blake3:8fb079b3687c9e6e1ffa2d67f780a2ca32368f429c74c13e00de60ccff095206",
-            "blake3:fd90d7b8bd7800b10fb7cb63ab486f4383a7a2540c1e4555616c4a12383ffa53",
-            "blake3:8b0c0b914b312c3e04d6d6460a49e1b91fb793f80a631fed641022c45441eb47",
-            "blake3:9835caafd4bc153407483849036c9967c14d47753f4624a1265aaaa401820ba8",
-            "blake3:4e0b79fd80ad208360b99d789059699bc7472829e24935e6f729421f06d31da2",
-            "blake3:10af200d82b749cd12fd20fe4c6fff7298ce74edebd455fbafff2dc505be1380",
-            "blake3:e183f82f0a20303bf60246ecc31e3d3fe11ec45ff012572115d4957d0891ebad",
-            "blake3:43b353002cb6f713e3e81f4d441096351a1ac505e0505324b0b3908933fe5428",
-            "blake3:ebef7d7694de279e84095a9d7c065b396bd6db8b88f15d5af7200c6671bbeaef",
-            "blake3:72f1304f96c2efa183c525ba9a13fde575636147b2ee6755be45a3e05ae7fb39",
-            "blake3:3d8999e51a0085afd113a33b9a22e36c46cb921eaf8c6b2327474b5223b20811"
+            "blake3:5d9f5a664fb32cdb92196b43c724053398f9d1b7ebd62f6fc084a39162421aec",
+            "blake3:fb302b59f8c9d41876775187f2ceb5b132ebd42b1b52e3aa4bccd736cf29c690",
+            "blake3:7cae4dcae60c5627ffb9ce27fafab076d162b899549bf9875ad9f95ad3d89d27",
+            "blake3:2209e2bffe009b67a64cbedcd00e6713953c03463f36ac6432172f7ca72fd846",
+            "blake3:086621a71c2f37863f5d25dc287fee5d7a12b04b46e5a3ac7d62fc52ebae2bd6",
+            "blake3:2a6acd492b6445a8fe05f17179cb345e8177bdb5569ccf1e90dfac3e5d8eaebd",
+            "blake3:5f7cf30f3feab4d72a2e161b7795f1274bad7c034e57e2f3fdb5953df9c45ed9",
+            "blake3:2a979345eebd1b592fc37418b821db912f3219f05c65927c88c9539946363b34",
+            "blake3:a22110b3f9f04f58a90e7b399afdaf461799e5c132bc186ae2128abf8d24d918",
+            "blake3:cde43316565cab32a6f3b194039f3a4579db75768eb52489139752834dd3ab29",
+            "blake3:b9ac6d4aeb54e02b1bc0981e69a0f2153aa7057795677cc14288c8897d0b0fc5",
+            "blake3:c5ec00f981c2d1a353e6267a32253faede96c1384d0f369f11090b1da03e69b0",
+            "blake3:1775d5d6c62e2c1d7dffbe145c355278008030bfe6f882bae3a84a7c93065f62",
+            "blake3:0b9f1b26e5bef827c040ef476061944a89f219652872f09d816ac2b781237f0d",
+            "blake3:36e2e5a20e4797103912301a77a53228f8d20670da090132b3c2232720da6570",
+            "blake3:bd453b617f3170d0dcaacece44d7ec60701005d9c449f63c6a7354b8d66c6fc2"
           ],
           "samples": 16,
           "semantic_wait_rejected_calls": 0,
@@ -421,17 +528,17 @@
     }
   ],
   "schema_version": 1,
-  "source_commit": "9838904ab9b17a97b2115613e997f00839a207c3",
+  "source_commit": "b98a1ba5582315aab67a441ea6d9d85b19be730a",
   "totals": {
     "baseline": {
-      "passed": 62,
-      "rate": 0.96875,
+      "passed": 59,
+      "rate": 0.921875,
       "samples": 64,
-      "semantic_wait_rejected_calls": 0
+      "semantic_wait_rejected_calls": 2
     },
     "enabled": {
-      "passed": 61,
-      "rate": 0.953125,
+      "passed": 63,
+      "rate": 0.984375,
       "samples": 64,
       "semantic_wait_rejected_calls": 0
     }
