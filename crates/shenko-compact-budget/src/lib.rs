@@ -138,6 +138,11 @@ impl BudgetCompact {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PLAN_SEGMENTS_CALLS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
 fn pointer(slice: &[HistoryItem]) -> WindowEntry {
     let from = slice.first().map_or(0, |item| item.at.seq);
     let to = slice.last().map_or(from, |item| item.at.seq);
@@ -330,6 +335,8 @@ impl ContextPolicy for BudgetCompact {
             Dropped(usize, usize),
         }
         let plan_segments = |keep: &[bool]| -> (Vec<Segment>, u32) {
+            #[cfg(test)]
+            PLAN_SEGMENTS_CALLS.with(|c| c.set(c.get() + 1));
             let mut segments = Vec::new();
             let mut dropped: Option<(usize, usize)> = None;
             for (index, unit) in units.iter().enumerate() {
@@ -493,3 +500,112 @@ impl Plugin for BudgetCompactPlugin {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shenko_context_policy::{
+        CallStatus, HistorySource, ItemKind, MemoryHistory, ModelCaps, PolicyRegistry,
+    };
+
+    fn fixture(n_rounds: usize) -> (MemoryHistory, u32) {
+        let history = MemoryHistory::new();
+        history.append(ItemKind::System, "system prompt", 50);
+        let pend_indices: std::collections::HashSet<usize> = (0..6)
+            .map(|k| k * n_rounds / 6 + 1)
+            .collect();
+        for r in 0..n_rounds {
+            if pend_indices.contains(&r) {
+                history.append_in_conversation(
+                    ItemKind::ToolCall {
+                        call_id: format!("pend-{r}"),
+                        tool: "ssh".into(),
+                        args_ref: "ref".into(),
+                        status: CallStatus::Pending,
+                    },
+                    "ssh host deploy",
+                    20,
+                    Some(format!("pend-conv-{r}")),
+                );
+            }
+            history.append_in_conversation(
+                ItemKind::User,
+                format!("u{r}"),
+                4,
+                Some(format!("conv-{}", r % 32)),
+            );
+            let args = format!(
+                "{{\"audience\":\"group\",\"id\":\"{}\",\"text\":\"{}\"}}",
+                10_000 + r,
+                "preview text ".repeat(8)
+            );
+            history.append_in_conversation(
+                ItemKind::ToolCall {
+                    call_id: format!("send-{r}"),
+                    tool: format!("send_msg_{}", r % 4),
+                    args_ref: "ref".into(),
+                    status: CallStatus::Executed { ok: true },
+                },
+                &args,
+                estimate_tokens(&args),
+                None,
+            );
+            history.append_in_conversation(
+                ItemKind::ToolCall {
+                    call_id: format!("unk-{r}"),
+                    tool: "exec_shell".into(),
+                    args_ref: "ref".into(),
+                    status: CallStatus::Unknown,
+                },
+                "unknown",
+                4,
+                None,
+            );
+        }
+        for n in 0..4_000 {
+            history.append_in_conversation(
+                ItemKind::User,
+                format!("t{n}"),
+                4,
+                Some("conv-tail".into()),
+            );
+        }
+        let used: u32 = history.snapshot().iter().map(|i| i.tokens).sum();
+        (history, used)
+    }
+
+    #[test]
+    fn optional_shedding_uses_sublinear_replans_and_fits_room() {
+        let cfg = BudgetConfig {
+            recent_ratio: 0.5,
+            anchor_conversations: 32,
+            anchor_units_per_conversation: 16,
+            anchor_budget_ratio: 0.5,
+            ..BudgetConfig::default()
+        };
+        let (history, used) = fixture(6_000);
+        let raw_len = history.snapshot().len();
+        let caps = ModelCaps { model_id: "m".into(), max_context: 22_000, vision: None };
+        let registry = PolicyRegistry::new();
+        registry.install(Arc::new(BudgetCompact::new(cfg))).unwrap();
+
+        PLAN_SEGMENTS_CALLS.with(|c| c.set(0));
+        let (window, _) = registry
+            .prepare(&history, &caps, used)
+            .expect("mandatory keeps well inside room must fit after shedding optional units");
+        let plan_calls = PLAN_SEGMENTS_CALLS.with(|c| c.get());
+        assert!(window.cost.window_tokens <= caps.max_context, "window {} > room {}", window.cost.window_tokens, caps.max_context);
+        assert!(plan_calls <= 24, "shedding took {plan_calls} plan_segments passes (w={}); expected sublinear replanning", window.cost.window_tokens);
+        assert!(window.cost.window_tokens < used);
+        assert_eq!(window.cost.frames, 0);
+        assert!(window.derivatives.is_empty());
+        for seq in (1..6_000usize).step_by(1_000) {
+            assert!(window.carried_calls.contains(&format!("pend-{seq}")), "pending pend-{seq} must stay carried");
+        }
+        assert_eq!(history.snapshot().len(), raw_len, "raw history is never deleted");
+
+        let starved = ModelCaps { model_id: "m".into(), max_context: 200, vision: None };
+        assert!(registry.prepare(&history, &starved, used).is_err(), "room below mandatory floor still refuses");
+    }
+}
+

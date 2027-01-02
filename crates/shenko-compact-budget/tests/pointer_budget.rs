@@ -102,3 +102,30 @@ fn pointer_splits_do_not_refuse_a_window_that_fits_real_room() {
     let starved = ModelCaps { model_id: "m".into(), max_context: 350, vision: None };
     assert!(registry.prepare(&history, &starved, used).is_err(), "starved room still refuses cleanly");
 }
+
+#[test]
+fn real_rooms_1861_and_46_respect_capacity() {
+    let history = pointer_heavy_history();
+    let used: u32 = history.snapshot().iter().map(|item| item.tokens).sum();
+    let registry = PolicyRegistry::new();
+    registry.install(Arc::new(BudgetCompact::new(BudgetConfig::default()))).unwrap();
+
+    // Observed real history room: admitted_input 148_265 - immutable 146_404 = 1_861.
+    let real_room = 148_265u32 - 146_404u32;
+    assert_eq!(real_room, 1_861);
+    let caps_a = ModelCaps { model_id: "m".into(), max_context: real_room, vision: None };
+    let (window, _) = registry.prepare(&history, &caps_a, used)
+        .expect("room 1861 must fit once optional pointer splits are bounded");
+    assert!(window.cost.window_tokens <= real_room);
+    assert_eq!(window.cost.frames, 0);
+    assert!(window.derivatives.is_empty(), "budget-compact window is frame-less");
+    assert!(window.carried_calls.contains(&"pending-must-keep".to_string()));
+
+    // Observed starved room: 148_159 - 148_113 = 46; refusal depends only on room.
+    let room_b = 148_159u32 - 148_113u32;
+    assert_eq!(room_b, 46);
+    for max_context in [room_b, 147_900u32 - 147_854u32] {
+        let starved = ModelCaps { model_id: "m".into(), max_context, vision: None };
+        assert!(registry.prepare(&history, &starved, used).is_err(), "room 46 must refuse cleanly");
+    }
+}
