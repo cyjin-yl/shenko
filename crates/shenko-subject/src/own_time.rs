@@ -293,8 +293,13 @@ pub fn wait_status_line(
                 Some(filter) => format!("{quiet_base}，wake_filter={filter}"),
                 None => quiet_base.to_owned(),
             };
+            let continue_hint = if is_quiet {
+                "维持等待可不调用或仅传 action=\"continue\"（不传 condition/max_wait_secs）"
+            } else {
+                "维持等待可不调用或传 action=\"continue\"（要静默加 quiet=true，不传 condition/max_wait_secs）"
+            };
             format!(
-                "\n当前语义等待：进行中（剩余约 {remaining_secs} 秒，{quiet_label}，条件：{summary}）；无需重复 start；维持等待可不调用或仅传 action=\"continue\"（不传 condition/max_wait_secs）；变更条件用 action=\"replace\"（需带 reason）；结束用 action=\"end\"（需带 reason）。\n"
+                "\n当前语义等待：进行中（剩余约 {remaining_secs} 秒，{quiet_label}，条件：{summary}）；无需重复 start；{continue_hint}；变更条件用 action=\"replace\"（需带 reason）；结束用 action=\"end\"（需带 reason）。\n"
             )
         }
         Some(wait)

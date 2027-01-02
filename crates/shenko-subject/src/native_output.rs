@@ -173,7 +173,7 @@ struct WaitToolInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u64", range(min = 1, max = 600))]
     max_wait_secs: Option<u64>,
-    /// start/continue/replace可选;end禁止
+    /// start/continue/replace可选(true=静默等待);end禁止
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     quiet: Option<bool>,
@@ -244,7 +244,7 @@ pub fn catalog_for(
         subject_tool::<SteerSpec>("steer", "采用这一轮收到的实时插话。", &artifact),
         subject_tool::<PolicySpec>("policy", "提出对系统运行设置的调整请求。", &artifact),
         subject_tool::<ReconcileSpec>("reconcile", "有件事发出去后结果还不确定，如果决定先带着这份不确定往下做，用这个工具记下你的判断（不会把它改成成功，也不会重发）。", &artifact),
-        subject_tool::<WaitToolInput>("semantic_wait", "留意一件事(≤600s;continue/replace/end不延长截止)。先看「当前语义等待」行：\n- start(无等待):必填condition,max_wait_secs(1-600);可选quiet,wake_filter\n- continue(进行中):可选quiet,wake_filter,reason;禁止condition,max_wait_secs\n- replace(进行中):必填condition,reason;可选max_wait_secs(省略沿用原时长),quiet,wake_filter\n- end(进行中):必填reason;禁止condition,max_wait_secs,quiet,wake_filter\ncondition只是备忘，不会自动拿来做唤醒匹配；quiet=true时可用wake_filter过滤。", &artifact),
+        subject_tool::<WaitToolInput>("semantic_wait", "留意一件事(≤600s;continue/replace/end不延长截止)。先看「当前语义等待」行：\n- start(无等待):必填condition,max_wait_secs(1-600);可选quiet(true=静默),wake_filter\n- continue(进行中):可选quiet(true=静默),wake_filter,reason;禁止condition,max_wait_secs\n- replace(进行中):必填condition,reason;可选max_wait_secs(省略沿用原时长),quiet,wake_filter\n- end(进行中):必填reason;禁止condition,max_wait_secs,quiet,wake_filter\ncondition只是备忘，不会自动拿来做唤醒匹配；quiet=true时可用wake_filter过滤。", &artifact),
         subject_tool::<TaskCancelSpec>("task_cancel", "取消一个正在跑的子任务。取消只会停掉后续新动作，撤不回已经发出去的效果，也不会删掉原来的记录。", &artifact),
     ];
     if identity.is_some() {
