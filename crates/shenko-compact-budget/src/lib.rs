@@ -291,7 +291,7 @@ impl ContextPolicy for BudgetCompact {
                 .min(max_room);
             let mut per_conv: HashMap<&str, usize> = HashMap::new();
             // Each isolated anchor unit can split one dropped span into two
-            // pointers; reserve a conservative 32 tokens of pointer overhead.
+            // pointers; reserve an estimated 32 tokens of pointer overhead.
             const POINTER_SPLIT_OVERHEAD: u32 = 32;
             for index in (system_units..tail_start).rev() {
                 if keep[index] {
@@ -390,8 +390,9 @@ impl ContextPolicy for BudgetCompact {
                 // Mandatory-only keeps fit (mandatory_cost <= max_context), so
                 // prefix length hi = optional.len() (all optional dropped) is a
                 // known fitting bound and lo = 0 is over budget. Binary search
-                // the smallest fitting prefix of `optional` to keep replanning
-                // sublinear in the number of optional units.
+                // keeps hi feasible (cost(hi) <= max_context) with sublinear
+                // replans, but segment cost can be non-monotone so it only
+                // returns a fitting window and does not guarantee minimum drops.
                 let base_keep = keep.clone();
                 let mut lo = 0usize;
                 let mut hi = optional.len();
