@@ -251,7 +251,8 @@ fn rewrite_request_to_baseline(body: &mut Value, rewrites: &AtomicUsize) {
                     json!(format!("context.notebook v1\n{OLD_NOTEBOOK_PROMPT_SECTION}")),
                 );
                 if let Some(ev) = target
-                    .pointer_mut("/parameters/properties/expected_revision")
+                    .get_mut("parameters")
+                    .and_then(|v| v.pointer_mut("/properties/expected_revision"))
                     .and_then(Value::as_object_mut)
                 {
                     ev.insert("description".into(), json!(OLD_EXPECTED_REV_DESC));
@@ -841,9 +842,10 @@ async fn run_one_sample(
         .controls
         .iter()
         .filter_map(|c| match &c.action {
-            OutputAction::Delegate { spec } if spec.kind == "context.notebook" => {
-                Some(spec.input.clone())
-            }
+            OutputAction::Delegate {
+                definition: Some(def),
+                ..
+            } if def.kind == "context.notebook" => Some(def.input.clone()),
             _ => None,
         })
         .collect();
@@ -852,7 +854,7 @@ async fn run_one_sample(
         .controls
         .iter()
         .filter_map(|c| match &c.action {
-            OutputAction::ToolError { tool, error, .. } => Some(format!("{tool}: {error}")),
+            OutputAction::ToolError { reason } => Some(reason.clone()),
             _ => None,
         })
         .collect();
