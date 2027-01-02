@@ -8,8 +8,42 @@
 
 use chrono::{DateTime, Utc};
 use shenko_store::{
-    ActiveBackgroundTasksSummary, OutboundPublicationRecord, OutboundPublicationSummary,
+    ActiveBackgroundTask, ActiveBackgroundTasksSummary, OutboundPublicationRecord,
+    OutboundPublicationSummary,
 };
+
+fn displayed_task_state(task: &ActiveBackgroundTask) -> &str {
+    if matches!(task.state.as_str(), "terminal" | "completing") {
+        return task.state.as_str();
+    }
+    if let Some(op) = task.facts.operation.as_ref() {
+        let op_state = op.get("state").and_then(serde_json::Value::as_str);
+        let outcome = op.get("outcome").and_then(serde_json::Value::as_str);
+        let effect = op.get("effect").and_then(serde_json::Value::as_str);
+        let conflict = op
+            .get("outcome_conflict")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if op_state == Some("reconciling") {
+            return "reconciling";
+        }
+        if op_state == Some("resolved") {
+            if conflict || effect == Some("unknown") {
+                return "unknown";
+            }
+            return match outcome {
+                Some("succeeded") => "executed",
+                Some("failed") => "failed",
+                Some("cancelled") if effect == Some("none") => "cancelled",
+                Some("interrupted") => "interrupted",
+                _ => "unknown",
+            };
+        }
+    } else if task.facts.parked.as_deref() == Some("handler_failed") {
+        return "failed";
+    }
+    task.state.as_str()
+}
 
 fn format_elapsed(now: DateTime<Utc>, started_at: Option<DateTime<Utc>>) -> String {
     let Some(started) = started_at else {
@@ -45,13 +79,35 @@ pub fn inflight_tasks_text(
     );
     for task in &summary.tasks {
         let elapsed = format_elapsed(now, task.started_at);
+        let display_state = displayed_task_state(task);
         text.push_str(&format!(
             "\n- task_id={} kind={} state={} elapsed={}",
-            task.task_id, task.kind, task.state, elapsed
+            task.task_id, task.kind, display_state, elapsed
         ));
-        if task.state == "completing" {
-            text.push_str(&format!(" 结果已准备好、正待交回 has_outcome={} sealed_elapsed={}",
-                task.facts.has_outcome, format_elapsed(now, task.facts.sealed_at)));
+        match display_state {
+            "completing" => {
+                text.push_str(&format!(
+                    " 结果已准备好、正待交回 has_outcome={} sealed_elapsed={}",
+                    task.facts.has_outcome,
+                    format_elapsed(now, task.facts.sealed_at)
+                ));
+            }
+            "executed" => {
+                text.push_str(" 操作已执行完、正待结算交回");
+            }
+            "failed" => {
+                text.push_str(" 操作已失败、正待结算交回");
+            }
+            "cancelled" => {
+                text.push_str(" 操作已取消、正待结算交回");
+            }
+            "interrupted" => {
+                text.push_str(" 操作已中断、正待结算交回");
+            }
+            "reconciling" | "unknown" => {
+                text.push_str(" 外部结果尚未确认");
+            }
+            _ => {}
         }
         if let Some(op) = &task.facts.operation { text.push_str(&format!(" operation={op}")); }
         if let Some(reason) = &task.facts.parked { text.push_str(&format!(" parked={reason}")); }
@@ -251,5 +307,105 @@ mod tests {
             "unknown diagnostic must be rendered: {rendered}"
         );
         assert!(rendered.contains("…\""), "long preview should shorten to save tokens: {rendered}");
+    }
+
+    #[test]
+    fn inflight_tasks_text_renders_settled_operation_states_without_running_contradiction() {
+        let now = Utc::now();
+        let failed_id = EntityId::new();
+        let executed_id = EntityId::new();
+        let conflicted_id = EntityId::new();
+        // Deliberately pass raw `state: "running"` alongside resolved operation facts
+        // to prove `inflight_tasks_text` itself never emits a running/failed contradiction.
+        let summary = ActiveBackgroundTasksSummary {
+            tasks: vec![
+                shenko_store::ActiveBackgroundTask {
+                    task_id: failed_id,
+                    kind: "bash".into(),
+                    state: "running".into(),
+                    started_at: Some(now - chrono::Duration::seconds(5)),
+                    created_at: (now - chrono::Duration::seconds(5)).to_rfc3339(),
+                    title: None,
+                    background: false,
+                    abort_requested: false,
+                    waiting_on_count: 0,
+                    sleeping_until: None,
+                    facts: shenko_store::runtime_hygiene::TaskFacts {
+                        operation: Some(serde_json::json!({
+                            "operation_id": EntityId::new(),
+                            "state": "resolved",
+                            "effect": "none",
+                            "outcome": "failed",
+                            "logical_key": "bash/run"
+                        })),
+                        ..Default::default()
+                    },
+                },
+                shenko_store::ActiveBackgroundTask {
+                    task_id: executed_id,
+                    kind: "web.read".into(),
+                    state: "running".into(),
+                    started_at: Some(now - chrono::Duration::seconds(2)),
+                    created_at: (now - chrono::Duration::seconds(2)).to_rfc3339(),
+                    title: None,
+                    background: false,
+                    abort_requested: false,
+                    waiting_on_count: 0,
+                    sleeping_until: None,
+                    facts: shenko_store::runtime_hygiene::TaskFacts {
+                        operation: Some(serde_json::json!({
+                            "operation_id": EntityId::new(),
+                            "state": "resolved",
+                            "effect": "complete",
+                            "outcome": "succeeded",
+                            "logical_key": "web.read/run"
+                        })),
+                        ..Default::default()
+                    },
+                },
+                shenko_store::ActiveBackgroundTask {
+                    task_id: conflicted_id,
+                    kind: "github.read".into(),
+                    state: "running".into(),
+                    started_at: Some(now - chrono::Duration::seconds(4)),
+                    created_at: (now - chrono::Duration::seconds(4)).to_rfc3339(),
+                    title: None,
+                    background: false,
+                    abort_requested: false,
+                    waiting_on_count: 0,
+                    sleeping_until: None,
+                    facts: shenko_store::runtime_hygiene::TaskFacts {
+                        operation: Some(serde_json::json!({
+                            "operation_id": EntityId::new(),
+                            "state": "resolved",
+                            "effect": "complete",
+                            "outcome": "succeeded",
+                            "outcome_conflict": true,
+                            "logical_key": "github.read/run"
+                        })),
+                        ..Default::default()
+                    },
+                },
+            ],
+            total_active_observed: 3,
+            scan_truncated: false,
+        };
+        let rendered = inflight_tasks_text(now, &summary, false).expect("rendered tasks");
+        assert!(
+            rendered.contains(&format!("task_id={failed_id} kind=bash state=failed")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("操作已失败、正待结算交回"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("task_id={executed_id} kind=web.read state=executed")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("操作已执行完、正待结算交回"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("task_id={conflicted_id} kind=github.read state=unknown")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("外部结果尚未确认"), "{rendered}");
+        assert!(!rendered.contains("state=running"), "{rendered}");
     }
 }

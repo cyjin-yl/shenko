@@ -112,14 +112,402 @@ fn conflict(reason: impl std::fmt::Display) -> ShenkoError {
     ShenkoError::conflict(format!("canonical native T2: {reason}"))
 }
 
-fn task_outcome(outcome: OperationOutcome) -> TaskOutcome {
+pub const LEGACY_NATIVE_FAILED_REASON: &str = "native operation failed; inspect sealed evidence";
+pub const MAX_NATIVE_FAILED_REASON_CHARS: usize = 300;
+const MAX_RAW_FAILURE_SUMMARY_BYTES: u64 = 512 * 1024;
+
+pub(crate) fn parse_bounded_raw_json(raw: &ObjectRef, bytes: &[u8]) -> Option<serde_json::Value> {
+    if raw.bytes > MAX_RAW_FAILURE_SUMMARY_BYTES
+        || !raw.media_type.eq_ignore_ascii_case("application/json")
+    {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
+fn redact_data_urls(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("data:") {
+        let candidate = &rest[pos..];
+        if let Some(b64) = candidate.find(";base64,")
+            && b64 <= 64
+            && !candidate[..b64].chars().any(char::is_whitespace)
+        {
+            if out.is_empty() {
+                out.reserve(text.len());
+            }
+            out.push_str(&rest[..pos]);
+            out.push_str("<binary omitted>");
+            let after = &candidate[b64 + ";base64,".len()..];
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-')))
+                .unwrap_or(after.len());
+            rest = &after[end..];
+        } else {
+            if !out.is_empty() {
+                out.push_str(&rest[..pos + 5]);
+            }
+            rest = &rest[pos + 5..];
+        }
+    }
+    if out.is_empty() {
+        return text.to_owned();
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_secret_tokens(text: &str) -> String {
+    let redacted = crate::raw_session::redact_journal_text(&redact_data_urls(text));
+    const PREFIXES: &[(&str, usize)] = &[
+        ("github_pat_", 16),
+        ("ghp_", 12),
+        ("gho_", 12),
+        ("ghu_", 12),
+        ("ghs_", 12),
+        ("ghr_", 12),
+        ("xoxb-", 12),
+        ("xoxp-", 12),
+        ("AIza", 16),
+        ("AKIA", 16),
+        ("sk-", 20),
+    ];
+    let mut out = String::with_capacity(redacted.len());
+    let mut i = 0;
+    let bytes = redacted.as_bytes();
+    while i < bytes.len() {
+        let rest = &redacted[i..];
+        let at_boundary = i == 0
+            || !redacted[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let matched = at_boundary.then(|| {
+            PREFIXES.iter().find_map(|&(prefix, min_len)| {
+                if !rest.starts_with(prefix) {
+                    return None;
+                }
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                    .unwrap_or(rest.len());
+                (end >= min_len).then_some(end)
+            })
+        }).flatten();
+        if let Some(len) = matched {
+            out.push_str("<redacted>");
+            i += len;
+        } else {
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn collapse_single_line(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    for ch in raw.chars() {
+        let ch = if ch == '\0' || ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if ch == ' ' {
+            if last_space || out.is_empty() {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        out.push(ch);
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn truncate_head_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn truncate_tail_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let skip = total.saturating_sub(keep);
+    let mut out = String::from("…");
+    out.extend(text.chars().skip(skip));
+    out
+}
+
+fn sanitize_head(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let collapsed = collapse_single_line(raw);
+    if collapsed.is_empty() {
+        return None;
+    }
+    let redacted = redact_secret_tokens(&collapsed);
+    let cleaned = collapse_single_line(&redacted);
+    (!cleaned.is_empty()).then(|| truncate_head_chars(&cleaned, max_chars))
+}
+
+fn sanitize_tail(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let lines: Vec<String> = raw
+        .lines()
+        .map(collapse_single_line)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join(" | ");
+    let redacted = redact_secret_tokens(&joined);
+    let cleaned = collapse_single_line(&redacted);
+    (!cleaned.is_empty()).then(|| truncate_tail_chars(&cleaned, max_chars))
+}
+
+fn short_json_token(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => sanitize_head(s, 48),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_native_failure_summary_depth(value: &serde_json::Value, depth: u8) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => {
+            if depth < 2
+                && s.trim_start().starts_with('{')
+                && let Ok(inner @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(s)
+                && let Some(summary) = extract_native_failure_summary_depth(&inner, depth + 1)
+            {
+                return Some(summary);
+            }
+            sanitize_head(s, MAX_NATIVE_FAILED_REASON_CHARS)
+        }
+        serde_json::Value::Object(map) => {
+            let mut text_was_json_object = false;
+            if depth < 2
+                && let Some(text) = map.get("text").and_then(serde_json::Value::as_str)
+                && text.trim_start().starts_with('{')
+                && let Ok(inner @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(text)
+            {
+                text_was_json_object = true;
+                if let Some(summary) = extract_native_failure_summary_depth(&inner, depth + 1) {
+                    return Some(summary);
+                }
+            }
+
+            let mut prefixes: Vec<String> = Vec::new();
+            if let Some(code) = map.get("exit_code").and_then(serde_json::Value::as_i64) {
+                prefixes.push(format!("exit_code={code}"));
+            }
+            if let Some(http) = map
+                .get("http_status")
+                .or_else(|| map.get("status_code"))
+                .and_then(serde_json::Value::as_u64)
+                .filter(|code| (100..=599).contains(code))
+            {
+                prefixes.push(format!("http={http}"));
+            }
+            if let Some(code) = map
+                .get("error_code")
+                .or_else(|| map.get("code"))
+                .or_else(|| map.get("error").and_then(serde_json::Value::as_object).and_then(|err| err.get("code")))
+                .and_then(short_json_token)
+            {
+                prefixes.push(format!("code={code}"));
+            }
+            if let Some(status) = map
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && !matches!(
+                            s.to_ascii_lowercase().as_str(),
+                            "error" | "failed" | "fail" | "ok" | "unknown"
+                        )
+                })
+                .and_then(|s| sanitize_head(s, 48))
+            {
+                prefixes.push(format!("status={status}"));
+            }
+
+            let error_msg = match map.get("error") {
+                Some(serde_json::Value::String(s)) => Some(s.as_str()),
+                Some(serde_json::Value::Object(err)) => ["message", "reason", "detail", "error"]
+                    .iter()
+                    .find_map(|key| err.get(*key).and_then(serde_json::Value::as_str)),
+                _ => None,
+            };
+            let primary_raw = error_msg
+                .or_else(|| map.get("reason").and_then(serde_json::Value::as_str))
+                .or_else(|| map.get("message").and_then(serde_json::Value::as_str))
+                .or_else(|| map.get("detail").and_then(serde_json::Value::as_str));
+
+            let stderr_raw = map
+                .get("stderr")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let text_raw = (!text_was_json_object)
+                .then(|| {
+                    map.get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .flatten();
+            let stdout_raw = map
+                .get("stdout")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+
+            let mut out = prefixes.join(", ");
+            let append_sep = |buf: &mut String, label: &str| {
+                if !buf.is_empty() {
+                    buf.push_str("; ");
+                }
+                buf.push_str(label);
+            };
+
+            let mut primary_clean: Option<String> = None;
+            if let Some(raw) = primary_raw {
+                let sep = if out.is_empty() { "" } else { "; " };
+                let reserve_for_stderr = if stderr_raw.is_some() { 100 } else { 0 };
+                let used = out.chars().count() + sep.chars().count();
+                let budget = MAX_NATIVE_FAILED_REASON_CHARS
+                    .saturating_sub(used + reserve_for_stderr)
+                    .max(48)
+                    .min(MAX_NATIVE_FAILED_REASON_CHARS.saturating_sub(used));
+                if let Some(clean) = sanitize_head(raw, budget) {
+                    out.push_str(sep);
+                    out.push_str(&clean);
+                    primary_clean = Some(clean);
+                }
+            }
+
+            let mut has_stderr = false;
+            if let Some(raw) = stderr_raw {
+                let sep = if out.is_empty() { "" } else { "; " };
+                let label = "stderr: ";
+                let used = out.chars().count() + sep.chars().count() + label.chars().count();
+                let budget = MAX_NATIVE_FAILED_REASON_CHARS.saturating_sub(used);
+                if budget >= 16
+                    && let Some(tail) = sanitize_tail(raw, budget)
+                    && primary_clean.as_deref().is_none_or(|p| !p.contains(&tail))
+                {
+                    append_sep(&mut out, label);
+                    out.push_str(&tail);
+                    has_stderr = true;
+                }
+            }
+
+            if primary_clean.is_none() && !has_stderr {
+                if let Some(raw) = text_raw {
+                    let sep = if out.is_empty() { "" } else { "; " };
+                    let budget = MAX_NATIVE_FAILED_REASON_CHARS
+                        .saturating_sub(out.chars().count() + sep.chars().count());
+                    if let Some(clean) = sanitize_head(raw, budget) {
+                        out.push_str(sep);
+                        out.push_str(&clean);
+                    }
+                } else if let Some(raw) = stdout_raw {
+                    let sep = if out.is_empty() { "" } else { "; " };
+                    let label = "stdout: ";
+                    let budget = MAX_NATIVE_FAILED_REASON_CHARS
+                        .saturating_sub(out.chars().count() + sep.chars().count() + label.chars().count());
+                    if budget >= 16
+                        && let Some(tail) = sanitize_tail(raw, budget)
+                    {
+                        append_sep(&mut out, label);
+                        out.push_str(&tail);
+                    }
+                }
+            }
+
+            let final_text = truncate_head_chars(&out, MAX_NATIVE_FAILED_REASON_CHARS);
+            (!final_text.trim().is_empty()).then_some(final_text)
+        }
+        _ => None,
+    }
+}
+
+pub fn extract_native_failure_summary(value: &serde_json::Value) -> Option<String> {
+    extract_native_failure_summary_depth(value, 0)
+}
+
+pub(crate) fn native_failed_reason(
+    normalized: Option<&serde_json::Value>,
+    raw_json: Option<&serde_json::Value>,
+) -> String {
+    normalized
+        .and_then(extract_native_failure_summary)
+        .or_else(|| raw_json.and_then(extract_native_failure_summary))
+        .unwrap_or_else(|| LEGACY_NATIVE_FAILED_REASON.to_owned())
+}
+
+pub(crate) fn native_task_outcome(
+    outcome: OperationOutcome,
+    normalized: Option<&serde_json::Value>,
+    raw_json: Option<&serde_json::Value>,
+) -> TaskOutcome {
     match outcome {
         OperationOutcome::Succeeded => TaskOutcome::Succeeded,
         OperationOutcome::Failed => TaskOutcome::Failed {
-            reason: "native operation failed; inspect sealed evidence".into(),
+            reason: native_failed_reason(normalized, raw_json),
         },
         OperationOutcome::Cancelled => TaskOutcome::Cancelled,
         OperationOutcome::Interrupted => TaskOutcome::Interrupted,
+    }
+}
+
+fn outcome_matches_plan(
+    operation_outcome: Option<OperationOutcome>,
+    completion_outcome: &TaskOutcome,
+    completion_result: Option<&serde_json::Value>,
+) -> bool {
+    match (operation_outcome, completion_outcome) {
+        (Some(OperationOutcome::Succeeded), TaskOutcome::Succeeded) => true,
+        (Some(OperationOutcome::Cancelled), TaskOutcome::Cancelled) => true,
+        (Some(OperationOutcome::Interrupted), TaskOutcome::Interrupted) => true,
+        (Some(OperationOutcome::Failed), TaskOutcome::Failed { reason }) => {
+            if reason == LEGACY_NATIVE_FAILED_REASON {
+                return true;
+            }
+            if let Some(normalized) = completion_result {
+                *reason == native_failed_reason(Some(normalized), None)
+            } else {
+                !reason.trim().is_empty() && reason.chars().count() <= MAX_NATIVE_FAILED_REASON_CHARS
+            }
+        }
+        _ => false,
     }
 }
 
@@ -185,7 +573,11 @@ impl NativeT2Plan {
             && (operation.state != OperationState::Resolved
                 || operation.outcome_conflict
                 || operation.effect_status == EffectStatus::Unknown
-                || operation.outcome.map(task_outcome).as_ref() != Some(&completion.outcome)
+                || !outcome_matches_plan(
+                    operation.outcome,
+                    &completion.outcome,
+                    completion.result.as_ref(),
+                )
                 || attempt.dispatch_stage != AttemptDispatchStage::Ended)
         {
             return Err(invalid("completion requires a conclusive original E1"));
@@ -755,6 +1147,21 @@ impl Store {
         if normalized != plan.completion.result {
             return Err(invalid("completion substituted the original E1 result"));
         }
+        if plan.operation.outcome == Some(OperationOutcome::Failed) {
+            let raw_json = normalized
+                .is_none()
+                .then(|| parse_bounded_raw_json(raw, &bytes))
+                .flatten();
+            let expected = native_failed_reason(normalized.as_ref(), raw_json.as_ref());
+            let matches_expected = matches!(
+                &plan.completion.outcome,
+                TaskOutcome::Failed { reason }
+                    if reason == &expected || reason == LEGACY_NATIVE_FAILED_REASON
+            );
+            if !matches_expected {
+                return Err(invalid("completion substituted the original E1 failure reason"));
+            }
+        }
         Ok(())
     }
 
@@ -1118,5 +1525,430 @@ impl Store {
     ) -> Result<Option<TaskResult>, ShenkoError> {
         let authority = self.reserve_recovered_admission(grant.clone(), Vec::new(), Vec::new())?;
         self.apply_native_transition(reference, &authority, NativeApplyMode::Learned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shenko_types::{
+        evidence::{DecodeStatus, ObservationLevel},
+        ids::{BranchId, ControllerEpoch, LedgerSeq, RuntimeGeneration, TaskRevision},
+        object::{ArtifactRef, SchemaRef, VersionRef},
+        operation::{AuthorityRef, OperationContractRef},
+        store::WriteBatch,
+        subject::{GenesisRef, SubjectGenesis, SubjectStep, SubjectStepState},
+        task::{DispatchEligibility, ImplementationRef},
+    };
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_store() -> (TempDir, Store, SubjectBranchHead) {
+        let root = std::env::temp_dir().join(format!("shenko-native-t2-{}", EntityId::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(root.join("store.db"), root.join("cas")).unwrap();
+        let agent = EntityId::new();
+        let ledger_id = store.ledger.ledger_id();
+        let precommit = CommitRef::new(ledger_id, LedgerSeq::ZERO);
+        let obj = store
+            .cas
+            .seal_object(b"seed", "text/plain", "test", "raw", 1)
+            .unwrap()
+            .object;
+        let first_id = EntityId::new();
+        let genesis = SubjectGenesis {
+            genesis_id: EntityId::new(),
+            subject_id: agent,
+            bootstrap_id: EntityId::new(),
+            launch_id: EntityId::new(),
+            seed_manifest_ref: obj.clone(),
+            initial_profile_ref: obj.clone(),
+            home_manifest_ref: obj.clone(),
+            bootstrap_event_ref: obj.clone(),
+            created_commit: precommit,
+        };
+        let head = SubjectBranchHead {
+            branch_origin: None,
+            agent_id: agent,
+            branch_id: BranchId::new(),
+            subject_root_task_id: EntityId::new(),
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration("fixture-gen".into()),
+            genesis_ref: GenesisRef {
+                ledger_id,
+                genesis_id: genesis.genesis_id,
+            },
+            committed_step_no: 0,
+            committed_step_id: None,
+            committed_at: precommit,
+            next_step_id: first_id,
+            mode: SubjectMode::Active,
+            mode_reason_ref: None,
+            record_revision: RecordRevision(0),
+        };
+        let first = SubjectStep {
+            step_id: first_id,
+            branch_id: head.branch_id.clone(),
+            step_no: 1,
+            expected_parent_commit: precommit,
+            controller_epoch: head.controller_epoch,
+            software_generation: head.software_generation.clone(),
+            state: SubjectStepState::Planned,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        };
+        let root_task = TaskRecord::subject_root(head.subject_root_task_id, agent, obj, precommit);
+        store
+            .initialize_genesis(&genesis, &head, &first, &root_task)
+            .unwrap();
+        store.start_subject_dispatcher().unwrap();
+        (TempDir(root), store, head)
+    }
+
+    #[test]
+    fn failed_reason_extraction_covers_bash_plugins_bounds_redaction_and_fallback() {
+        // 1. Bash non-zero exit with long multi-line CJK + ASCII stderr keeps exit_code and stderr tail.
+        let long_prefix = "日志前缀测试".repeat(80);
+        let bash_payload = serde_json::json!({
+            "exit_code": 2,
+            "stdout": "",
+            "stderr": format!("{long_prefix}\nTraceback line 1\nPermissionError: cannot write /work/out.txt")
+        });
+        let bash_reason = extract_native_failure_summary(&bash_payload).expect("bash summary");
+        assert!(bash_reason.contains("exit_code=2"), "{bash_reason}");
+        assert!(
+            bash_reason.contains("PermissionError: cannot write /work/out.txt"),
+            "stderr tail must survive truncation: {bash_reason}"
+        );
+        assert!(
+            bash_reason.chars().count() <= MAX_NATIVE_FAILED_REASON_CHARS,
+            "must stay within {} chars: len={}",
+            MAX_NATIVE_FAILED_REASON_CHARS,
+            bash_reason.chars().count()
+        );
+
+        // 2. MCP plugin wrapper (e.g. web.read / github.read) unwraps nested JSON text cleanly.
+        let web_read_payload = serde_json::json!({
+            "status": "error",
+            "text": "{\"error\":\"the site answered HTTP 404\",\"http_status\":404}"
+        });
+        let web_reason = extract_native_failure_summary(&web_read_payload).expect("web.read summary");
+        assert!(web_reason.contains("http=404"), "{web_reason}");
+        assert!(web_reason.contains("the site answered HTTP 404"), "{web_reason}");
+
+        let gh_payload = serde_json::json!({
+            "status": "error",
+            "text": "{\"exit_code\":1,\"stderr\":\"gh: Not Found (HTTP 404)\",\"stdout\":\"\"}"
+        });
+        let gh_reason = extract_native_failure_summary(&gh_payload).expect("github.read summary");
+        assert!(gh_reason.contains("exit_code=1"), "{gh_reason}");
+        assert!(gh_reason.contains("HTTP 404"), "{gh_reason}");
+
+        // 3. Credentials & base64 binary blobs are redacted before entering reason.
+        let secret_payload = serde_json::json!({
+            "error": "Authorization: Bearer secret_token_value, token ghp_abcdefghijklmnopqrstuvwxyz123456, image data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
+        });
+        let redacted = extract_native_failure_summary(&secret_payload).expect("redacted summary");
+        assert!(!redacted.contains("secret_token_value"), "{redacted}");
+        assert!(!redacted.contains("ghp_abcdef"), "{redacted}");
+        assert!(!redacted.contains("iVBORw0KGgo"), "{redacted}");
+        assert!(redacted.contains("<redacted>"), "{redacted}");
+        assert!(redacted.contains("<binary omitted>"), "{redacted}");
+
+        // 4. Unreadable / empty payloads fall back cleanly to LEGACY_NATIVE_FAILED_REASON.
+        assert_eq!(
+            native_failed_reason(Some(&serde_json::json!({})), None),
+            LEGACY_NATIVE_FAILED_REASON
+        );
+        assert_eq!(
+            native_failed_reason(Some(&serde_json::json!({"status": "error", "text": "{}"})), None),
+            LEGACY_NATIVE_FAILED_REASON
+        );
+        assert_eq!(native_failed_reason(None, None), LEGACY_NATIVE_FAILED_REASON);
+    }
+
+    #[test]
+    fn complete_native_task_populates_bounded_failure_reason_and_keeps_legacy_replay_compat() {
+        let (_dir, store, head) = test_store();
+        let commit = CommitRef::new(store.ledger.ledger_id(), LedgerSeq::ZERO);
+
+        let run_case = |kind: &str, normalized_json: Option<serde_json::Value>, raw_bytes: &[u8], raw_media: &str| {
+            let input_ref = store
+                .cas
+                .seal_object(b"{\"cmd\":\"test\"}", "application/json", "test", "input", 1)
+                .unwrap()
+                .object;
+            let task = TaskRecord {
+                record_schema_version: 1,
+                task_id: EntityId::new(),
+                task_revision: TaskRevision(1),
+                record_revision: RecordRevision(1),
+                agent_id: head.agent_id,
+                conversation_id: head.agent_id,
+                owner: TaskOwner::Conversation { id: head.agent_id },
+                background: false,
+                kind: kind.into(),
+                definition_version: 1,
+                implementation_ref: ImplementationRef {
+                    plugin_id: head.agent_id,
+                    artifact_digest: input_ref.digest.clone(),
+                    registry_revision: 1,
+                },
+                input_ref: input_ref.clone(),
+                state: TaskState::Pending { checkpoint_ref: None },
+                abort_request: None,
+                memos: serde_json::Map::from_iter([
+                    (crate::child::NATIVE_CHILD.into(), serde_json::json!(true)),
+                    (crate::child::NATIVE_INPUT.into(), serde_json::json!("object")),
+                ]),
+                residual_case_ids: vec![],
+                created_by_step_id: None,
+                dispatch_eligibility: DispatchEligibility::Ready,
+                no_progress_crashes: 0,
+                first_run_at: None,
+                terminal_at: None,
+                created_commit: commit,
+                updated_commit: commit,
+            };
+            let mut batch = WriteBatch::new();
+            batch.task_upserts.push(task.clone());
+            store.commit(batch).unwrap();
+            let claim = store
+                .claim_native_task(task.task_id, task.implementation_ref.clone(), false)
+                .unwrap()
+                .expect("claim");
+            let version_ref = VersionRef {
+                artifact: ArtifactRef {
+                    digest: input_ref.digest.clone(),
+                    locator: "cas://fixture".into(),
+                },
+                symbol: kind.into(),
+                schema: SchemaRef {
+                    name: kind.into(),
+                    major: 1,
+                    digest: input_ref.digest.clone(),
+                },
+            };
+            let mut op = OperationRecord {
+                record_schema_version: 1,
+                operation_id: claim.operation_id,
+                record_revision: RecordRevision(0),
+                task_id: claim.task.task_id,
+                logical_key: format!("{kind}/case"),
+                operation_name: kind.into(),
+                input_schema_version: 1,
+                output_schema_version: 1,
+                final_input_ref: input_ref.clone(),
+                input_digest: input_ref.digest.clone(),
+                contract_ref: OperationContractRef {
+                    plugin_id: head.agent_id,
+                    artifact_digest: input_ref.digest.clone(),
+                    contract_digest: input_ref.digest.clone(),
+                    receipt_reader_ref: version_ref.clone(),
+                },
+                resource_bindings_ref: input_ref.clone(),
+                authority_ref: AuthorityRef {
+                    delegation_id: claim.task.task_id,
+                    delegation_revision: RecordRevision(1),
+                    decision_ref: EntityId::new(),
+                },
+                acceptance_predicate_ref: input_ref.clone(),
+                retry_contract_ref: input_ref.clone(),
+                checkpoint_scope_ref: None,
+                state: OperationState::InFlight,
+                outcome: None,
+                outcome_conflict: false,
+                effect_status: EffectStatus::Unknown,
+                retry_of: None,
+                compensates: None,
+                possible_duplicate_of: vec![],
+                prepared_commit: commit,
+                evidence_through: None,
+            };
+            let mut attempt = AttemptRecord {
+                record_schema_version: 1,
+                attempt_id: EntityId::new(),
+                operation_id: claim.operation_id,
+                attempt_no: 1,
+                invocation_id: claim.invocation.invocation_id,
+                worker_id: claim.invocation.worker_id,
+                node_id: claim.invocation.node_id,
+                epoch: claim.invocation.epoch,
+                implementation_ref: version_ref,
+                dispatch_stage: AttemptDispatchStage::Armed,
+                armed_commit: commit,
+                provider_handle: None,
+                provider_idempotency: None,
+                transport_ref: None,
+                started_at: Some(chrono::Utc::now()),
+                last_observed_at: Some(chrono::Utc::now()),
+                final_receipt_id: None,
+            };
+            assert!(store.arm_external_operation(&claim.invocation, &mut op, &mut attempt).unwrap().is_none());
+            let raw_ref = store
+                .cas
+                .seal_object(raw_bytes, raw_media, "test", "raw-evidence", 1)
+                .unwrap()
+                .object;
+            let normalized_ref = normalized_json.as_ref().map(|val| {
+                store
+                    .cas
+                    .seal_object(&serde_json::to_vec(val).unwrap(), "application/json", "test", "norm", 1)
+                    .unwrap()
+                    .object
+            });
+            let receipt = EvidenceReceipt {
+                record_schema_version: 1,
+                receipt_id: EntityId::new(),
+                operation_id: Some(op.operation_id),
+                attempt_id: Some(attempt.attempt_id),
+                source_id: kind.into(),
+                source_instance_id: "fixture".into(),
+                source_event_key: None,
+                producer_epoch: None,
+                producer_schema_version: Some("1".into()),
+                raw_ref: raw_ref.clone(),
+                decoder_ref: None,
+                decode_status: DecodeStatus::Decoded,
+                observation_level: Some(ObservationLevel::RemoteCompleted),
+                normalized_ref,
+                observed_at: Some(chrono::Utc::now()),
+                received_commit: attempt.armed_commit,
+            };
+            let resolved_op = store
+                .record_external_evidence(
+                    op.operation_id,
+                    attempt.attempt_id,
+                    receipt.clone(),
+                    Some(OperationOutcome::Failed),
+                    EffectStatus::None,
+                )
+                .unwrap();
+            let running_task = store.external_task(claim.task.task_id).unwrap();
+            let ended_attempt = store.external_operation_attempt(op.operation_id).unwrap();
+            let stored_receipt = store.external_evidence(receipt.receipt_id).unwrap();
+            let settled = store
+                .complete_native_task(&claim, &resolved_op)
+                .unwrap()
+                .expect("task result");
+            (claim, running_task, resolved_op, ended_attempt, stored_receipt, raw_ref, settled)
+        };
+
+        // Case A: bash failure populates exit_code + stderr tail while preserving full raw CAS evidence.
+        let full_raw = format!("{{\"exit_code\":127,\"stderr\":\"{}\\nsh: missing_bin: not found\"}}", "x".repeat(600));
+        let norm_bash = serde_json::from_str::<serde_json::Value>(&full_raw).unwrap();
+        let (claim, running_task, resolved_op, ended_attempt, receipt, raw_ref, bash_res) =
+            run_case("bash", Some(norm_bash.clone()), full_raw.as_bytes(), "application/json");
+        match &bash_res.outcome {
+            TaskOutcome::Failed { reason } => {
+                assert!(reason.contains("exit_code=127"), "{reason}");
+                assert!(reason.contains("sh: missing_bin: not found"), "{reason}");
+                assert!(reason.chars().count() <= MAX_NATIVE_FAILED_REASON_CHARS);
+            }
+            other => panic!("expected Failed outcome, got {other:?}"),
+        }
+        assert_eq!(bash_res.evidence_ref, raw_ref);
+        assert_eq!(store.cas.read_object(&bash_res.evidence_ref.digest).unwrap(), full_raw.as_bytes());
+
+        // Legacy persisted NativeT2Plan with LEGACY_NATIVE_FAILED_REASON must still validate cleanly,
+        // while a tampered arbitrary reason must be rejected.
+        let legacy_plan = NativeT2Plan {
+            phase: NativeT2Phase::Complete { invocation: claim.invocation.clone() },
+            task: running_task.clone(),
+            completion: CompletionMemo {
+                operation_id: resolved_op.operation_id,
+                receipt_id: receipt.receipt_id,
+                invocation_id: ended_attempt.invocation_id,
+                outcome: TaskOutcome::Failed {
+                    reason: LEGACY_NATIVE_FAILED_REASON.into(),
+                },
+                result: Some(norm_bash.clone()),
+                evidence_ref: raw_ref.clone(),
+            },
+            operation: resolved_op.clone(),
+            attempt: ended_attempt.clone(),
+            evidence: receipt.clone(),
+        };
+        legacy_plan.validate(&head).expect("legacy failed reason remains replay-compatible");
+        store.verify_native_evidence(&legacy_plan).expect("legacy failed reason passes evidence check");
+
+        let mut tampered_plan = legacy_plan.clone();
+        tampered_plan.completion.outcome = TaskOutcome::Failed {
+            reason: "forged reason not present in E1".into(),
+        };
+        assert!(tampered_plan.validate(&head).is_err(), "tampered reason must fail plan validation");
+        assert!(store.verify_native_evidence(&tampered_plan).is_err(), "tampered reason must fail evidence check");
+
+        // Case B: binary/unreadable failure with no normalized JSON falls back safely to LEGACY_NATIVE_FAILED_REASON.
+        let (_, _, _, _, _, _, fallback_res) =
+            run_case("opaque.tool", None, &[0xff, 0x00, 0xfe, 0x01], "application/octet-stream");
+        assert_eq!(
+            fallback_res.outcome,
+            TaskOutcome::Failed {
+                reason: LEGACY_NATIVE_FAILED_REASON.into(),
+            }
+        );
+
+        // Case C: `normalized_ref = None` with valid `application/json` `raw_ref` extracts
+        // the bounded failure summary consistently across `complete_native_task`,
+        // `NativeT2Plan::validate`, and `verify_native_evidence`.
+        let raw_json_bytes = br#"{"http_status":503,"error":"upstream gateway timeout"}"#;
+        let (raw_claim, raw_running, raw_op, raw_attempt, raw_receipt, raw_obj_ref, raw_res) =
+            run_case("web.read", None, raw_json_bytes, "application/json");
+        match &raw_res.outcome {
+            TaskOutcome::Failed { reason } => {
+                assert!(reason.contains("http=503"), "{reason}");
+                assert!(reason.contains("upstream gateway timeout"), "{reason}");
+                assert!(reason.chars().count() <= MAX_NATIVE_FAILED_REASON_CHARS);
+            }
+            other => panic!("expected Failed outcome from raw JSON, got {other:?}"),
+        }
+        let raw_plan = NativeT2Plan {
+            phase: NativeT2Phase::Complete { invocation: raw_claim.invocation.clone() },
+            task: raw_running.clone(),
+            completion: CompletionMemo {
+                operation_id: raw_op.operation_id,
+                receipt_id: raw_receipt.receipt_id,
+                invocation_id: raw_attempt.invocation_id,
+                outcome: raw_res.outcome.clone(),
+                result: None,
+                evidence_ref: raw_obj_ref.clone(),
+            },
+            operation: raw_op.clone(),
+            attempt: raw_attempt.clone(),
+            evidence: raw_receipt.clone(),
+        };
+        raw_plan.validate(&head).expect("raw JSON failure reason validates in plan");
+        store.verify_native_evidence(&raw_plan).expect("raw JSON failure reason matches E1");
+
+        let mut raw_legacy_plan = raw_plan.clone();
+        raw_legacy_plan.completion.outcome = TaskOutcome::Failed {
+            reason: LEGACY_NATIVE_FAILED_REASON.into(),
+        };
+        raw_legacy_plan.validate(&head).expect("legacy fallback remains valid for normalized=None");
+        store.verify_native_evidence(&raw_legacy_plan).expect("legacy fallback passes evidence check");
+
+        let mut raw_tampered_plan = raw_plan;
+        raw_tampered_plan.completion.outcome = TaskOutcome::Failed {
+            reason: "forged raw failure reason".into(),
+        };
+        assert!(
+            store.verify_native_evidence(&raw_tampered_plan).is_err(),
+            "tampered reason must fail raw E1 verification when normalized_ref is None"
+        );
     }
 }
