@@ -383,7 +383,7 @@ pub fn notebook_section_sizes(text: &str) -> Vec<NoteSectionSize> {
             percent: note_usage_percent(bytes),
         });
     }
-    out.sort_by(|left, right| right.bytes.cmp(&left.bytes));
+    out.sort_by_key(|entry| std::cmp::Reverse(entry.bytes));
     out
 }
 
