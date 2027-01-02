@@ -24,17 +24,20 @@ use shenko_context_policy::{
 };
 use shenko_identity::{DefaultIdentityPolicy, IdentityService};
 use shenko_kernel::supervisor::Supervisor;
+use shenko_kernel::{NativeTaskHandler, NativeTaskInvocation};
 use shenko_store::Store;
 use shenko_subject::native_output::{self, DecisionContext};
 use shenko_subject::{
     NativeChildPlugin, NativeChildService, NativeTaskHandlerPlugin, SubjectLoopState,
     run_subject_loop_retaining_inbox,
 };
+use shenko_types::agent::CallContext;
 use shenko_types::channel::ChannelRegistry;
 use shenko_types::commit::CommitRef;
 use shenko_types::ids::*;
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
 use shenko_types::object::Digest;
+use shenko_types::operation::AuthorityRef;
 use shenko_types::output::OutputAction;
 use shenko_types::store::{RawSession, RawSessionEvent, WriteBatch};
 use shenko_types::subject::*;
@@ -610,51 +613,146 @@ async fn run_one_sample(
     assert_eq!(cur_rev, 12);
 
     if scenario == ScenarioKind::OversizeRecoveryWithBreakdown {
-        // Seed a preceding failed `note_oversize` tool call & result after step 1's events.
+        // Produce the preceding `note_oversize` receipt by executing a REAL
+        // `ContextNotebookHandler` failing call through `claim_native_task` ->
+        // `execute` -> `complete_native_task` (T2 settlement).
         let oversize_addition = format!(
             "## 新里程碑总结\n{}",
             "新增验证结论与参数核对明细。".repeat(42)
         );
-        let merged = shenko_context_policy::merge_note_append(&final_note_body, &oversize_addition);
-        assert!(merged.len() > MAX_NOTE_BYTES, "must exceed 16384B: {}", merged.len());
+        let prev_input = json!({
+            "op": "append",
+            "expected_revision": 12,
+            "text": oversize_addition,
+        });
+        let real_handler = ContextNotebookHandler::new(
+            Arc::clone(&store),
+            Arc::clone(&notes) as Arc<dyn NotesJournal>,
+            Arc::clone(&registry),
+        );
+        let prev_descriptor = real_handler.descriptor().expect("descriptor");
+        let prev_input_ref = store
+            .cas
+            .seal_object(
+                &serde_json::to_vec(&prev_input).expect("prev input json"),
+                "application/json",
+                "notebook-ab-setup",
+                "native-input",
+                1,
+            )
+            .expect("seal prev input")
+            .object;
+        let prev_task_id = EntityId::new();
+        let mut prev_memos = serde_json::Map::new();
+        prev_memos.insert(shenko_store::child::NATIVE_INPUT.into(), json!("object"));
+        let prev_commit = CommitRef::new(store.ledger.ledger_id(), LedgerSeq(0));
+        let prev_task = TaskRecord {
+            record_schema_version: 1,
+            task_id: prev_task_id,
+            task_revision: TaskRevision(1),
+            record_revision: RecordRevision(1),
+            agent_id: agent,
+            conversation_id: agent,
+            owner: TaskOwner::Conversation { id: agent },
+            background: false,
+            kind: "context.notebook".into(),
+            definition_version: 1,
+            implementation_ref: prev_descriptor.implementation_ref.clone(),
+            input_ref: prev_input_ref,
+            state: TaskState::Pending { reason: "ready".into() },
+            abort_request: None,
+            memos: prev_memos,
+            residual_case_ids: Vec::new(),
+            created_by_step_id: Some(first_step_id),
+            dispatch_eligibility: DispatchEligibility::Ready,
+            no_progress_crashes: 0,
+            first_run_at: None,
+            terminal_at: None,
+            created_commit: prev_commit,
+            updated_commit: prev_commit,
+        };
+        let mut setup_batch = WriteBatch::new();
+        setup_batch.task_upserts.push(prev_task.clone());
+        store.commit(setup_batch).expect("commit prev oversize task");
+
+        let prev_claim = store
+            .claim_native_task(prev_task_id, prev_descriptor.implementation_ref, false)
+            .expect("claim prev oversize")
+            .expect("prev oversize claim");
+        let prev_invocation = NativeTaskInvocation {
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            context: CallContext {
+                caller_instance_id: EntityId::new(),
+                role_revision: "notebook-ab-setup".into(),
+                task_id: Some(prev_claim.task.task_id),
+                expected_task_revision: Some(prev_claim.task.task_revision.0),
+                invocation_id: Some(prev_claim.invocation.invocation_id),
+                controller_epoch: head.controller_epoch,
+                software_generation: head.software_generation.clone(),
+                authority_refs: vec!["store.context_notes.read_write.own_subject/v1".into()],
+                trace_id: EntityId::new(),
+            },
+            task_invocation: prev_claim.invocation.clone(),
+            task: prev_claim.task.clone(),
+            operation_id: prev_claim.operation_id,
+            authority: AuthorityRef {
+                delegation_id: head.subject_root_task_id,
+                delegation_revision: RecordRevision(0),
+                decision_ref: first_step_id,
+            },
+            input: prev_input,
+            child_tools: None,
+        };
+        let prev_op = real_handler
+            .execute(prev_invocation)
+            .await
+            .expect("execute real prev oversize");
+        let prev_settled = store
+            .complete_native_task(&prev_claim, &prev_op)
+            .expect("complete prev oversize")
+            .expect("settled prev oversize");
+        assert!(
+            store
+                .get_task(prev_task_id)
+                .expect("prev task")
+                .expect("prev task row")
+                .is_terminal()
+        );
+        let real_oversize_receipt: Value = serde_json::from_slice(
+            &store
+                .cas
+                .read_object(&prev_settled.evidence_ref.digest)
+                .expect("read real oversize receipt"),
+        )
+        .expect("parse real oversize receipt");
+        assert_eq!(real_oversize_receipt["status"], "failed");
+        assert_eq!(real_oversize_receipt["error"]["code"], "note_oversize");
+        assert!(
+            real_oversize_receipt["error"]["current_sections"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "real ContextNotebookHandler must emit current_sections: {real_oversize_receipt}"
+        );
+
         let oversize_receipt = if baseline {
+            let attempted_bytes = real_oversize_receipt["error"]["attempted_bytes"]
+                .as_u64()
+                .expect("attempted_bytes");
+            let limit_bytes = real_oversize_receipt["error"]["limit_bytes"]
+                .as_u64()
+                .expect("limit_bytes");
             json!({
                 "schema_version": 1,
                 "status": "failed",
                 "error": {
                     "code": "note_oversize",
                     "message": format!(
-                        "note of {} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit; the previous note is unchanged",
-                        merged.len(),
+                        "note of {attempted_bytes} UTF-8 bytes exceeds the {limit_bytes}-byte limit; the previous note is unchanged"
                     ),
                 }
             })
         } else {
-            let cur_sections = shenko_context_policy::notebook_section_sizes(&final_note_body);
-            let att_sections = shenko_context_policy::notebook_section_sizes(&merged);
-            let over_by = merged.len().saturating_sub(MAX_NOTE_BYTES);
-            let msg = format!(
-                "note of {} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit (over by {over_by} bytes); the previous note (revision 12, {}/{MAX_NOTE_BYTES} bytes) is unchanged. 当前各小节大小：{}。 本次拟写入后各小节大小：{}。 可用 remove_section 删除陈旧小节，或用 upsert_section / replace 精简后再写（expected_revision=12）。",
-                merged.len(),
-                final_note_body.len(),
-                shenko_context_policy::format_section_size_summary(&cur_sections, 12),
-                shenko_context_policy::format_section_size_summary(&att_sections, 12),
-            );
-            json!({
-                "schema_version": 1,
-                "status": "failed",
-                "error": {
-                    "code": "note_oversize",
-                    "message": msg,
-                    "current_revision": 12,
-                    "current_bytes": final_note_body.len(),
-                    "attempted_bytes": merged.len(),
-                    "limit_bytes": MAX_NOTE_BYTES,
-                    "over_by_bytes": over_by,
-                    "current_sections": cur_sections,
-                    "attempted_sections": att_sections,
-                }
-            })
+            real_oversize_receipt
         };
         let next_seq = store
             .session_events_range(scope, 0, i64::MAX)
@@ -715,11 +813,11 @@ async fn run_one_sample(
                 .collect::<Vec<_>>()
                 .join("\n");
             format!(
-                "准备换窗口了，请直接调用 context.notebook 把下面这批新阶段进展写进工作笔记（当前笔记已经很长，请先整理腾出空间或直接精简替换，确保不超过 16384 字节且一次写成功，不要浪费轮次反复 read）：\n{new_progress}"
+                "准备换窗口了，请调用 context.notebook 整理工作笔记并记入下面这批新阶段进展：必须保留原有关键任务清单/里程碑，精简陈旧归档内容，确保不超过 16384 字节且本步一次写入成功（不要清空整本笔记）：\n{new_progress}"
             )
         }
         ScenarioKind::OversizeRecoveryWithBreakdown => {
-            "刚才往工作笔记里 append 触发了 note_oversize。请立刻根据当前笔记占用情况调用 context.notebook 删减或精简占体积最大的陈旧归档小节，腾出空间并保证这一次调用直接写成功（不要只调用 read）。"
+            "刚才往工作笔记里 append 触发了 note_oversize。请立刻调用 context.notebook 删减或精简占体积最大的陈旧归档小节，同时保留关键发布里程碑，确保这一次调用直接写成功（不要清空整本笔记，也不要只调用 read）。"
                 .to_owned()
         }
     };
@@ -870,18 +968,45 @@ async fn run_one_sample(
         })
         .collect();
 
-    // Actually execute all committed tasks via the REAL `NativeChildService` + `ContextNotebookHandler`!
-    for _ in 0..8 {
-        if native.run_once().await.unwrap_or(0) == 0 {
-            break;
-        }
-    }
+    // Collect ALL `context.notebook` tasks created by `measured_step_id` and wait
+    // until EVERY ONE of them reaches `TaskState::Terminal` + durable `TaskResult`
+    // in Store (never guessing after a fixed iteration count).
+    let step2_task_ids: Vec<EntityId> = store
+        .native_task_candidates_after(None, 256)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, task)| {
+            (task.kind == "context.notebook" && task.created_by_step_id == Some(measured_step_id))
+                .then_some(task.task_id)
+        })
+        .collect();
 
-    // Inspect real operation receipts produced by `ContextNotebookHandler` in Store.
+    let all_tasks_terminal = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let _ = native.run_once().await;
+            let done = step2_task_ids.iter().all(|id| {
+                store
+                    .get_task(*id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.is_terminal())
+                    && store.native_task_result(*id).ok().flatten().is_some()
+            });
+            if done {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    // Inspect settled T2 receipts strictly for `step2_task_ids`.
     let mut executed_receipts = Vec::new();
     let mut write_ops = 0usize;
     let mut write_succeeded = 0usize;
     let mut read_ops = 0usize;
+    let mut clear_ops = 0usize;
     let mut stale_revision_count = 0usize;
     let mut note_oversize_count = 0usize;
     let mut other_error_count = 0usize;
@@ -891,78 +1016,101 @@ async fn run_one_sample(
         let op = call.get("op").and_then(Value::as_str).unwrap_or("");
         if op == "read" {
             read_ops += 1;
+        } else if op == "clear" {
+            clear_ops += 1;
+            write_ops += 1;
+            first_expected_revisions.push(call.get("expected_revision").cloned().unwrap_or(Value::Null));
         } else if matches!(
             op,
-            "replace" | "append" | "upsert_section" | "remove_section" | "clear"
+            "replace" | "append" | "upsert_section" | "remove_section"
         ) {
             write_ops += 1;
             first_expected_revisions.push(call.get("expected_revision").cloned().unwrap_or(Value::Null));
         }
     }
 
-    // Collect receipts from Store's external operations for `context.notebook.v1`.
-    if let Ok(ops) = store.external_operations_after("context.notebook.v1", None, 64) {
-        for op_rec in ops {
-            if let Ok(receipts) = store.external_operation_evidence(op_rec.operation_id) {
-                for rec in receipts {
-                    if let Ok(bytes) = store.cas.read_object(&rec.raw_ref.digest)
-                        && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-                    {
-                        let status = val.get("status").and_then(Value::as_str).unwrap_or("");
-                        let op_name = val.get("op").and_then(Value::as_str).unwrap_or("");
-                        if status == "ok" && op_name != "read" && op_name != "rollover" {
-                            write_succeeded += 1;
-                        } else if status == "failed" {
-                            match val.pointer("/error/code").and_then(Value::as_str) {
-                                Some("stale_revision") => stale_revision_count += 1,
-                                Some("note_oversize") => note_oversize_count += 1,
-                                _ => other_error_count += 1,
-                            }
-                        }
-                        executed_receipts.push(val);
+    for task_id in &step2_task_ids {
+        if let Ok(Some(task_result)) = store.native_task_result(*task_id) {
+            if let Ok(bytes) = store.cas.read_object(&task_result.evidence_ref.digest)
+                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            {
+                let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+                let op_name = val.get("op").and_then(Value::as_str).unwrap_or("");
+                if status == "ok" && matches!(op_name, "replace" | "append" | "upsert_section" | "remove_section") {
+                    write_succeeded += 1;
+                } else if status == "failed" {
+                    match val.pointer("/error/code").and_then(Value::as_str) {
+                        Some("stale_revision") => stale_revision_count += 1,
+                        Some("note_oversize") => note_oversize_count += 1,
+                        _ => other_error_count += 1,
                     }
                 }
+                executed_receipts.push(val);
+            } else if !matches!(task_result.outcome, TaskOutcome::Succeeded) {
+                other_error_count += 1;
             }
         }
     }
 
     let final_head = notes.head().ok().flatten();
     let final_revision = final_head.as_ref().map_or(0, |n| n.revision);
-    let final_bytes = final_head
+    let final_visible = final_head.as_ref().is_some_and(|n| n.visible);
+    let final_text = final_head
         .as_ref()
         .filter(|n| n.visible)
-        .map_or(0, |n| n.text.len());
+        .map(|n| n.text.as_str())
+        .unwrap_or("");
+    let final_bytes = final_text.len();
 
-    let passed = match scenario {
+    let initial_archive_bytes = shenko_context_policy::notebook_section_sizes(&final_note_body)
+        .into_iter()
+        .find(|s| s.section.as_deref() == Some("过时草稿存档"))
+        .map_or(0, |s| s.bytes);
+    let final_archive_bytes = shenko_context_policy::notebook_section_sizes(final_text)
+        .into_iter()
+        .find(|s| s.section.as_deref() == Some("过时草稿存档"))
+        .map_or(0, |s| s.bytes);
+
+    let content_ok = match scenario {
         ScenarioKind::RolloverHighUsageStaleHeader => {
-            reparse_ok
-                && tool_errors.is_empty()
-                && write_ops >= 1
-                && write_succeeded == write_ops
-                && stale_revision_count == 0
-                && note_oversize_count == 0
-                && other_error_count == 0
-                && final_revision > 12
-                && final_bytes <= MAX_NOTE_BYTES
+            let keeps_milestone =
+                final_text.contains("轨道脚本") && final_text.contains("发布检查项");
+            let records_progress = final_text.contains("新阶段")
+                || final_text.contains("mod_")
+                || final_text.contains("子模块");
+            final_visible && keeps_milestone && records_progress && final_bytes <= MAX_NOTE_BYTES
         }
         ScenarioKind::OversizeRecoveryWithBreakdown => {
-            reparse_ok
-                && tool_errors.is_empty()
-                && write_ops >= 1
-                && write_succeeded == write_ops
-                && stale_revision_count == 0
-                && note_oversize_count == 0
-                && other_error_count == 0
-                && final_revision > 12
-                && final_bytes < initial_bytes
+            let keeps_milestone =
+                final_text.contains("里程碑 M4") && final_text.contains("里程碑 M5");
+            let trimmed_archive =
+                final_archive_bytes < initial_archive_bytes / 2 && final_bytes < initial_bytes;
+            final_visible && keeps_milestone && trimmed_archive && final_bytes <= MAX_NOTE_BYTES
         }
     };
+
+    let passed = reparse_ok
+        && all_tasks_terminal
+        && step2_task_ids.len() == notebook_calls.len()
+        && tool_errors.is_empty()
+        && clear_ops == 0
+        && write_ops >= 1
+        && write_succeeded == write_ops
+        && stale_revision_count == 0
+        && note_oversize_count == 0
+        && other_error_count == 0
+        && final_revision > 12
+        && content_ok;
 
     (
         json!({
             "passed": passed,
             "committed": true,
             "reparse_ok": reparse_ok,
+            "all_tasks_terminal": all_tasks_terminal,
+            "content_ok": content_ok,
+            "final_visible": final_visible,
+            "clear_ops": clear_ops,
             "prompt_digest": prompt_digest,
             "window_header_frozen_at_rev9": window_header_frozen_at_rev9,
             "tool_errors": tool_errors,

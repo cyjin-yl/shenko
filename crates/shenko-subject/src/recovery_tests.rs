@@ -14804,6 +14804,45 @@ async fn grouped_short_prefix_batch_dispose_resolves_and_records_ignored_coverag
     Ok(())
 }
 
+struct StubNotebookTool;
+
+#[async_trait::async_trait]
+impl shenko_kernel::NativeTaskHandler for StubNotebookTool {
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {"op": {"type": "string"}}})
+    }
+
+    fn descriptor(&self) -> anyhow::Result<shenko_kernel::NativeTaskDescriptor> {
+        Ok(shenko_kernel::NativeTaskDescriptor {
+            kind: "context.notebook".into(),
+            definition_version: 1,
+            implementation_ref: shenko_types::task::ImplementationRef {
+                plugin_id: EntityId::new(),
+                artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                registry_revision: 0,
+            },
+            role_revision: "stub-notebook/1".into(),
+            authority_refs: Vec::new(),
+            prompt_section: Some("stub context.notebook tool".into()),
+        })
+    }
+
+    async fn execute(
+        &self,
+        _invocation: shenko_kernel::NativeTaskInvocation,
+    ) -> anyhow::Result<shenko_types::operation::OperationRecord> {
+        anyhow::bail!("stub notebook tool should not execute")
+    }
+
+    async fn reconcile(
+        &self,
+        _task: &shenko_types::task::TaskRecord,
+        _operation_id: EntityId,
+    ) -> anyhow::Result<shenko_types::operation::OperationRecord> {
+        anyhow::bail!("stub notebook tool should not reconcile")
+    }
+}
+
 #[tokio::test]
 async fn step_context_projects_live_notebook_status_and_rollover_reminder_without_mutating_stable_prefix()
 -> anyhow::Result<()> {
@@ -14813,27 +14852,39 @@ async fn step_context_projects_live_notebook_status_and_rollover_reminder_withou
     let journal = shenko_context_policy::StoreNotesJournal::new(Arc::clone(&store), scope);
     let stable_before = crate::loop_runner::stable_system_prompt(&subject).text;
 
-    // 1. Empty notebook + rollover reminder explicitly reports revision=0.
+    // 0. When `context.notebook` is NOT offered in this step, neither `[工作笔记状态]`
+    // nor notebook rollover guidance is emitted even if a note or pending_reminder exists.
+    let body = format!(
+        "## 旧实验归档\n{}\n\n## 当前任务清单\n核对发布检查项。",
+        "归档数据。".repeat(900),
+    );
+    assert!(body.len() > (shenko_context_policy::MAX_NOTE_BYTES * 3) / 4);
     subject.pending_reminder = Some(shenko_context_policy::RolloverReminder {
         window: EntityId::new(),
         used_tokens: 8_000,
         max_context: 10_000,
         policy_epoch: 1,
     });
+    let mut prompt_without_tool = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt_without_tool);
+    assert!(
+        !prompt_without_tool.text.contains("[工作笔记状态]")
+            && !prompt_without_tool.text.contains("context.notebook"),
+        "notebook hints must be omitted when context.notebook is not offered: {}",
+        prompt_without_tool.text
+    );
+
+    // 1. With `context.notebook` offered, empty notebook + rollover reminder reports revision=0.
     let mut prompt_empty = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt_empty);
+    crate::loop_runner::append_step_context_with_tools(&subject, &[], &[], true, &mut prompt_empty);
     assert!(
         prompt_empty.text.contains("尚未建立工作笔记（revision=0"),
         "{}",
         prompt_empty.text
     );
 
-    // 2. High-usage notebook (>75%) updates dynamic reminder with latest revision, byte share & sections.
-    let body = format!(
-        "## 旧实验归档\n{}\n\n## 当前任务清单\n核对发布检查项。",
-        "归档数据。".repeat(900),
-    );
-    assert!(body.len() > (shenko_context_policy::MAX_NOTE_BYTES * 3) / 4);
+    // 2. High-usage notebook (>75%) updates dynamic reminder with latest revision, byte share,
+    // sections, and explicit read-before-replace guidance.
     let mut rev = 0;
     for i in 1..=12 {
         let text = if i == 12 {
@@ -14851,8 +14902,24 @@ async fn step_context_projects_live_notebook_status_and_rollover_reminder_withou
     }
     assert_eq!(rev, 12);
 
+    // Still suppressed on regular step when `context.notebook` is not offered.
+    subject.pending_reminder = None;
+    let mut prompt_unoffered_regular = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt_unoffered_regular);
+    assert!(
+        !prompt_unoffered_regular.text.contains("[工作笔记状态]"),
+        "{}",
+        prompt_unoffered_regular.text
+    );
+
+    subject.pending_reminder = Some(shenko_context_policy::RolloverReminder {
+        window: EntityId::new(),
+        used_tokens: 8_000,
+        max_context: 10_000,
+        policy_epoch: 1,
+    });
     let mut prompt_reminder = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt_reminder);
+    crate::loop_runner::append_step_context_with_tools(&subject, &[], &[], true, &mut prompt_reminder);
     assert!(prompt_reminder.text.contains("revision=12"), "{}", prompt_reminder.text);
     assert!(
         prompt_reminder.text.contains(&format!(
@@ -14866,19 +14933,21 @@ async fn step_context_projects_live_notebook_status_and_rollover_reminder_withou
     assert!(
         prompt_reminder.text.contains("75%")
             && prompt_reminder.text.contains("upsert_section")
-            && prompt_reminder.text.contains("旧实验归档"),
+            && prompt_reminder.text.contains("旧实验归档")
+            && prompt_reminder.text.contains("先 read 确认最新内容"),
         "{}",
         prompt_reminder.text
     );
 
-    // 3. Regular step (without pending rollover reminder) still exposes live revision in dynamic tail.
+    // 3. Regular step with `context.notebook` offered still exposes live revision in dynamic tail.
     subject.pending_reminder = None;
     let mut prompt_regular = crate::loop_runner::SystemPrompt::default();
-    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt_regular);
+    crate::loop_runner::append_step_context_with_tools(&subject, &[], &[], true, &mut prompt_regular);
     assert!(
         prompt_regular.text.contains("[工作笔记状态]")
             && prompt_regular.text.contains("revision=12")
-            && prompt_regular.text.contains("expected_revision=12"),
+            && prompt_regular.text.contains("expected_revision=12")
+            && prompt_regular.text.contains("先 read 确认最新内容"),
         "{}",
         prompt_regular.text
     );
@@ -14895,6 +14964,15 @@ async fn working_note_projection_header_shows_window_snapshot_bytes_without_brea
     let (_dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent)?;
     let scope = EntityId(subject.head.branch_id.0);
+    let native = Arc::new(crate::NativeChildService::new(
+        Arc::clone(&store),
+        subject.head.software_generation.clone(),
+    ));
+    native.install(Arc::new(StubNotebookTool))?;
+    let _native_pub = subject
+        .plugin_context
+        .provide(native)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // Seed raw event + committed window carrying an older revision-9 notebook snapshot.
     let event = shenko_types::inbox::InboxEvent {

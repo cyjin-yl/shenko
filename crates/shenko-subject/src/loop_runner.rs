@@ -2397,6 +2397,17 @@ pub fn recovery_branch_notice(reason: &str, parent_step_no: u64, inherited_input
     )
 }
 
+/// Whether the step's actual offered tools include `context.notebook`.
+pub(super) fn has_notebook_tool(offered_tools: &[shenko_types::tool::OfferedTool]) -> bool {
+    offered_tools.iter().any(|tool| {
+        matches!(
+            &tool.executor,
+            shenko_types::tool::ToolExecutor::Native { kind, .. }
+                if kind == "context.notebook"
+        )
+    })
+}
+
 /// Per-step material: retrieved awareness, rolling goals, identity receipt and
 /// the semantic-wait notice. It follows the stable prefix and does not by
 /// itself invalidate the context window.
@@ -2404,6 +2415,19 @@ pub(super) fn append_step_context(
     state: &SubjectLoopState,
     awareness: &[String],
     obligations: &[PendingObligation],
+    prompt: &mut SystemPrompt,
+) {
+    let notebook_tool_offered = crate::native_output::catalog(state)
+        .map(|tools| has_notebook_tool(&tools))
+        .unwrap_or(false);
+    append_step_context_with_tools(state, awareness, obligations, notebook_tool_offered, prompt);
+}
+
+pub(super) fn append_step_context_with_tools(
+    state: &SubjectLoopState,
+    awareness: &[String],
+    obligations: &[PendingObligation],
+    notebook_tool_offered: bool,
     prompt: &mut SystemPrompt,
 ) {
 
@@ -2605,20 +2629,25 @@ pub(super) fn append_step_context(
 
     prompt.finish_section("留意变动反馈", "Store · semantic_wait_receipt");
 
-    let notebook_status = shenko_context_policy::NotesJournal::head(
-        &shenko_context_policy::StoreNotesJournal::new(
-            Arc::clone(&state.store),
-            EntityId(state.head.branch_id.0),
-        ),
-    )
-    .ok()
-    .map(|head| shenko_context_policy::NotebookStatusSnapshot::from_head(head.as_ref()));
+    let notebook_status = if notebook_tool_offered {
+        shenko_context_policy::NotesJournal::head(
+            &shenko_context_policy::StoreNotesJournal::new(
+                Arc::clone(&state.store),
+                EntityId(state.head.branch_id.0),
+            ),
+        )
+        .ok()
+        .map(|head| shenko_context_policy::NotebookStatusSnapshot::from_head(head.as_ref()))
+    } else {
+        None
+    };
 
     // Keep the live branch notebook revision and byte usage in the per-step
-    // dynamic tail (never mutating the sealed window prefix) whenever a note
-    // already exists on this branch and no rollover reminder is already
-    // carrying the same status line.
-    if state.pending_reminder.is_none()
+    // dynamic tail (never mutating the sealed window prefix) only when this
+    // step actually offers `context.notebook`, a note already exists on this
+    // branch, and no rollover reminder is already carrying the same status line.
+    if notebook_tool_offered
+        && state.pending_reminder.is_none()
         && let Some(status) = notebook_status.as_ref().filter(|status| status.revision > 0)
     {
         prompt.text.push_str("\n\n[工作笔记状态] ");
@@ -2634,7 +2663,7 @@ pub(super) fn append_step_context(
     // reminder, not a required procedure: it never cuts a window by itself.
     // It is the reminder the S0 projection read for THIS request, so the
     // prompt and the answer recorded at commit name the same fact.
-    if state.pending_reminder.is_some() {
+    if notebook_tool_offered && state.pending_reminder.is_some() {
         prompt.text.push_str("\n\n");
         prompt
             .text

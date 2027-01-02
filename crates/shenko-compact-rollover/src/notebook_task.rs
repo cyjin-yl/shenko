@@ -21,9 +21,10 @@ use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use shenko_context_policy::{
-    MAX_NOTE_BYTES, NoteRevision, NoteSource, NotesError, NotesJournal, PolicyRegistry,
-    RolloverRequest, format_section_size_summary, merge_note_append, merge_note_remove_section,
-    merge_note_upsert_section, normalize_section_title, note_usage_percent, notebook_section_sizes,
+    MAX_NOTE_BYTES, NoteRevision, NoteSectionSize, NoteSource, NotesError, NotesJournal,
+    PolicyRegistry, RolloverRequest, format_section_size_summary, merge_note_append,
+    merge_note_remove_section, merge_note_upsert_section, normalize_section_title,
+    note_usage_percent, notebook_section_sizes, truncate_section_label,
 };
 use shenko_store::Store;
 use shenko_kernel::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation, task::ShellCommand};
@@ -64,11 +65,59 @@ enum NotebookOp {
 /// with per-section byte breakdown, while rejecting absurdly huge payloads early.
 const MAX_FROZEN_NOTE_INPUT_BYTES: usize = MAX_NOTE_BYTES * 8;
 
+/// Maximum section items serialized into any receipt JSON array (`read`,
+/// `note_oversize`, `stale_revision`).
+const MAX_RECEIPT_SECTIONS: usize = 32;
+
+/// Maximum serialized JSON bytes per section array in a receipt so even
+/// pathological inputs (e.g. 12,000 tiny headings or giant titles) stay far
+/// below `shenko-store`'s 512 KiB normalized-evidence T2 limit.
+const MAX_RECEIPT_SECTIONS_BYTES: usize = 16 * 1024;
+
+/// Maximum single section label bytes kept inside a receipt entry.
+const MAX_RECEIPT_SECTION_TITLE_BYTES: usize = 512;
+
+fn bounded_sections_json(sections: &[NoteSectionSize]) -> (Vec<serde_json::Value>, usize, usize) {
+    let mut kept = Vec::with_capacity(sections.len().min(MAX_RECEIPT_SECTIONS));
+    let mut used_bytes = 2usize; // "[]"
+    let mut omitted_count = 0usize;
+    let mut omitted_bytes = 0usize;
+
+    for entry in sections {
+        if kept.len() >= MAX_RECEIPT_SECTIONS {
+            omitted_count += 1;
+            omitted_bytes = omitted_bytes.saturating_add(entry.bytes);
+            continue;
+        }
+        let mut item = serde_json::json!({
+            "label": truncate_section_label(&entry.label, 96),
+            "bytes": entry.bytes,
+            "percent": entry.percent,
+        });
+        if let Some(section) = &entry.section
+            && section.len() <= MAX_RECEIPT_SECTION_TITLE_BYTES
+        {
+            item["section"] = serde_json::Value::String(section.clone());
+        }
+        let item_bytes = serde_json::to_vec(&item)
+            .map(|encoded| encoded.len())
+            .unwrap_or(usize::MAX);
+        if used_bytes.saturating_add(item_bytes).saturating_add(1) <= MAX_RECEIPT_SECTIONS_BYTES {
+            used_bytes = used_bytes.saturating_add(item_bytes).saturating_add(1);
+            kept.push(item);
+        } else {
+            omitted_count += 1;
+            omitted_bytes = omitted_bytes.saturating_add(entry.bytes);
+        }
+    }
+    (kept, omitted_count, omitted_bytes)
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NotebookInput {
     op: NotebookOp,
-    /// Latest working notebook revision (NOT session event seq; 0 only when no notebook revision exists yet). Use the latest revision from the step notebook status, rollover reminder, or last context.notebook receipt.
+    /// Latest working notebook revision (NOT session event seq; 0 only when no notebook revision exists yet). Incremental ops (upsert_section/remove_section/append) can reuse the latest revision from step notebook status, rollover reminder, or last receipt; before full replace, read the latest revision first if you have not seen its full text.
     expected_revision: Option<u64>,
     /// Heading title for `upsert_section` / `remove_section` (without leading `##`).
     section: Option<String>,
@@ -286,9 +335,11 @@ impl ContextNotebookHandler {
         let head = page.first().cloned();
         let visible_note = head.as_ref().filter(|note| note.visible);
         let bytes = visible_note.map_or(0, |note| note.text.len());
-        let sections = visible_note
+        let all_sections = visible_note
             .map(|note| notebook_section_sizes(&note.text))
             .unwrap_or_default();
+        let (sections, sections_omitted_count, sections_omitted_bytes) =
+            bounded_sections_json(&all_sections);
         let mut result = serde_json::json!({
             "schema_version": 1,
             "status": "ok",
@@ -299,6 +350,8 @@ impl ContextNotebookHandler {
             "limit_bytes": MAX_NOTE_BYTES,
             "usage_percent": note_usage_percent(bytes),
             "sections": sections,
+            "sections_omitted_count": sections_omitted_count,
+            "sections_omitted_bytes": sections_omitted_bytes,
             "head": head.as_ref().map(Self::note_view),
             "visible": visible_note.map(Self::note_view),
             "journal_page": page.iter().map(Self::note_view).collect::<Vec<_>>(),
@@ -501,9 +554,11 @@ impl ContextNotebookHandler {
             message.push('。');
         }
         message.push_str(&format!(
-            " 可用 remove_section 删除陈旧小节，或用 upsert_section / replace 精简后再写（expected_revision={current_revision}）。"
+            " 可用 remove_section 删除陈旧小节或用 upsert_section 精简后再写（expected_revision={current_revision}）；若要整篇 replace 且尚未读过 revision={current_revision} 的完整正文，请先 read 再重写。"
         ));
 
+        let (current_sections_json, current_omitted_count, current_omitted_bytes) =
+            bounded_sections_json(&current_sections);
         let mut err = serde_json::json!({
             "code": "note_oversize",
             "message": message,
@@ -512,10 +567,16 @@ impl ContextNotebookHandler {
             "attempted_bytes": attempted_bytes,
             "limit_bytes": limit_bytes,
             "over_by_bytes": over_by_bytes,
-            "current_sections": current_sections,
+            "current_sections": current_sections_json,
+            "current_sections_omitted_count": current_omitted_count,
+            "current_sections_omitted_bytes": current_omitted_bytes,
         });
         if let Some(sections) = attempted_sections {
-            err["attempted_sections"] = serde_json::to_value(sections).unwrap_or_default();
+            let (attempted_sections_json, attempted_omitted_count, attempted_omitted_bytes) =
+                bounded_sections_json(&sections);
+            err["attempted_sections"] = serde_json::Value::Array(attempted_sections_json);
+            err["attempted_sections_omitted_count"] = attempted_omitted_count.into();
+            err["attempted_sections_omitted_bytes"] = attempted_omitted_bytes.into();
         }
         serde_json::json!({
             "schema_version": 1,
@@ -543,17 +604,21 @@ impl ContextNotebookHandler {
                         const PREVIEW: usize = 2000;
                         let mut chars = head.text.chars();
                         let bytes = if head.visible { head.text.len() } else { 0 };
+                        let all_sections = if head.visible {
+                            notebook_section_sizes(&head.text)
+                        } else {
+                            Vec::new()
+                        };
+                        let (sections_json, omitted_count, omitted_bytes) =
+                            bounded_sections_json(&all_sections);
                         err["current_revision"] = json_number(head.revision);
                         err["current_visible"] = head.visible.into();
                         err["current_bytes"] = bytes.into();
                         err["limit_bytes"] = MAX_NOTE_BYTES.into();
                         err["current_usage_percent"] = note_usage_percent(bytes).into();
-                        err["current_sections"] = serde_json::to_value(if head.visible {
-                            notebook_section_sizes(&head.text)
-                        } else {
-                            Vec::new()
-                        })
-                        .unwrap_or_default();
+                        err["current_sections"] = serde_json::Value::Array(sections_json);
+                        err["current_sections_omitted_count"] = omitted_count.into();
+                        err["current_sections_omitted_bytes"] = omitted_bytes.into();
                         err["current_preview"] = chars.by_ref().take(PREVIEW).collect::<String>().into();
                         err["current_preview_truncated"] = chars.next().is_some().into();
                     }
@@ -888,7 +953,7 @@ impl NativeTaskHandler for ContextNotebookHandler {
             role_revision: "native-context-notebook/1".into(),
             authority_refs: vec!["store.context_notes.read_write.own_subject/v1".into()],
             prompt_section: Some(
-                "context.notebook/v1 是你自己这条线的工作笔记和换窗口工具（不会调用摘要模型，也不会改写原话历史）。读取：{\"op\":\"read\"}。按小节更新（不动其他小节，默认不换窗口，想顺便换窗口可加 \"rollover\":true）：{\"op\":\"upsert_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\",\"text\":\"...\"}；删掉某个小节：{\"op\":\"remove_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\"}；末尾追加：{\"op\":\"append\",\"expected_revision\":<revision>,\"text\":\"...\"}。整篇重写并请求换窗口：{\"op\":\"replace\",\"expected_revision\":<revision，0 仅表示从未建过>,\"text\":\"...\"}。清空笔记：{\"op\":\"clear\",\"expected_revision\":<revision>}。只请求换新窗口：{\"op\":\"rollover\"}。expected_revision 必须是当前工作笔记最新 revision（不是事件 seq），可直接取自本轮工作笔记状态/切窗提醒或上次 context.notebook 成功回执返回的 revision，无需反复 read。笔记最多 16384 字节，已用偏高时优先用 upsert_section / remove_section / replace 整理精简；超长拒收会返回各小节字节分布，revision 过期会返回最新 revision，原内容均不变。更早的原话随时可以用 history.query 按 seq 或 event_id 查。"
+                "context.notebook/v1 是你自己这条线的工作笔记和换窗口工具（不会调用摘要模型，也不会改写原话历史）。读取：{\"op\":\"read\"}。按小节更新（不动其他小节，默认不换窗口，想顺便换窗口可加 \"rollover\":true）：{\"op\":\"upsert_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\",\"text\":\"...\"}；删掉某个小节：{\"op\":\"remove_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\"}；末尾追加：{\"op\":\"append\",\"expected_revision\":<revision>,\"text\":\"...\"}。整篇重写并请求换窗口：{\"op\":\"replace\",\"expected_revision\":<revision，0 仅表示从未建过>,\"text\":\"...\"}。清空笔记：{\"op\":\"clear\",\"expected_revision\":<revision>}。只请求换新窗口：{\"op\":\"rollover\"}。expected_revision 必须是当前工作笔记最新 revision（不是事件 seq）；增量操作（upsert_section / remove_section / append）可直接取本轮工作笔记状态/切窗提醒或上次 context.notebook 回执返回的 revision，无需反复 read，但整篇 replace 前若尚未读过当前最新 revision 的完整正文，必须先 read 确认最新内容再重写，避免覆盖未读修改。笔记最多 16384 字节，已用偏高时优先用 remove_section / upsert_section 整理精简；超长拒收会返回各小节字节分布，revision 过期会返回最新 revision，原内容均不变。更早的原话随时可以用 history.query 按 seq 或 event_id 查。"
                     .into(),
             ),
         })
@@ -1179,6 +1244,247 @@ mod tests {
 
         // Original note stays untouched.
         assert_eq!(journal.head()?.expect("head").revision, head.revision);
+
+        drop(handler);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn note_oversize_with_many_headings_stays_under_t2_limit_and_settles() -> Result<()> {
+        use shenko_types::{
+            agent::CallContext,
+            store::WriteBatch,
+            subject::{GenesisRef, SubjectBranchHead, SubjectGenesis, SubjectMode, SubjectStep, SubjectStepState},
+            task::{DispatchEligibility, TaskOutcome, TaskOwner, TaskState},
+        };
+
+        let dir = std::env::temp_dir().join(format!("shenko-notebook-t2-bound-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let agent = EntityId::new();
+        let genesis_id = EntityId::new();
+        let first_step_id = EntityId::new();
+        let branch_id = BranchId::new();
+        let scope = EntityId(branch_id.0);
+        let ledger_id = store.ledger.ledger_id();
+        let precommit = CommitRef::new(ledger_id, LedgerSeq(0));
+        let seed_obj = store
+            .cas
+            .seal_object(b"seed", "text/plain", "test", "raw", 1)?
+            .object;
+        let genesis = SubjectGenesis {
+            genesis_id,
+            subject_id: agent,
+            bootstrap_id: EntityId::new(),
+            launch_id: EntityId::new(),
+            seed_manifest_ref: seed_obj.clone(),
+            initial_profile_ref: seed_obj.clone(),
+            home_manifest_ref: seed_obj.clone(),
+            bootstrap_event_ref: seed_obj.clone(),
+            created_commit: precommit,
+        };
+        let head = SubjectBranchHead {
+            branch_origin: None,
+            agent_id: agent,
+            branch_id: branch_id.clone(),
+            subject_root_task_id: EntityId::new(),
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration("t2-bound-test".into()),
+            genesis_ref: GenesisRef { ledger_id, genesis_id },
+            committed_step_no: 0,
+            committed_step_id: None,
+            committed_at: precommit,
+            next_step_id: first_step_id,
+            mode: SubjectMode::Active,
+            mode_reason_ref: None,
+            record_revision: RecordRevision(0),
+        };
+        let first_step = SubjectStep {
+            step_id: first_step_id,
+            branch_id: branch_id.clone(),
+            step_no: 1,
+            expected_parent_commit: precommit,
+            controller_epoch: head.controller_epoch,
+            software_generation: head.software_generation.clone(),
+            state: SubjectStepState::Planned,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        };
+        let root_task = TaskRecord::subject_root(head.subject_root_task_id, agent, seed_obj, precommit);
+        store.initialize_genesis(&genesis, &head, &first_step, &root_task)?;
+
+        let journal = Arc::new(StoreNotesJournal::new(Arc::clone(&store), scope));
+        let registry = Arc::new(PolicyRegistry::with_ledger(
+            shenko_context_policy::WindowLedger::new(Arc::new(
+                shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), scope),
+            )),
+        ));
+        let handler = ContextNotebookHandler::new(
+            Arc::clone(&store),
+            Arc::clone(&journal) as Arc<dyn NotesJournal>,
+            Arc::clone(&registry),
+        );
+
+        // 12,000 tiny headings ("## a\n" = 5 bytes -> 60,000 bytes, within 128 KiB freeze cap
+        // but previously serialized to > 512 KiB of JSON section entries and broke T2 settlement).
+        let many_headings = "## a\n".repeat(12_000);
+        assert_eq!(many_headings.len(), 60_000);
+        let input = serde_json::json!({
+            "op": "replace",
+            "expected_revision": 0,
+            "text": many_headings,
+        });
+        let input_ref = store
+            .cas
+            .seal_object(&serde_json::to_vec(&input)?, "application/json", "test", "native-input", 1)?
+            .object;
+        let descriptor = handler.descriptor()?;
+        let task_id = EntityId::new();
+        let mut memos = serde_json::Map::new();
+        memos.insert(shenko_store::child::NATIVE_INPUT.into(), serde_json::json!("object"));
+        let task = TaskRecord {
+            record_schema_version: 1,
+            task_id,
+            task_revision: TaskRevision(1),
+            record_revision: RecordRevision(1),
+            agent_id: agent,
+            conversation_id: agent,
+            owner: TaskOwner::Conversation { id: agent },
+            background: false,
+            kind: DEFINITION_KIND.into(),
+            definition_version: DEFINITION_VERSION,
+            implementation_ref: descriptor.implementation_ref.clone(),
+            input_ref,
+            state: TaskState::Pending { reason: "ready".into() },
+            abort_request: None,
+            memos,
+            residual_case_ids: Vec::new(),
+            created_by_step_id: Some(first_step_id),
+            dispatch_eligibility: DispatchEligibility::Ready,
+            no_progress_crashes: 0,
+            first_run_at: None,
+            terminal_at: None,
+            created_commit: precommit,
+            updated_commit: precommit,
+        };
+        let mut batch = WriteBatch::new();
+        batch.task_upserts.push(task.clone());
+        store.commit(batch)?;
+        // Attach commit authority so `complete_native_task` exercises the canonical
+        // T2 path including `native_transition.rs::verify_native_evidence` (<= 512 KiB).
+        {
+            use shenko_types::authority::{
+                CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard,
+                CommitAuthorityProvider, CommitAuthorityStamp,
+            };
+            use shenko_types::error::ShenkoError;
+            struct LocalAuth(CommitAuthorityStamp);
+            struct LocalGuard(CommitAuthorityStamp);
+            impl CommitAuthorityGuard for LocalGuard {
+                fn stamp(&self) -> Option<&CommitAuthorityStamp> {
+                    Some(&self.0)
+                }
+            }
+            impl CommitAuthorityProvider for LocalAuth {
+                fn source_id(&self) -> &str {
+                    &self.0.source_id
+                }
+                fn prepare(
+                    &self,
+                    _: &CommitAdmission,
+                ) -> std::result::Result<Option<CommitAuthorityGrant>, ShenkoError> {
+                    Ok(None)
+                }
+                fn acquire(
+                    &self,
+                    _: Option<&CommitAuthorityGrant>,
+                ) -> std::result::Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+                    Ok(Box::new(LocalGuard(self.0.clone())))
+                }
+            }
+            let current_head = store.load_subject(agent)?.0;
+            store.attach_commit_authority(Arc::new(LocalAuth(CommitAuthorityStamp {
+                source_id: "local-t2-test".into(),
+                holder_id: EntityId::new(),
+                subject_id: agent,
+                branch_id: current_head.branch_id.clone(),
+                revision: Digest::blake3(b"local-t2-test"),
+            })))?;
+            store.activate_runtime_authority(&current_head)?;
+        }
+        store.start_subject_dispatcher()?;
+
+        let claim = store
+            .claim_native_task(task.task_id, descriptor.implementation_ref, false)?
+            .context("claimed notebook task")?;
+        let invocation = NativeTaskInvocation {
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            context: CallContext {
+                caller_instance_id: EntityId::new(),
+                role_revision: "test".into(),
+                task_id: Some(claim.task.task_id),
+                expected_task_revision: Some(claim.task.task_revision.0),
+                invocation_id: Some(claim.invocation.invocation_id),
+                controller_epoch: head.controller_epoch,
+                software_generation: head.software_generation.clone(),
+                authority_refs: vec!["store.context_notes.read_write.own_subject/v1".into()],
+                trace_id: EntityId::new(),
+            },
+            task_invocation: claim.invocation.clone(),
+            task: claim.task.clone(),
+            operation_id: claim.operation_id,
+            authority: AuthorityRef {
+                delegation_id: head.subject_root_task_id,
+                delegation_revision: RecordRevision(0),
+                decision_ref: first_step_id,
+            },
+            input,
+            child_tools: None,
+        };
+
+        let operation = handler.execute(invocation).await?;
+        // T2 settlement (complete_native_task -> validate_completion <= 512 KiB) must succeed!
+        let settled = store
+            .complete_native_task(&claim, &operation)?
+            .context("T2 native task settled")?;
+        assert!(matches!(settled.outcome, TaskOutcome::Failed { .. }));
+        assert!(store.get_task(task_id)?.context("task")?.is_terminal());
+
+        let receipt_bytes = store.cas.read_object(&settled.evidence_ref.digest)?;
+        assert!(
+            receipt_bytes.len() < 64 * 1024,
+            "oversize receipt must stay far below 512 KiB T2 cap, got {} bytes",
+            receipt_bytes.len()
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&receipt_bytes)?;
+        assert_eq!(receipt["error"]["code"], "note_oversize");
+        assert!(
+            receipt["error"]["attempted_sections"]
+                .as_array()
+                .is_some_and(|a| a.len() <= MAX_RECEIPT_SECTIONS),
+            "{receipt}"
+        );
+        let omitted = receipt["error"]["attempted_sections_omitted_count"]
+            .as_u64()
+            .unwrap_or(0);
+        assert!(omitted >= 11_900, "expected omitted count >= 11900, got {omitted}");
+        assert!(
+            receipt["error"]["attempted_sections_omitted_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 50_000
+        );
 
         drop(handler);
         drop(store);
