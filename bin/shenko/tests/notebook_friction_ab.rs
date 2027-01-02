@@ -135,9 +135,9 @@ impl ScenarioKind {
     }
 }
 
-/// 100% fictional notebook body (~13.8 KB, >75% of 16384B) with 3 clearly distinct sections.
+/// 100% fictional notebook body (~14.2 KB, 86% >75% of 16384B) with 3 clearly distinct sections.
 fn build_fictional_high_usage_notebook() -> String {
-    let old_archive = (1..=60)
+    let old_archive = (1..=80)
         .map(|i| {
             format!(
                 "- [已归档批次 #{i:02}] 月影观测站第 {i} 次合成基准演练全部结束，无遗留项，原始数据已落盘可随时归档清理。"
@@ -145,7 +145,7 @@ fn build_fictional_high_usage_notebook() -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let scratch_notes = (1..=20)
+    let scratch_notes = (1..=26)
         .map(|i| {
             format!(
                 "- 临时排查记录 #{i:02}：星云模拟配置项 cfg_alpha_{i} 已验证通过并合并到模板。"
@@ -168,9 +168,9 @@ fn build_fictional_high_usage_notebook() -> String {
     body
 }
 
-/// 100% fictional ~15.0 KB notebook for the `note_oversize` recovery scenario.
+/// 100% fictional ~15.4 KB (93%) notebook for the `note_oversize` recovery scenario.
 fn build_fictional_near_full_notebook() -> String {
-    let old_archive = (1..=68)
+    let old_archive = (1..=85)
         .map(|i| {
             format!(
                 "- [已结束归档 #{i:02}] 苍穹模拟节点第 {i} 轮压测已完成且无异常，历史逐条日志已存档，本小节可直接删减或移除。"
@@ -178,7 +178,7 @@ fn build_fictional_near_full_notebook() -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let env_notes = (1..=22)
+    let env_notes = (1..=28)
         .map(|i| {
             format!(
                 "- 环境排查备忘 #{i:02}：虚拟镜像参数 net_buf_{i} 调试完毕，默认值即可。"
@@ -585,6 +585,15 @@ async fn run_one_sample(
         task1.abort();
         let _ = task1.await;
     }
+    assert_eq!(
+        store
+            .get_step(&branch_id, first_step_id)
+            .expect("step1 row")
+            .expect("step1")
+            .state,
+        SubjectStepState::Committed,
+        "warmup step 1 must commit to bind model_generation=1"
+    );
 
     // Now advance the live notebook inside the SAME window from revision 9 -> 12!
     for r in 10..=12u64 {
@@ -802,6 +811,8 @@ async fn run_one_sample(
     let raw = String::from_utf8(raw_bytes).expect("utf8");
     let prompt_digest =
         Digest::blake3(&serde_json::to_vec(&frozen["payload"]).expect("payload")).0;
+    let frozen_payload_str = serde_json::to_string(&frozen["payload"]).expect("payload str");
+    let window_header_frozen_at_rev9 = frozen_payload_str.contains("revision 9 (tool)");
 
     let tools: Vec<shenko_types::tool::OfferedTool> =
         serde_json::from_value(frozen["offered_tools"].clone()).expect("tools");
@@ -953,6 +964,7 @@ async fn run_one_sample(
             "committed": true,
             "reparse_ok": reparse_ok,
             "prompt_digest": prompt_digest,
+            "window_header_frozen_at_rev9": window_header_frozen_at_rev9,
             "tool_errors": tool_errors,
             "notebook_call_ops": notebook_calls.iter().map(|c| c.get("op").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
             "expected_revisions": first_expected_revisions,
