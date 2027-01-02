@@ -7318,6 +7318,206 @@ async fn quiet_wake_filter_controls_wakeup_and_never_overrides_deadline() -> any
 }
 
 #[tokio::test]
+async fn tool_error_blocks_same_step_quiet_sleep_and_surfaces_remediation_notice() -> anyhow::Result<()> {
+    use crate::own_time::stay_quiet;
+
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new("http://127.0.0.1:1".into(), "toolerr-quiet".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let branch = subject.head.branch_id.clone();
+
+    let incoming = message("帮我记住这个实验编号 EXP-404，记完再休息");
+    store.retain_inbox_event(agent, &incoming)?;
+
+    // Step 1: invalid `remember` (rejected as ToolError) alongside `dispose` and
+    // `semantic_wait(start, max_wait_secs=600, quiet=true)`.
+    let bad_remember = serde_json::json!({"text": "EXP-404", "page": "../invalid-path"});
+    let dispose = serde_json::json!({"event_id": incoming.event_id, "disposition": "acknowledged"});
+    let quiet_start = serde_json::json!({"action": "start", "condition": "等下一条消息", "max_wait_secs": 600, "quiet": true});
+    commit_tools(
+        &store,
+        &mut subject,
+        1,
+        std::slice::from_ref(&incoming),
+        "已记下，先安静一会儿。",
+        &[("remember", bad_remember), ("dispose", dispose), ("semantic_wait", quiet_start)],
+    )
+    .await;
+
+    // 1. Dispose and semantic_wait committed (respecting 600s cap), but long quiet MUST be blocked.
+    assert!(store.event_disposition_commit(agent, incoming.event_id)?.is_some());
+    let wait = subject.semantic_wait.as_ref().expect("semantic_wait recorded");
+    let original_deadline = wait.deadline_at;
+    assert!(
+        (original_deadline - wait.started_at).num_seconds() <= 600,
+        "semantic_wait deadline must never exceed 600s"
+    );
+    assert!(subject.quiet.is_none(), "ToolError must block same-step quiet sleep");
+    assert!(subject.quiet_wait.is_none(), "failed step must not latch a fresh quiet_wait");
+    assert!(subject.last_step_quiet_withheld);
+    assert_eq!(subject.consecutive_tool_error_steps, 1);
+    assert!(!stay_quiet(&mut subject).await?, "loop must wake immediately on next step");
+
+    // 2. The semantic_wait tool_result receipt must honestly reflect quiet withheld.
+    let session_events = store.session_events_range(EntityId(branch.0), 0, i64::MAX)?;
+    let wait_receipt = session_events
+        .iter()
+        .filter(|e| e.event_type == "tool_result")
+        .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
+        .rev()
+        .find(|row| row["tool"] == "semantic_wait")
+        .expect("semantic_wait tool_result recorded");
+    assert_eq!(wait_receipt["evidence"]["quiet"], serde_json::json!(false), "{wait_receipt}");
+    assert_eq!(
+        wait_receipt["evidence"]["quiet_withheld_by_tool_error"],
+        serde_json::json!(true),
+        "{wait_receipt}"
+    );
+    assert!(
+        wait_receipt["evidence"]["effective_wakeup_rule"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ToolError"),
+        "{wait_receipt}"
+    );
+
+    // 3. Next step prompt clearly surfaces the rejected tool call so the subject can remediate.
+    let prompt_next = super::build_system_prompt(&subject, &[], &[]);
+    assert!(prompt_next.contains("[上一轮有工具调用被拒]"), "{prompt_next}");
+    assert!(prompt_next.contains("`remember`"), "{prompt_next}");
+    assert!(prompt_next.contains("没有进入长静默"), "{prompt_next}");
+
+    // Reopening from durable store also retains the last-step ToolError notice.
+    let reopened = state(store.clone(), agent)?.with_broker(handle);
+    assert_eq!(reopened.last_step_tool_errors.len(), 1);
+    assert_eq!(reopened.last_step_tool_errors[0].tool_name, "remember");
+
+    // 4. Step 2 remedies `remember` cleanly -> ToolError notice and streak clear; deadline stays unchanged.
+    let fixed_remember = serde_json::json!({"text": "实验编号 EXP-404", "page": "notes/exp-404"});
+    commit_tools(
+        &store,
+        &mut subject,
+        2,
+        &[],
+        "上一轮 remember 路径不对，现在补记好了。",
+        &[("remember", fixed_remember)],
+    )
+    .await;
+    assert!(subject.last_step_tool_errors.is_empty());
+    assert!(!subject.last_step_quiet_withheld);
+    assert_eq!(subject.consecutive_tool_error_steps, 0);
+    assert_eq!(subject.semantic_wait.as_ref().unwrap().deadline_at, original_deadline);
+    let prompt_clean = super::build_system_prompt(&subject, &[], &[]);
+    assert!(!prompt_clean.contains("[上一轮有工具调用被拒]"), "{prompt_clean}");
+
+    // 5. Step 3 cleanly enters quiet without extending the original deadline.
+    let quiet_cont = serde_json::json!({"action": "continue", "quiet": true});
+    commit_tools(&store, &mut subject, 3, &[], "补记完了，现在安静等。", &[("semantic_wait", quiet_cont)]).await;
+    assert!(subject.quiet.is_some());
+    assert_eq!(subject.semantic_wait.as_ref().unwrap().deadline_at, original_deadline);
+    assert!(stay_quiet(&mut subject).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn consecutive_tool_errors_apply_bounded_backoff_and_avoid_infinite_spin() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use crate::own_time::stay_quiet;
+
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new("http://127.0.0.1:1".into(), "toolerr-backoff".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let bad_remember = serde_json::json!({"text": "broken", "page": "../bad"});
+
+    // Step 1 (streak 1): immediate wakeup (no quiet).
+    let start = serde_json::json!({
+        "action": "start",
+        "condition": "等待消息",
+        "max_wait_secs": 600,
+        "quiet": true,
+        "wake_filter": {"mentions_only": true}
+    });
+    commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "第 1 次失败。",
+        &[("remember", bad_remember.clone()), ("semantic_wait", start)],
+    )
+    .await;
+    let deadline = subject.semantic_wait.as_ref().unwrap().deadline_at;
+    assert_eq!(subject.consecutive_tool_error_steps, 1);
+    assert!(subject.quiet.is_none());
+    assert!(!stay_quiet(&mut subject).await?);
+
+    // Step 2 (streak 2): short bounded backoff (<= 2s), never 600s, and fresh message wakes immediately.
+    let cont = serde_json::json!({"action": "continue", "quiet": true});
+    commit_tools(
+        &store,
+        &mut subject,
+        2,
+        &[],
+        "第 2 次失败。",
+        &[("remember", bad_remember.clone()), ("semantic_wait", cont.clone())],
+    )
+    .await;
+    assert_eq!(subject.consecutive_tool_error_steps, 2);
+    let q2 = subject.quiet.as_ref().expect("streak 2 applies short bounded backoff");
+    assert!(q2.at_most <= Duration::from_secs(2), "expected <= 2s backoff, got {:?}", q2.at_most);
+    assert_eq!(subject.semantic_wait.as_ref().unwrap().deadline_at, deadline);
+
+    // Even with mentions_only wake_filter, any new message wakes the short backoff immediately.
+    let chatter = channel_message_event("napcat", "group", "9009", Vec::new(), "新消息打断退避");
+    store.retain_inbox_event(agent, &chatter)?;
+    assert!(!stay_quiet(&mut subject).await?, "new input must wake ToolError backoff immediately");
+    let dispose_chatter = serde_json::json!({"event_id": chatter.event_id, "disposition": "acknowledged"});
+
+    // Step 3 (streak 3): short bounded backoff (<= 5s), still never 600s.
+    commit_tools(
+        &store,
+        &mut subject,
+        3,
+        std::slice::from_ref(&chatter),
+        "第 3 次失败。",
+        &[
+            ("remember", bad_remember.clone()),
+            ("dispose", dispose_chatter),
+            ("semantic_wait", cont.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(subject.consecutive_tool_error_steps, 3);
+    let q3 = subject.quiet.as_ref().expect("streak 3 applies 5s bounded backoff");
+    assert!(q3.at_most <= Duration::from_secs(5), "expected <= 5s backoff, got {:?}", q3.at_most);
+    assert_eq!(subject.semantic_wait.as_ref().unwrap().deadline_at, deadline);
+
+    // Step 4 (streak 4): quiet-block cap exhausted -> falls back to bounded quiet up to original deadline.
+    commit_tools(
+        &store,
+        &mut subject,
+        4,
+        &[],
+        "第 4 次失败。",
+        &[("remember", bad_remember), ("semantic_wait", cont)],
+    )
+    .await;
+    assert_eq!(subject.consecutive_tool_error_steps, 4);
+    assert!(!subject.last_step_quiet_withheld);
+    let q4 = subject.quiet.as_ref().expect("streak 4 allows bounded quiet to stop infinite spin");
+    assert!(q4.at_most > Duration::from_secs(30) && q4.at_most <= Duration::from_secs(600), "got {:?}", q4.at_most);
+    assert_eq!(subject.semantic_wait.as_ref().unwrap().deadline_at, deadline);
+    assert!(stay_quiet(&mut subject).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn dispose_reason_optional_and_batch_commit_with_honest_receipts() -> anyhow::Result<()> {
     let (_dir, store, agent) = fixture();
     let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(

@@ -106,6 +106,18 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
             agent_id,
         },
     ).await?;
+    // Host runtime environment perception: surfaces the enabled
+    // `perception.runtime-environment` unit's observed host identity, WASI
+    // sandbox boundary, and host-vs-guest-VM distinction on every step while
+    // staying 100% toggleable via Node.
+    supervisor.spawn(
+        shenko_exec_host::runtime_environment_contribution::RuntimeEnvironmentContributionPlugin,
+        shenko_exec_host::runtime_environment_contribution::RuntimeEnvironmentContributionConfig {
+            store: Arc::clone(store),
+            agent_id,
+            catalog: Arc::clone(cognition),
+        },
+    ).await?;
     // The Node installation records are the installation authority for
     // the context strategies: a strategy runs only while its unit is
     // enabled, with the configuration that unit carries. The

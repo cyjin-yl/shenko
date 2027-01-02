@@ -24,7 +24,8 @@ use anyhow::{Context as _, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use parking_lot::Mutex;
 use shenko_awareness_core::{
-    ArchivedPerceptionSource, CognitionCatalog, HOST_CLOCK, INSTALLATION_UNITS, INSTALLATION_UNITS_SOURCE, INSTALLATION_UNITS_TARGET,
+    ArchivedPerceptionSource, CognitionCatalog, HOST_CLOCK, INSTALLATION_UNITS,
+    INSTALLATION_UNITS_SOURCE, INSTALLATION_UNITS_TARGET, RUNTIME_ENVIRONMENT,
     PerceptionBinding, PerceptionFact, PerceptionObserver, PerceptionRegistry, PerceptionStatus,
     PerceptionPerspective, bind_builtin_perception_sources, cognition_package_root,
     parse_cognition_entry, reconcile_builtin_perception_sources, seed_packages,
@@ -193,7 +194,8 @@ fn distinct_installation_observations_keep_their_own_lineage() -> Result<()> {
     // Each shipped unit has its own source and binds its own installed
     // revision; the set is not required to be a single unit.
     let mut expected = vec![format!("{INSTALLATION_UNITS}@0.1.0"),
-                            format!("{HOST_CLOCK}@0.1.0")];
+                            format!("{HOST_CLOCK}@0.1.0"),
+                            format!("{RUNTIME_ENVIRONMENT}@0.1.0")];
     expected.sort();
     let mut actual = bound.clone();
     actual.sort();
